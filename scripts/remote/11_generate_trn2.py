@@ -57,6 +57,8 @@ def main():
                         "die가 다른 코어 둘은 NEURON_RT_VISIBLE_CORES=1-2 에서 neuron:0,neuron:1 이다")
     p.add_argument("--chain", choices=["none", "half", "block"], default="block",
                    help="--runner가 커널을 몇 개씩 한 NEFF로 묶어 부를지. block이면 블록 하나가 커널 하나다")
+    p.add_argument("--no-compile-edges", action="store_true",
+                   help="--runner의 블록 앞뒤 단계(임베딩·변조, 마지막 층)를 컴파일하지 않고 eager로 둔다")
     p.add_argument("--kernels", default="", help="NKI 커널로 바꿀 절반: mlp,self_attn,cross_attn")
     p.add_argument("--general-path", choices=["kernel", "stock"], default="kernel",
                    help="점수 상한이 넓은 블록의 어텐션을 커널 일반 경로로 할지 기준 구현으로 둘지")
@@ -67,6 +69,8 @@ def main():
                    help="빠른 경로의 softmax 분모 범위를 모든 호출에서 기록한다(상수의 여유 검증)")
     p.add_argument("--prompt", default=None, help="기본값은 기준 이미지의 프롬프트다. 바꾸면 기준 비교는 건너뛴다")
     p.add_argument("--negative", default=None)
+    p.add_argument("--compare-reference", action="store_true",
+                   help="--prompt를 바꿨어도 <out-root>/reference 의 기준과 비교한다(같은 프롬프트·seed로 만든 기준일 때)")
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=30)
@@ -107,8 +111,10 @@ def main():
             from nkidnn.models.multicore import MultiCoreDiT
             from nkidnn.models.runner import KernelDiT
             multi = MultiCoreDiT(lambda: KernelDiT(cp2.build_model(sd, dtype=torch.bfloat16), constants=args.constants,
-                                                   window=args.window, chain=args.chain), devices)
-            kernels = {"runner": True, "devices": devices, "chain": args.chain, **multi.runners[0].summary()}
+                                                   window=args.window, chain=args.chain,
+                                                   compile_edges=not args.no_compile_edges), devices)
+            kernels = {"runner": True, "devices": devices, "chain": args.chain,
+                       "compile_edges": not args.no_compile_edges, **multi.runners[0].summary()}
         else:
             ours = cp2.build_model(sd, dtype=torch.bfloat16).to("neuron")
             if args.kernels:
@@ -167,7 +173,7 @@ def main():
 
     # 기준과 비교한다. 같은 프롬프트와 설정으로 만든 기준일 때만 의미가 있다.
     img = load_png(png)
-    same_as_reference = args.prompt is None and args.negative is None
+    same_as_reference = (args.prompt is None and args.negative is None) or args.compare_reference
     result["prompt"] = {"positive": prompt, "negative": neg_prompt}
     for name in ("fp32", "bf16") if same_as_reference else ():
         lat_path = os.path.join(ref_dir, f"anima_{name}_latent.pt")

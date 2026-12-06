@@ -594,7 +594,18 @@ def main():
     p.add_argument("--block-step", type=int, default=10)
     p.add_argument("--blocks", default="0,13,27")
     p.add_argument("--no-capture", action="store_true")
+    p.add_argument("--prompt", default=None, help="다른 프롬프트로 기준을 만들 때. --out-root도 바꿔 기본 기준을 덮어쓰지 않게 한다")
+    p.add_argument("--negative", default=None)
+    p.add_argument("--threads", type=int, default=0, help="CPU 스레드 수 제한(0이면 기본값)")
     args = p.parse_args()
+    global PROMPT, NEGATIVE
+    if args.prompt is not None or args.negative is not None:
+        if os.path.abspath(args.out_root) == os.path.abspath(os.path.expanduser("~/nkidnn/out")):
+            p.error("--prompt/--negative need a different --out-root (the default reference must not be overwritten)")
+        PROMPT = PROMPT if args.prompt is None else args.prompt
+        NEGATIVE = NEGATIVE if args.negative is None else args.negative
+    if args.threads > 0:
+        torch.set_num_threads(args.threads)
     args.capture_steps = [int(s) for s in args.capture_steps.split(",") if s]
     args.blocks = [int(s) for s in args.blocks.split(",") if s]
 
