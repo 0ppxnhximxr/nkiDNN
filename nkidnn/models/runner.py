@@ -11,16 +11,23 @@
 변조 벡터, RoPE 표, 프롬프트당 한 번 계산하는 크로스 어텐션 K/V, 마지막 층.
 """
 
+import threading
+
 import torch
 from torch import nn
 
 from nkidnn.kernels.attention import attention_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm, attn_qk_row_order, attn_v_group
-from nkidnn.kernels.block import cross_half_chain_fm, dit_block_fm, self_half_fm
+from nkidnn.kernels.block import cross_half_chain_fm, dit_block_fm, dit_block_fused_fm, self_half_fm
+from nkidnn.kernels.cross_half import cross_half_fm, cross_round_score_max
 from nkidnn.kernels.ffn import ffn_half_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
 
 P = 128
+
+# torch.compile의 백엔드 등록과 첫 그래프 컴파일은 스레드에 안전하지 않다. 장치마다 스레드를 두는
+# MultiCoreDiT에서 두 실행기가 동시에 처음 컴파일하면 "duplicate name: neuron"으로 죽는다.
+_COMPILE_LOCK = threading.Lock()
 
 
 def tile_v_weight_token_major(w: torch.Tensor) -> torch.Tensor:
@@ -61,15 +68,18 @@ class KernelDiT(nn.Module):
     """
 
     def __init__(self, ref: nn.Module, window: float = 59.0, constants: str = "block", chain: str = "none",
-                 compile_edges: bool = False):
+                 compile_edges: bool = False, fused_cross: bool = False):
         super().__init__()
         if chain not in ("none", "half", "block"):
             raise ValueError("chain must be 'none', 'half' or 'block'")
         self.chain = chain      # 커널을 몇 개씩 한 NEFF로 묶어 부를지: 따로 / 절반 단위 / 블록 단위
+        # 크로스 어텐션 절반을 융합 커널(cross_half_fm) 하나로 할지, 앞단·어텐션·뒷단 세 커널로 할지.
+        self.fused_cross = fused_cross
         # 블록 앞뒤 단계(임베딩·변조, 마지막 층)를 각각 그래프 하나로 컴파일할지. 작은 연산 수십 개가
         # 하나씩 나가는 대신 NEFF 둘이 된다.
         self.compile_edges = compile_edges
         self._edge_fns = None
+        self._edge_ready = [False, False]
         self._rope_cache = {}
         cfg = ref.cfg
         if cfg.extra_per_block_abs_pos_emb:
@@ -99,12 +109,19 @@ class KernelDiT(nn.Module):
                 "sa_qn": sa.q_norm.weight.detach().float(),
                 "sa_kn": sa.k_norm.weight.detach().float(),
                 "sa_wo": tile_weight(sa.output_proj.weight.detach()),
-                "ca_wq": tile_weight(ca.q_proj.weight.detach()[order]),
+                # 융합 커널은 RoPE가 없어 q 가중치의 행 순서를 바꾸지 않는다.
+                "ca_wq": tile_weight(ca.q_proj.weight.detach() if fused_cross else ca.q_proj.weight.detach()[order]),
                 "ca_qn": ca.q_norm.weight.detach().float(),
                 "ca_wo": tile_weight(ca.output_proj.weight.detach()),
                 "ff_w1": tile_weight(ff.layer1.weight.detach()),
                 "ff_w2": tile_weight(ff.layer2.weight.detach()),
             }
+            if fused_cross:
+                if self.c_cross[i] is None:
+                    raise NotImplementedError("cross_half_fm has only the constant-offset path; this block needs "
+                                              "the per-query maximum (use fused_cross=False)")
+                # 실행 중 입력으로 넘기는 exp 오프셋 -C'(C를 ln2 배수로 올린 값).
+                buf["ca_cb"] = torch.tensor([-cross_round_score_max(self.c_cross[i])], dtype=torch.float32)
             for name, tensor in buf.items():
                 self.register_buffer(f"b{i}_{name}", tensor.contiguous(), persistent=False)
         # 변조 벡터는 블록 3절반 x 블록 수만큼 있다. 가중치를 쌓아 두고 행렬곱 두 번으로 한꺼번에 구한다.
@@ -157,14 +174,19 @@ class KernelDiT(nn.Module):
         y = ref.final_layer(tokens.to(ref.dtype), emb, lora)
         return ref.unpatchify(y, grid)[:, :, :crop[0], :crop[1], :crop[2]]
 
-    def _edges(self):
-        if self._edge_fns is None:
-            if self.compile_edges:
+    def _edge(self, which, *args):
+        """블록 앞(0) 또는 뒤(1) 단계를 부른다. 컴파일하는 경우 만들기와 첫 호출은 잠금 안에서 한다."""
+        if not self.compile_edges:
+            return (self._head, self._tail)[which](*args)
+        if self._edge_ready[which]:
+            return self._edge_fns[which](*args)
+        with _COMPILE_LOCK:
+            if self._edge_fns is None:
                 opts = dict(backend="neuron", fullgraph=True, dynamic=False)
                 self._edge_fns = (torch.compile(self._head, **opts), torch.compile(self._tail, **opts))
-            else:
-                self._edge_fns = (self._head, self._tail)
-        return self._edge_fns
+            out = self._edge_fns[which](*args)
+            self._edge_ready[which] = True
+        return out
 
     def _rope_T(self, grid, device):
         """RoPE 표 [2, dh/2, L] fp32. 격자가 같으면 다시 만들지 않는다."""
@@ -189,8 +211,7 @@ class KernelDiT(nn.Module):
         crop = tuple(x.shape[2:])
         p, pt = cfg.patch_spatial, cfg.patch_temporal
         grid = (-(-crop[0] // pt), -(-crop[1] // p), -(-crop[2] // p))
-        head, tail = self._edges()
-        x_T, scale1p, shift, gate, emb, lora = head(x, timesteps)                # x_T [D, B*L]
+        x_T, scale1p, shift, gate, emb, lora = self._edge(0, x, timesteps)       # x_T [D, B*L]
         rope_T = self._rope_T(grid, x_T.device)
         if context_kv is None:
             context_kv = self.prepare_context(context)
@@ -200,42 +221,52 @@ class KernelDiT(nn.Module):
             g = lambda name: getattr(self, f"b{i}_{name}")  # noqa: E731
             j = 3 * i
             k_T, v_t = context_kv[i]
+            sa = (scale1p[j], shift[j], gate[j])
+            ca = (scale1p[j + 1], shift[j + 1], gate[j + 1])
+            ff = (scale1p[j + 2], shift[j + 2], gate[j + 2])
+            hd = self.head_dim
             if self.chain == "block":
-                x_T = dit_block_fm(
-                    x_T,
-                    scale1p[j], shift[j], gate[j], g("sa_wq"), g("sa_wk"), g("sa_wv"), g("sa_qn"), g("sa_kn"),
-                    rope_T, g("sa_wo"),
-                    scale1p[j + 1], shift[j + 1], gate[j + 1], g("ca_wq"), g("ca_qn"), k_T, v_t, g("ca_wo"),
-                    scale1p[j + 2], shift[j + 2], gate[j + 2], g("ff_w1"), g("ff_w2"),
-                    heads, head_dim=self.head_dim, self_score_max=self.c_self[i],
-                    cross_score_max=self.c_cross[i], eps=self.eps)
+                self_args = (x_T, *sa, g("sa_wq"), g("sa_wk"), g("sa_wv"), g("sa_qn"), g("sa_kn"), rope_T, g("sa_wo"))
+                ffn_args = (*ff, g("ff_w1"), g("ff_w2"))
+                if self.fused_cross:
+                    x_T = dit_block_fused_fm(*self_args, *ca, g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t, g("ca_cb"),
+                                             *ffn_args, heads, head_dim=hd, self_score_max=self.c_self[i],
+                                             eps=self.eps)
+                else:
+                    x_T = dit_block_fm(*self_args, *ca, g("ca_wq"), g("ca_qn"), k_T, v_t, g("ca_wo"),
+                                       *ffn_args, heads, head_dim=hd, self_score_max=self.c_self[i],
+                                       cross_score_max=self.c_cross[i], eps=self.eps)
                 continue
+
+            # 셀프 어텐션 절반
             if self.chain == "half":
-                x_T = self_half_fm(x_T, scale1p[j], shift[j], gate[j], g("sa_wq"), g("sa_wk"), g("sa_wv"),
-                                   g("sa_qn"), g("sa_kn"), rope_T, g("sa_wo"), heads, head_dim=self.head_dim,
-                                   score_max=self.c_self[i], eps=self.eps)
-                x_T = cross_half_chain_fm(x_T, scale1p[j + 1], shift[j + 1], gate[j + 1], g("ca_wq"), g("ca_qn"),
-                                          k_T, v_t, g("ca_wo"), heads, head_dim=self.head_dim,
-                                          score_max=self.c_cross[i], eps=self.eps)
-                x_T = ffn_half_fm(x_T, scale1p[j + 2], shift[j + 2], gate[j + 2], g("ff_w1"), g("ff_w2"),
-                                  eps=self.eps)
-                continue
-            q, k, v = attn_front_fm(x_T, scale1p[j], shift[j], g("sa_wq"), g("sa_wk"), g("sa_wv"),
-                                    g("sa_qn"), g("sa_kn"), rope_T, head_dim=self.head_dim, eps=self.eps)
-            o = attention_fm(q, k, v, heads, score_max=self.c_self[i])
-            x_T = attn_back_fm(x_T, o, gate[j], g("sa_wo"))
+                x_T = self_half_fm(x_T, *sa, g("sa_wq"), g("sa_wk"), g("sa_wv"), g("sa_qn"), g("sa_kn"), rope_T,
+                                   g("sa_wo"), heads, head_dim=hd, score_max=self.c_self[i], eps=self.eps)
+            else:
+                q, k, v = attn_front_fm(x_T, sa[0], sa[1], g("sa_wq"), g("sa_wk"), g("sa_wv"),
+                                        g("sa_qn"), g("sa_kn"), rope_T, head_dim=hd, eps=self.eps)
+                o = attention_fm(q, k, v, heads, score_max=self.c_self[i])
+                x_T = attn_back_fm(x_T, o, sa[2], g("sa_wo"))
 
-            q = attn_front_fm(x_T, scale1p[j + 1], shift[j + 1], wq_t=g("ca_wq"), q_norm_w=g("ca_qn"),
-                              head_dim=self.head_dim, eps=self.eps)
-            # 출력이 하나뿐인 커널은 PyTorch 쪽에서 튜플이 아니라 텐서 하나로 돌아온다.
-            if isinstance(q, (tuple, list)):
-                q = q[0]
-            o = attention_fm(q, k_T, v_t, heads, score_max=self.c_cross[i])
-            x_T = attn_back_fm(x_T, o, gate[j + 1], g("ca_wo"))
+            # 크로스 어텐션 절반
+            if self.fused_cross:
+                x_T = cross_half_fm(x_T, *ca, g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t, g("ca_cb"),
+                                    head_dim=hd, eps=self.eps)
+            elif self.chain == "half":
+                x_T = cross_half_chain_fm(x_T, *ca, g("ca_wq"), g("ca_qn"), k_T, v_t, g("ca_wo"), heads,
+                                          head_dim=hd, score_max=self.c_cross[i], eps=self.eps)
+            else:
+                q = attn_front_fm(x_T, ca[0], ca[1], wq_t=g("ca_wq"), q_norm_w=g("ca_qn"), head_dim=hd, eps=self.eps)
+                # 출력이 하나뿐인 커널은 PyTorch 쪽에서 튜플이 아니라 텐서 하나로 돌아온다.
+                if isinstance(q, (tuple, list)):
+                    q = q[0]
+                o = attention_fm(q, k_T, v_t, heads, score_max=self.c_cross[i])
+                x_T = attn_back_fm(x_T, o, ca[2], g("ca_wo"))
 
-            x_T = ffn_half_fm(x_T, scale1p[j + 2], shift[j + 2], gate[j + 2], g("ff_w1"), g("ff_w2"), eps=self.eps)
+            # FFN 절반
+            x_T = ffn_half_fm(x_T, *ff, g("ff_w1"), g("ff_w2"), eps=self.eps)
 
-        return tail(x_T, emb, lora, B, grid, crop)
+        return self._edge(1, x_T, emb, lora, B, grid, crop)
 
     def summary(self) -> dict:
         def one(cs):

@@ -36,6 +36,7 @@ def main():
     p.add_argument("--chain", choices=["none", "half", "block"], required=True)
     p.add_argument("--compile-edges", action="store_true",
                    help="블록 앞뒤 단계를 그래프 하나씩으로 컴파일한다(비교 대상인 chain=none 쪽은 그대로 둔다)")
+    p.add_argument("--fused-cross", action="store_true", help="크로스 절반에 융합 커널(cross_half_fm)을 쓴다")
     p.add_argument("--latent", type=int, default=128)
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--iters", type=int, default=10)
@@ -52,8 +53,10 @@ def main():
         t = ref["t"].to("neuron").contiguous()
         ctx = ref["ctx"].to("neuron", bf).contiguous()
         outs = {}
-        for name, chain, edges in (("separate", "none", False), ("test", args.chain, args.compile_edges)):
-            runner = KernelDiT(cp2.build_model(sd, dtype=bf), chain=chain, compile_edges=edges).to("neuron")
+        for name, chain, edges, fused in (("separate", "none", False, False),
+                                          ("test", args.chain, args.compile_edges, args.fused_cross)):
+            runner = KernelDiT(cp2.build_model(sd, dtype=bf), chain=chain, compile_edges=edges,
+                               fused_cross=fused).to("neuron")
             full = runner.num_blocks
             if args.num_blocks:
                 runner.num_blocks = args.num_blocks
@@ -75,7 +78,7 @@ def main():
                 times.append(ms)
             outs[name] = out.float().cpu()
             times.sort()
-            result[name] = {"chain": chain, "compile_edges": edges, "first_s": first, "min_ms": round(times[0], 2), "median_ms": round(times[len(times) // 2], 2),
+            result[name] = {"chain": chain, "compile_edges": edges, "fused_cross": fused, "first_s": first, "min_ms": round(times[0], 2), "median_ms": round(times[len(times) // 2], 2),
                              "blocks": runner.num_blocks}
             if runner.num_blocks == full:
                 result[name]["vs_fp32"] = compare(outs[name], ref["out_fp32"])
@@ -84,7 +87,7 @@ def main():
 
     result["fallback_ops"] = sorted(str(op) for op in torch_neuronx.get_fallback_ops())
     print(json.dumps(result, indent=2))
-    with open(os.path.join(OUT, f"chain_{args.chain}{'_edges' if args.compile_edges else ''}_b{args.batch}.json"), "w") as f:
+    with open(os.path.join(OUT, f"chain_{args.chain}{'_edges' if args.compile_edges else ''}{'_fused' if args.fused_cross else ''}_b{args.batch}.json"), "w") as f:
         json.dump(result, f, indent=2)
 
 

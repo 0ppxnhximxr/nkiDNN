@@ -57,6 +57,8 @@ def main():
                         "die가 다른 코어 둘은 NEURON_RT_VISIBLE_CORES=1-2 에서 neuron:0,neuron:1 이다")
     p.add_argument("--chain", choices=["none", "half", "block"], default="block",
                    help="--runner가 커널을 몇 개씩 한 NEFF로 묶어 부를지. block이면 블록 하나가 커널 하나다")
+    p.add_argument("--no-fused-cross", action="store_true",
+                   help="--runner의 크로스 어텐션 절반을 융합 커널 대신 세 커널(앞단·어텐션·뒷단)로 한다")
     p.add_argument("--no-compile-edges", action="store_true",
                    help="--runner의 블록 앞뒤 단계(임베딩·변조, 마지막 층)를 컴파일하지 않고 eager로 둔다")
     p.add_argument("--kernels", default="", help="NKI 커널로 바꿀 절반: mlp,self_attn,cross_attn")
@@ -114,8 +116,10 @@ def main():
             from nkidnn.models.runner import KernelDiT
             multi = MultiCoreDiT(lambda: KernelDiT(cp2.build_model(sd, dtype=torch.bfloat16), constants=args.constants,
                                                    window=args.window, chain=args.chain,
-                                                   compile_edges=not args.no_compile_edges), devices)
+                                                   compile_edges=not args.no_compile_edges,
+                                                   fused_cross=not args.no_fused_cross), devices)
             kernels = {"runner": True, "devices": devices, "chain": args.chain,
+                       "fused_cross": not args.no_fused_cross,
                        "compile_edges": not args.no_compile_edges, **multi.runners[0].summary()}
         else:
             ours = cp2.build_model(sd, dtype=torch.bfloat16).to("neuron")

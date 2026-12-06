@@ -55,6 +55,7 @@ def main():
     p.add_argument("--constants", choices=["block", "shared"], default="block")
     p.add_argument("--chain", choices=["none", "half", "block"], default="block")
     p.add_argument("--no-compile-edges", action="store_true")
+    p.add_argument("--no-fused-cross", action="store_true")
     args = p.parse_args()
 
     ref = torch.load(os.path.join(OUT, f"ref_{args.latent}_b{args.batch}.pt"))
@@ -74,7 +75,8 @@ def main():
 
         t0 = time.time()
         runner = KernelDiT(cp2.build_model(sd, dtype=bf), constants=args.constants, chain=args.chain,
-                           compile_edges=not args.no_compile_edges).to("neuron")
+                           compile_edges=not args.no_compile_edges,
+                           fused_cross=not args.no_fused_cross).to("neuron")
         result["build_s"] = round(time.time() - t0, 1)
         result["kernels"] = runner.summary()
         t0 = time.time()

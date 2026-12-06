@@ -14,7 +14,8 @@ head). 그래서 한 코어가 읽을 HBM 구간을 다른 코어가 쓰고, 한
 자동으로 지켜지지 않는다. 장벽이 없으면 아직 쓰이지 않은 값을 읽는다(측정: 출력이 17% 틀어짐).
 
 어텐션 상수(score_max)는 컴파일 시점 값이라 (셀프 상수, 크로스 상수) 조합마다 커널이 하나씩
-컴파일된다.
+컴파일된다. dit_block_fused_fm은 크로스 절반에 융합 커널(cross_half_fm)을 쓴다. 그 커널은 상수를
+실행 중 입력으로 받으므로 블록 커널이 셀프 상수의 가짓수만큼만 컴파일된다.
 """
 
 import nki
@@ -22,6 +23,7 @@ import nki.lnc as lnc
 
 from nkidnn.kernels.attention import attention_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+from nkidnn.kernels.cross_half import cross_half_fm
 from nkidnn.kernels.ffn import ffn_half_fm
 
 
@@ -78,6 +80,31 @@ def dit_block_fm(x_T,
     o2 = attention_fm(q2, k_T, v, heads, score_max=cross_score_max)
     _sync(o2)
     x2 = attn_back_fm(x1, o2, ca_gate, ca_wo)
+    _sync(x2)
+
+    return ffn_half_fm(x2, ff_s1p, ff_shift, ff_gate, ff_w1, ff_w2, eps=eps)
+
+
+@nki.jit
+def dit_block_fused_fm(x_T,
+                       sa_s1p, sa_shift, sa_gate, sa_wq, sa_wk, sa_wv, sa_qn, sa_kn, rope_T, sa_wo,
+                       ca_s1p, ca_shift, ca_gate, ca_wq, ca_qn, ca_wo, k_T, v, ca_bias,
+                       ff_s1p, ff_shift, ff_gate, ff_w1, ff_w2,
+                       heads, head_dim=128, self_score_max=None, eps=1e-6):
+    """블록 하나. 크로스 어텐션 절반은 융합 커널이다.
+
+    ca_wq는 행 순서를 바꾸지 않은 타일링(cross_tile_weight), ca_bias는 cross_score_bias(C) [1] fp32다.
+    """
+    q, k, v_s = attn_front_fm(x_T, sa_s1p, sa_shift, sa_wq, sa_wk, sa_wv, sa_qn, sa_kn, rope_T,
+                              head_dim=head_dim, eps=eps)
+    _sync(q, k, v_s)
+    o = attention_fm(q, k, v_s, heads, score_max=self_score_max)
+    _sync(o)
+    x1 = attn_back_fm(x_T, o, sa_gate, sa_wo)
+    _sync(x1)
+
+    x2 = cross_half_fm(x1, ca_s1p, ca_shift, ca_gate, ca_wq, ca_qn, ca_wo, k_T, v, ca_bias,
+                       head_dim=head_dim, eps=eps)
     _sync(x2)
 
     return ffn_half_fm(x2, ff_s1p, ff_shift, ff_gate, ff_w1, ff_w2, eps=eps)

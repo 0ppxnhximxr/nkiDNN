@@ -43,6 +43,7 @@ def main():
     p.add_argument("--iters", type=int, default=10)
     p.add_argument("--chain", choices=["none", "half", "block"], default="block")
     p.add_argument("--no-compile-edges", action="store_true")
+    p.add_argument("--no-fused-cross", action="store_true")
     args = p.parse_args()
 
     n = args.cores
@@ -59,7 +60,8 @@ def main():
             dev = f"neuron:{i}"
             s = i % 2
             r = KernelDiT(cp2.build_model(sd, dtype=bf), chain=args.chain,
-                          compile_edges=not args.no_compile_edges).to(dev)
+                          compile_edges=not args.no_compile_edges,
+                          fused_cross=not args.no_fused_cross).to(dev)
             x = ref["x"][s:s + 1].to(dev, bf).contiguous()
             t = ref["t"][s:s + 1].to(dev).contiguous()
             kv = r.prepare_context(ref["ctx"][s:s + 1].to(dev, bf).contiguous())
