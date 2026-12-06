@@ -175,6 +175,15 @@ class KernelDiT(nn.Module):
         return self._rope_cache[key]
 
     def forward(self, x, timesteps, context=None, context_kv=None):
+        # 컴파일된 그래프는 텐서의 장치가 아니라 스레드의 "현재 장치"에서 실행된다(기본값 0).
+        # 다른 논리 코어에 올린 실행기도 제 장치에서 돌도록 통과 동안 현재 장치를 맞춘다.
+        neuron = getattr(torch, "neuron", None)
+        if neuron is not None and x.device.type == "neuron":
+            with neuron.device(x.device.index or 0):
+                return self._forward(x, timesteps, context, context_kv)
+        return self._forward(x, timesteps, context, context_kv)
+
+    def _forward(self, x, timesteps, context=None, context_kv=None):
         cfg = self.ref.cfg
         B = x.shape[0]
         crop = tuple(x.shape[2:])

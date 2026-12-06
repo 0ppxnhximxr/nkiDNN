@@ -71,6 +71,8 @@ def main():
     p.add_argument("--negative", default=None)
     p.add_argument("--compare-reference", action="store_true",
                    help="--prompt를 바꿨어도 <out-root>/reference 의 기준과 비교한다(같은 프롬프트·seed로 만든 기준일 때)")
+    p.add_argument("--images", type=int, default=1,
+                   help="한 번에 뽑을 이미지 수. DiT 배치는 그 두 배다(CFG). 코어 넷에 통과를 하나씩 주려면 2")
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=30)
@@ -101,7 +103,7 @@ def main():
         neg_prompt = ref04.NEGATIVE if args.negative is None else args.negative
         (positive,) = nodes.CLIPTextEncode().encode(clip, prompt)
         (negative,) = nodes.CLIPTextEncode().encode(clip, neg_prompt)
-        (latent,) = nodes.EmptyLatentImage().generate(args.size, args.size, 1)
+        (latent,) = nodes.EmptyLatentImage().generate(args.size, args.size, args.images)
 
         t0 = time.time()
         sd = cp2.strip_state_dict_prefix(load_file(MODEL))
@@ -153,16 +155,19 @@ def main():
         (images,) = nodes.VAEDecode().decode(vae, samples)
         times["vae_decode_s"] = round(time.time() - t0, 1)
 
-    final = samples["samples"].detach().float().clone()
+    all_samples = samples["samples"].detach().float().clone()
+    final = all_samples[:1]          # 기준과 비교하는 것은 첫 이미지다(같은 seed의 첫 잡음)
     png = os.path.join(out_dir, f"anima_{tag}.png")
     how = f"kernel runner on {len(devices)} core(s)" if args.runner else args.mode
     settings = {"dit": f"nkidnn on neuron, bf16, {how}", "width": args.size, "height": args.size,
                 "seed": args.seed, "steps": args.steps, "cfg": args.cfg, "sampler": args.sampler,
                 "scheduler": args.scheduler}
     ref04.save_png(images[0], png, settings)
-    torch.save({"samples": final, "settings": settings}, os.path.join(out_dir, f"anima_{tag}_latent.pt"))
+    for i in range(1, images.shape[0]):
+        ref04.save_png(images[i], os.path.join(out_dir, f"anima_{tag}_{i}.png"), settings)
+    torch.save({"samples": all_samples, "settings": settings}, os.path.join(out_dir, f"anima_{tag}_latent.pt"))
 
-    result = {"tag": tag, "settings": settings, "kernels": kernels, "times": times, "png": png,
+    result = {"tag": tag, "images": int(images.shape[0]), "settings": settings, "kernels": kernels, "times": times, "png": png,
               "dit_calls": len(call_ms), "dit_call_ms_first3": call_ms[:3],
               "dit_call_ms_steady_median": sorted(call_ms[3:])[len(call_ms[3:]) // 2] if len(call_ms) > 3 else None,
               "fallback_ops": sorted(str(op) for op in torch_neuronx.get_fallback_ops())}
