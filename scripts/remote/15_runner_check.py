@@ -53,6 +53,8 @@ def main():
     p.add_argument("--iters", type=int, default=10)
     p.add_argument("--stock", action="store_true")
     p.add_argument("--constants", choices=["block", "shared"], default="block")
+    p.add_argument("--chain", choices=["none", "half", "block"], default="block")
+    p.add_argument("--no-compile-edges", action="store_true")
     args = p.parse_args()
 
     ref = torch.load(os.path.join(OUT, f"ref_{args.latent}_b{args.batch}.pt"))
@@ -71,7 +73,8 @@ def main():
             del stock
 
         t0 = time.time()
-        runner = KernelDiT(cp2.build_model(sd, dtype=bf), constants=args.constants).to("neuron")
+        runner = KernelDiT(cp2.build_model(sd, dtype=bf), constants=args.constants, chain=args.chain,
+                           compile_edges=not args.no_compile_edges).to("neuron")
         result["build_s"] = round(time.time() - t0, 1)
         result["kernels"] = runner.summary()
         t0 = time.time()
@@ -84,6 +87,17 @@ def main():
                             "vs_cpu_bf16": compare(out_k, ref["out_cpu_bf16"])}
         if args.stock:
             result["runner"]["vs_stock_eager"] = compare(out_k, out_stock)
+        # Nvidia GPU에서 같은 입력으로 뽑은 출력(02_dit_check.py --stage gpu)이 있으면 그것과도 비교한다.
+        gpu_path = os.path.join(OUT, f"gpu_{args.latent}_b{args.batch}.pt")
+        if os.path.exists(gpu_path):
+            gpu = torch.load(gpu_path)
+            result["gpu"] = {"name": gpu["gpu"], "torch": gpu["torch"],
+                             "gpu_bf16_vs_gpu_fp32": compare(gpu["out_gpu_bf16"], gpu["out_gpu_fp32"]),
+                             "cpu_bf16_vs_gpu_fp32": compare(ref["out_cpu_bf16"], gpu["out_gpu_fp32"])}
+            result["runner"]["vs_gpu_fp32"] = compare(out_k, gpu["out_gpu_fp32"])
+            result["runner"]["vs_gpu_bf16"] = compare(out_k, gpu["out_gpu_bf16"])
+            result["runner"]["error_ratio_to_gpu_bf16"] = round(
+                result["runner"]["vs_gpu_fp32"]["rel_l2"] / result["gpu"]["gpu_bf16_vs_gpu_fp32"]["rel_l2"], 3)
 
     result["fallback_ops"] = sorted(str(op) for op in torch_neuronx.get_fallback_ops())
     print(json.dumps(result, indent=2))

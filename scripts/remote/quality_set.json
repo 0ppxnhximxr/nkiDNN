@@ -1,0 +1,32 @@
+[
+  {
+    "name": "default_s1234",
+    "seed": 1234,
+    "prompt": "masterpiece, best quality, score_7, safe, 1girl, solo, long silver hair, blue eyes, white dress, standing in a flower field, wind, blue sky, clouds, looking at viewer, smile",
+    "negative": "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
+  },
+  {
+    "name": "cat_s1",
+    "seed": 1,
+    "prompt": "a cat",
+    "negative": ""
+  },
+  {
+    "name": "city_s4",
+    "seed": 4,
+    "prompt": "masterpiece, best quality, 2girls, night city street, neon signs, rain, reflections, umbrella, black coat, red scarf, cinematic lighting",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "abstract_s5",
+    "seed": 5,
+    "prompt": "abstract geometric pattern, black and white, high contrast, sharp lines, checkerboard, optical illusion",
+    "negative": "color, photo, realistic"
+  },
+  {
+    "name": "portrait_s7",
+    "seed": 7,
+    "prompt": "masterpiece, best quality, 1boy, close-up portrait, glasses, short black hair, library, warm lamp light, depth of field",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  }
+]

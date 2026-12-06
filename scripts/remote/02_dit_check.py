@@ -22,13 +22,13 @@ MODEL = os.path.expanduser("~/models/anima/split_files/diffusion_models/anima-ba
 OUT = os.path.expanduser("~/nkidnn/out")
 
 
-def build_dit(dtype):
+def build_dit(dtype, cuda=False):
     """ComfyUI의 Anima 클래스를 ModelPatcher 없이 직접 만들고 가중치를 싣는다."""
     sys.path.insert(0, COMFY)
     # ComfyUI는 --cpu 없이 뜨면 CUDA 장치를 찾다가 죽는다. 라이브러리로 쓸 때는
-    # model_management를 불러오기 전에 같은 플래그를 직접 켠다.
+    # model_management를 불러오기 전에 같은 플래그를 직접 켠다. GPU 기준을 뽑을 때만 끈다.
     import comfy.cli_args
-    comfy.cli_args.args.cpu = True
+    comfy.cli_args.args.cpu = not cuda
     # CPU 모드의 기본 어텐션(sub-quadratic)은 장치의 남은 메모리를 CUDA 방식으로
     # 조회해서 neuron 장치에서 죽는다. PyTorch SDPA를 쓰게 한다.
     comfy.cli_args.args.use_pytorch_cross_attention = True
@@ -112,6 +112,52 @@ def stage_cpu(args, ref_path):
     print("saved", ref_path)
 
 
+def stage_gpu(args, ref_path):
+    """CPU 단계가 만든 입력을 Nvidia GPU에서 FP32와 BF16으로 통과시킨다. GPU 기준 인스턴스에서 실행한다.
+
+    ref_<latent>_b<batch>.pt 를 Trn2 인스턴스에서 가져다 둔다. 결과는 gpu_<latent>_b<batch>.pt 다.
+    """
+    ref = torch.load(ref_path)
+    dit, info = build_dit(torch.float32, cuda=True)
+    name = torch.cuda.get_device_name(0)
+    print(f"torch {torch.__version__}, gpu {name}")
+    x, t, ctx = ref["x"].cuda(), ref["t"].cuda(), ref["ctx"].cuda()
+
+    def timed(fn):
+        fn()                                   # 예열
+        torch.cuda.synchronize()
+        times = []
+        out = None
+        for _ in range(args.repeats):
+            t0 = time.time()
+            out = fn()
+            torch.cuda.synchronize()
+            times.append(round((time.time() - t0) * 1000, 1))
+        return out.float().cpu(), sorted(times)
+
+    with torch.inference_mode():
+        dit = dit.cuda()
+        out32, ms32 = timed(lambda: dit(x, t, ctx))
+        dit = dit.to(torch.bfloat16)
+        xb, cb = x.to(torch.bfloat16), ctx.to(torch.bfloat16)
+        out16, ms16 = timed(lambda: dit(xb, t, cb))
+
+    result = {
+        "gpu": name, "torch": str(torch.__version__), "latent": args.latent, "batch": args.batch,
+        "gpu_fp32_vs_cpu_fp32": compare(out32, ref["out_fp32"]),
+        "gpu_bf16_vs_gpu_fp32": compare(out16, out32),
+        "gpu_bf16_vs_cpu_fp32": compare(out16, ref["out_fp32"]),
+        "gpu_bf16_vs_cpu_bf16": compare(out16, ref["out_cpu_bf16"]),
+        "cpu_bf16_vs_cpu_fp32": compare(ref["out_cpu_bf16"], ref["out_fp32"]),
+        "gpu_fp32_forward_ms": ms32, "gpu_bf16_forward_ms": ms16,
+    }
+    print(json.dumps(result, indent=2))
+    torch.save({"out_gpu_fp32": out32, "out_gpu_bf16": out16, "gpu": name, "torch": str(torch.__version__)},
+               os.path.join(OUT, f"gpu_{args.latent}_b{args.batch}.pt"))
+    with open(os.path.join(OUT, f"gpu_{args.latent}_b{args.batch}.json"), "w") as f:
+        json.dump(result, f, indent=2)
+
+
 def stage_neuron(args, ref_path):
     import torch_neuronx
 
@@ -154,7 +200,7 @@ def stage_neuron(args, ref_path):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--stage", choices=["cpu", "neuron"], required=True)
+    p.add_argument("--stage", choices=["cpu", "neuron", "gpu"], required=True)
     p.add_argument("--latent", type=int, default=64, help="latent 한 변 길이. 64는 512x512 이미지, 128은 1024x1024")
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--repeats", type=int, default=2)
@@ -164,6 +210,8 @@ def main():
     ref_path = os.path.join(OUT, f"ref_{args.latent}_b{args.batch}.pt")
     if args.stage == "cpu":
         stage_cpu(args, ref_path)
+    elif args.stage == "gpu":
+        stage_gpu(args, ref_path)
     else:
         stage_neuron(args, ref_path)
 

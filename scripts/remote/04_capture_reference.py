@@ -42,11 +42,19 @@ def log(msg):
     print(msg, flush=True)
 
 
+DEVICE = "cpu"   # main()이 --device로 바꾼다. "cuda"면 DiT만 GPU에서 돌린다.
+
+
 def import_comfy():
     """ComfyUI를 라이브러리로 불러온다. 플래그는 model_management import 전에 켜야 한다."""
     sys.path.insert(0, COMFY)
     import comfy.cli_args
-    comfy.cli_args.args.cpu = True
+    if DEVICE == "cpu":
+        comfy.cli_args.args.cpu = True
+    else:
+        # GPU 기준: DiT만 GPU에 두고 VAE는 CPU(FP32)에 둔다. 텍스트 인코더도 CPU에 싣는다(run 참고).
+        # 그러면 CPU 기준과 조건·복호가 같아서 차이가 DiT 계산에서만 나온다.
+        comfy.cli_args.args.cpu_vae = True
     comfy.cli_args.args.use_pytorch_cross_attention = True
     import logging
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", force=True)
@@ -69,7 +77,12 @@ def load_unet(nodes, precision):
     import comfy.sd
     import folder_paths
 
-    if precision == "fp32":
+    if DEVICE != "cpu":
+        # GPU에서는 기본 dtype이 장치에 따라 달라지므로 둘 다 명시해서 싣는다.
+        want_dtype = torch.float32 if precision == "fp32" else torch.bfloat16
+        path = folder_paths.get_full_path_or_raise("diffusion_models", UNET_NAME)
+        model = comfy.sd.load_diffusion_model(path, model_options={"dtype": want_dtype})
+    elif precision == "fp32":
         # 공식 워크플로와 같은 UNETLoader(weight_dtype default). CPU에서는 FP32로 잡힌다.
         (model,) = nodes.UNETLoader().load_unet(UNET_NAME, "default")
     else:
@@ -100,6 +113,8 @@ def load_unet(nodes, precision):
         "multiplier": float(getattr(bm.model_sampling, "multiplier", float("nan"))),
         "latent_format": type(bm.latent_format).__name__,
         "num_blocks": len(bm.diffusion_model.blocks),
+        "load_device": str(model.load_device),
+        "device_name": torch.cuda.get_device_name(0) if DEVICE != "cpu" else "cpu",
     }
     want = torch.float32 if precision == "fp32" else torch.bfloat16
     if bm.get_dtype_inference() != want or bm.manual_cast_dtype is not None:
@@ -351,7 +366,7 @@ def run(args, precision):
         os.makedirs(cap_dir, exist_ok=True)
 
     settings = {
-        "precision_dit": precision, "width": args.size, "height": args.size, "seed": args.seed,
+        "device_dit": DEVICE, "precision_dit": precision, "width": args.size, "height": args.size, "seed": args.seed,
         "steps": args.steps, "cfg": args.cfg, "sampler": args.sampler, "scheduler": args.scheduler,
         "denoise": 1.0, "prompt": PROMPT, "negative": NEGATIVE, "unet": UNET_NAME,
         "clip": CLIP_NAME, "clip_type": "stable_diffusion", "vae": VAE_NAME,
@@ -366,7 +381,10 @@ def run(args, precision):
         log(f"model: {json.dumps(model_info)}")
 
         t0 = time.time()
-        (clip,) = nodes.CLIPLoader().load_clip(CLIP_NAME, "stable_diffusion")
+        if DEVICE == "cpu":
+            (clip,) = nodes.CLIPLoader().load_clip(CLIP_NAME, "stable_diffusion")
+        else:
+            (clip,) = nodes.CLIPLoader().load_clip(CLIP_NAME, "stable_diffusion", device="cpu")
         (vae,) = nodes.VAELoader().load_vae(VAE_NAME)
         times["load_clip_vae_s"] = time.time() - t0
 
@@ -597,8 +615,11 @@ def main():
     p.add_argument("--prompt", default=None, help="다른 프롬프트로 기준을 만들 때. --out-root도 바꿔 기본 기준을 덮어쓰지 않게 한다")
     p.add_argument("--negative", default=None)
     p.add_argument("--threads", type=int, default=0, help="CPU 스레드 수 제한(0이면 기본값)")
+    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
+                   help="DiT를 돌릴 장치. cuda면 GPU 기준이다(텍스트 인코더와 VAE는 CPU에 둔다)")
     args = p.parse_args()
-    global PROMPT, NEGATIVE
+    global PROMPT, NEGATIVE, DEVICE
+    DEVICE = args.device
     if args.prompt is not None or args.negative is not None:
         if os.path.abspath(args.out_root) == os.path.abspath(os.path.expanduser("~/nkidnn/out")):
             p.error("--prompt/--negative need a different --out-root (the default reference must not be overwritten)")
