@@ -52,6 +52,9 @@ def main():
     p.add_argument("--tag", default="")
     p.add_argument("--runner", action="store_true",
                    help="커널만으로 도는 실행기(KernelDiT)를 쓴다. 잔차 스트림이 특징 우선으로 유지된다")
+    p.add_argument("--devices", default="neuron",
+                   help="--runner가 쓸 장치 목록. 둘 이상이면 배치를 장치에 나눠 동시에 돌린다. "
+                        "die가 다른 코어 둘은 NEURON_RT_VISIBLE_CORES=1-2 에서 neuron:0,neuron:1 이다")
     p.add_argument("--kernels", default="", help="NKI 커널로 바꿀 절반: mlp,self_attn,cross_attn")
     p.add_argument("--general-path", choices=["kernel", "stock"], default="kernel",
                    help="점수 상한이 넓은 블록의 어텐션을 커널 일반 경로로 할지 기준 구현으로 둘지")
@@ -69,7 +72,11 @@ def main():
     p.add_argument("--out-root", default=os.path.expanduser("~/nkidnn/out"))
     args = p.parse_args()
 
-    tag = args.tag or ("trn2_runner" if args.runner else f"trn2_{args.mode}" + ("_kernels" if args.kernels else ""))
+    devices = args.devices.split(",")
+    if len(devices) > 1 and not args.runner:
+        p.error("--devices with more than one device needs --runner")
+    runner_tag = "trn2_runner" + (f"_{len(devices)}core" if len(devices) > 1 else "")
+    tag = args.tag or (runner_tag if args.runner else f"trn2_{args.mode}" + ("_kernels" if args.kernels else ""))
     out_dir = os.path.join(args.out_root, "trn2")
     ref_dir = os.path.join(args.out_root, "reference")
     os.makedirs(out_dir, exist_ok=True)
@@ -87,40 +94,40 @@ def main():
         (latent,) = nodes.EmptyLatentImage().generate(args.size, args.size, 1)
 
         t0 = time.time()
-        ours = cp2.build_model(cp2.strip_state_dict_prefix(load_file(MODEL)), dtype=torch.bfloat16).to("neuron")
+        sd = cp2.strip_state_dict_prefix(load_file(MODEL))
         kernels = {}
-        if args.kernels:
-            from nkidnn.models.kernelized import attach_kernels, kernel_summary
-            ours = attach_kernels(ours, halves=tuple(args.kernels.split(",")), general_path=args.general_path,
-                                  constants=args.constants, window=args.window, check=args.check_attention)
-            kernels = {"halves": args.kernels, **kernel_summary(ours)}
-        fn = ours
-        if args.mode == "compile":
-            fn = torch.compile(ours, backend="neuron", fullgraph=True, dynamic=False)
-        times["build_s"] = round(time.time() - t0, 1)
-
         kv_cache = {}
         if args.runner:
+            from nkidnn.models.multicore import MultiCoreDiT
             from nkidnn.models.runner import KernelDiT
-            del ours
-            runner = KernelDiT(cp2.build_model(cp2.strip_state_dict_prefix(load_file(MODEL)), dtype=torch.bfloat16),
-                               constants=args.constants, window=args.window).to("neuron")
-            kernels = {"runner": True, **runner.summary()}
+            multi = MultiCoreDiT(lambda: KernelDiT(cp2.build_model(sd, dtype=torch.bfloat16),
+                                                   constants=args.constants, window=args.window), devices)
+            kernels = {"runner": True, "devices": devices, **multi.runners[0].summary()}
+        else:
+            ours = cp2.build_model(sd, dtype=torch.bfloat16).to("neuron")
+            if args.kernels:
+                from nkidnn.models.kernelized import attach_kernels, kernel_summary
+                ours = attach_kernels(ours, halves=tuple(args.kernels.split(",")), general_path=args.general_path,
+                                      constants=args.constants, window=args.window, check=args.check_attention)
+                kernels = {"halves": args.kernels, **kernel_summary(ours)}
+            fn = ours
+            if args.mode == "compile":
+                fn = torch.compile(ours, backend="neuron", fullgraph=True, dynamic=False)
+        times["build_s"] = round(time.time() - t0, 1)
 
         def trn2_forward(x, timesteps, context=None, **kwargs):
             t_call = time.time()
-            xn = x.to("neuron", torch.bfloat16).contiguous()
-            tn = timesteps.to("neuron", torch.float32).contiguous()
             if args.runner:
                 # 크로스 어텐션의 K/V는 프롬프트에만 의존한다. context가 바뀔 때만 다시 계산한다.
                 key = (tuple(context.shape), float(context.float().sum()), float(context.float().abs().max()))
                 if kv_cache.get("key") != key:
                     kv_cache["key"] = key
-                    kv_cache["kv"] = runner.prepare_context(context.to("neuron", torch.bfloat16).contiguous())
-                out = runner(xn, tn, context_kv=kv_cache["kv"])
+                    kv_cache["kv"] = multi.prepare_context(context)
+                out = multi(x, timesteps, kv_cache["kv"])
             else:
-                out = fn(xn, tn, context.to("neuron", torch.bfloat16).contiguous())
-            out = out.float().cpu()
+                xn = x.to("neuron", torch.bfloat16).contiguous()
+                tn = timesteps.to("neuron", torch.float32).contiguous()
+                out = fn(xn, tn, context.to("neuron", torch.bfloat16).contiguous()).float().cpu()
             call_ms.append(round((time.time() - t_call) * 1000, 1))
             return out
 
@@ -136,7 +143,8 @@ def main():
 
     final = samples["samples"].detach().float().clone()
     png = os.path.join(out_dir, f"anima_{tag}.png")
-    settings = {"dit": f"nkidnn on neuron, bf16, {args.mode}", "width": args.size, "height": args.size,
+    how = f"kernel runner on {len(devices)} core(s)" if args.runner else args.mode
+    settings = {"dit": f"nkidnn on neuron, bf16, {how}", "width": args.size, "height": args.size,
                 "seed": args.seed, "steps": args.steps, "cfg": args.cfg, "sampler": args.sampler,
                 "scheduler": args.scheduler}
     ref04.save_png(images[0], png, settings)
@@ -147,7 +155,7 @@ def main():
               "dit_call_ms_steady_median": sorted(call_ms[3:])[len(call_ms[3:]) // 2] if len(call_ms) > 3 else None,
               "fallback_ops": sorted(str(op) for op in torch_neuronx.get_fallback_ops())}
 
-    if args.kernels and args.check_attention:
+    if args.kernels and args.check_attention and not args.runner:
         from nkidnn.models.kernelized import attention_margins
         result["attention_margins"] = attention_margins(ours)
 
