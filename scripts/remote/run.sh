@@ -3,7 +3,9 @@
 #   bash ~/nkidnn/remote/run.sh ~/nkidnn/remote/02_dit_check.py --stage cpu
 set -euo pipefail
 
-export PATH=/opt/aws/neuron/bin:$PATH
+# torch-neuronx는 컴파일러(neuronx-cc)를 PATH에서 찾아 실행한다. 가상환경을
+# activate 없이 쓰면 "posix_spawn failed: No such file or directory"로 죽는다.
+export PATH="$HOME/venvs/anima/bin:/opt/aws/neuron/bin:$PATH"
 export NEURON_PLATFORM_TARGET_OVERRIDE=trn2
 # trn2.3xlarge의 시스템 기본값(neuron-ls의 logical-neuroncore-config)과 같게 둔다.
 export NEURON_LOGICAL_NC_CONFIG="${NEURON_LOGICAL_NC_CONFIG:-2}"

@@ -29,6 +29,9 @@ def build_dit(dtype):
     # model_management를 불러오기 전에 같은 플래그를 직접 켠다.
     import comfy.cli_args
     comfy.cli_args.args.cpu = True
+    # CPU 모드의 기본 어텐션(sub-quadratic)은 장치의 남은 메모리를 CUDA 방식으로
+    # 조회해서 neuron 장치에서 죽는다. PyTorch SDPA를 쓰게 한다.
+    comfy.cli_args.args.use_pytorch_cross_attention = True
     import comfy.model_detection
     import comfy.ops
     import comfy.utils

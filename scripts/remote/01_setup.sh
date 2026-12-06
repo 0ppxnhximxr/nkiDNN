@@ -17,6 +17,9 @@ echo "== [1/6] copy venv =="
 if [ ! -x "$VENV/bin/python" ]; then
     cp -a "$SRC_VENV" "$VENV"
 fi
+# bin 아래 스크립트(neuronx-cc 등)의 첫 줄이 원본 venv의 파이썬을 가리킨다.
+# 복사본을 가리키게 고쳐서 두 환경이 섞이지 않게 한다.
+grep -rlI "$SRC_VENV" "$VENV/bin" 2>/dev/null | xargs -r sed -i "s#$SRC_VENV#$VENV#g"
 PY="$VENV/bin/python"
 "$PY" -c "import sys, torch, torch_neuronx; print('prefix', sys.prefix); print('torch', torch.__version__, 'torch-neuronx', torch_neuronx.__version__)" 2>&1 | grep -v -i warning
 
