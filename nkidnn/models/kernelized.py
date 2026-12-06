@@ -8,7 +8,9 @@
 import torch
 from torch import nn
 
+from nkidnn.kernels.attention import attention_fm, choose_score_max, qk_norm_score_bound
 from nkidnn.kernels.ffn import ffn_half_fm
+from nkidnn.models.cosmos_predict2 import apply_rope_split_half
 
 P = 128
 
@@ -70,9 +72,111 @@ class KernelFeedForwardHalf(nn.Module):
         return to_token_major(out_T, B)
 
 
+def attention_core(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, score_max) -> torch.Tensor:
+    """q [B, Lq, H, dh], k와 v [B, Lk, H, dh] -> 어텐션 출력 [B, Lq, H*dh]. attention_fm 커널로 계산한다.
+
+    커널은 배치를 head에 접어 받는다: q와 k는 [B*H*dh, L](샘플, head, 특징 순), v는 [Lk, B*H*dh].
+    """
+    B, Lq, H, dh = q.shape
+    Lk = k.shape[1]
+    q_T = q.permute(0, 2, 3, 1).reshape(B * H * dh, Lq).contiguous()
+    k_T = k.permute(0, 2, 3, 1).reshape(B * H * dh, Lk).contiguous()
+    v_t = v.permute(1, 0, 2, 3).reshape(Lk, B * H * dh).contiguous()
+    o_T = attention_fm(q_T, k_T, v_t, B * H, score_max=score_max)
+    return o_T.reshape(B, H, dh, Lq).permute(0, 3, 1, 2).reshape(B, Lq, H * dh)
+
+
+class KernelSelfAttentionHalf(nn.Module):
+    """SelfAttentionHalf의 SDPA만 attention_fm 커널로 바꾼다.
+
+    정규화, QKV 투영, QK 정규화, RoPE, 출력 투영은 아직 기준 구현의 PyTorch 연산이다.
+    이 부분이 커널(attn_proj)로 바뀌면 배치 변환과 함께 없어진다.
+    """
+
+    def __init__(self, half: nn.Module, score_max):
+        super().__init__()
+        # 이름을 half로 두면 nn.Module.half() 메서드에 가려진다.
+        self.ref = half
+        self.score_max = score_max
+
+    def forward(self, x, emb, adaln_lora, rope):
+        h = self.ref
+        shift, scale, gate = h.modulation(emb, adaln_lora)
+        hn = h.normalize(x, shift, scale, emb.dtype)
+        B, L, _ = hn.shape
+        heads = (B, L, h.num_heads, h.head_dim)
+        q = apply_rope_split_half(h.q_norm(h.q_proj(hn).view(heads)), rope)
+        k = apply_rope_split_half(h.k_norm(h.k_proj(hn).view(heads)), rope)
+        v = h.v_proj(hn).view(heads)
+        o = h.output_proj(attention_core(q, k, v, self.score_max))
+        return h.gated_residual(x, gate, o)
+
+
+class KernelCrossAttentionHalf(nn.Module):
+    """CrossAttentionHalf의 SDPA만 attention_fm 커널로 바꾼다."""
+
+    def __init__(self, half: nn.Module, score_max):
+        super().__init__()
+        # 이름을 half로 두면 nn.Module.half() 메서드에 가려진다.
+        self.ref = half
+        self.score_max = score_max
+
+    def forward(self, x, emb, adaln_lora, context, kv=None):
+        h = self.ref
+        shift, scale, gate = h.modulation(emb, adaln_lora)
+        hn = h.normalize(x, shift, scale, emb.dtype)
+        B, L, _ = hn.shape
+        q = h.q_norm(h.q_proj(hn).view(B, L, h.num_heads, h.head_dim))
+        k, v = kv if kv is not None else h.context_kv(context)
+        o = h.output_proj(attention_core(q, k, v, self.score_max))
+        return h.gated_residual(x, gate, o)
+
+
+def _score_bounds(halves, rope_split_half: bool):
+    """블록별 점수 상한. QK 정규화 가중치에서 나온다."""
+    bounds = []
+    for h in halves:
+        w_q = h.q_norm.weight.detach().float().cpu().tolist()
+        w_k = h.k_norm.weight.detach().float().cpu().tolist()
+        bounds.append(qk_norm_score_bound(w_q, w_k, h.head_dim, rope_split_half=rope_split_half))
+    return bounds
+
+
+def shared_score_max(bounds, window: float = 64.0):
+    """블록별 상한 -> 블록별 score_max. 빠른 경로를 쓰는 블록은 상수 하나를 같이 쓴다.
+
+    score_max는 커널의 컴파일 시점 상수라서 블록마다 다르면 블록 수만큼 커널을 컴파일한다.
+    커널의 결과는 행 최대값이 [C-75, C+75] 안이면 C에 의존하지 않으므로, 빠른 경로가 가능한
+    블록(상한 <= window)의 상한 중 최대값 하나를 모두가 쓴다. 상한이 window를 넘는 블록은
+    None(일반 경로)이다.
+    """
+    fast = [b for b in bounds if choose_score_max(b, window) is not None]
+    shared = max(fast) if fast else None
+    return [shared if choose_score_max(b, window) is not None else None for b in bounds]
+
+
 def attach_kernels(model: nn.Module, halves=("mlp",)) -> nn.Module:
     """모델의 블록에서 지정한 절반을 커널 판으로 바꾼다. 모델은 이미 장치와 dtype이 정해져 있어야 한다."""
-    for block in model.blocks:
-        if "mlp" in halves:
+    if "self_attn" in halves:
+        cs = shared_score_max(_score_bounds([b.self_attn for b in model.blocks], rope_split_half=True))
+        for block, c in zip(model.blocks, cs):
+            block.self_attn = KernelSelfAttentionHalf(block.self_attn, c)
+    if "cross_attn" in halves:
+        cs = shared_score_max(_score_bounds([b.cross_attn for b in model.blocks], rope_split_half=False))
+        for block, c in zip(model.blocks, cs):
+            block.cross_attn = KernelCrossAttentionHalf(block.cross_attn, c)
+    if "mlp" in halves:
+        for block in model.blocks:
             block.mlp = KernelFeedForwardHalf(block.mlp)
     return model
+
+
+def kernel_summary(model: nn.Module) -> dict:
+    """어느 블록이 어느 경로를 쓰는지 요약한다(기록용)."""
+    out = {}
+    for name in ("self_attn", "cross_attn"):
+        cs = [getattr(getattr(b, name), "score_max", "stock") for b in model.blocks]
+        if cs and cs[0] != "stock":
+            out[name] = {"shared_score_max": next((c for c in cs if c is not None), None),
+                         "general_path_blocks": [i for i, c in enumerate(cs) if c is None]}
+    return out

@@ -19,7 +19,7 @@ from safetensors.torch import load_file
 
 sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
 from nkidnn.models import cosmos_predict2 as cp2  # noqa: E402
-from nkidnn.models.kernelized import attach_kernels  # noqa: E402
+from nkidnn.models.kernelized import attach_kernels, kernel_summary  # noqa: E402
 
 OUT = os.path.expanduser("~/nkidnn/out")
 MODEL = os.path.expanduser("~/models/anima/split_files/diffusion_models/anima-base-v1.0.safetensors")
@@ -70,6 +70,7 @@ def main():
             del stock
 
         model = attach_kernels(cp2.build_model(sd, dtype=bf).to("neuron"), halves=tuple(args.halves.split(",")))
+        result["kernels"] = kernel_summary(model)
         out_k, first, times = timed(lambda: model(x, t, ctx), args.iters)
         result["kernel_eager"] = {"first_s": first, "call_ms": times, "vs_fp32": compare(out_k, ref["out_fp32"])}
         if not args.skip_stock:
