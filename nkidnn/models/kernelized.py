@@ -5,6 +5,8 @@
 세 절반이 다 커널이 되면 잔차 스트림을 특징 우선으로 유지하고 이 변환을 없앤다.
 """
 
+import math
+
 import torch
 from torch import nn
 
@@ -13,6 +15,7 @@ from nkidnn.kernels.ffn import ffn_half_fm
 from nkidnn.models.cosmos_predict2 import apply_rope_split_half
 
 P = 128
+LN2 = math.log(2.0)
 
 
 def tile_weight(w: torch.Tensor) -> torch.Tensor:
@@ -72,17 +75,25 @@ class KernelFeedForwardHalf(nn.Module):
         return to_token_major(out_T, B)
 
 
-def attention_core(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, score_max) -> torch.Tensor:
+def attention_core(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, score_max, den_log=None) -> torch.Tensor:
     """q [B, Lq, H, dh], k와 v [B, Lk, H, dh] -> 어텐션 출력 [B, Lq, H*dh]. attention_fm 커널로 계산한다.
 
     커널은 배치를 head에 접어 받는다: q와 k는 [B*H*dh, L](샘플, head, 특징 순), v는 [Lk, B*H*dh].
+    den_log에 리스트를 주면 빠른 경로의 softmax 분모를 같이 받아 (log 최소, log 최대)를 덧붙인다.
+    분모의 log는 "query의 최대 점수 - C'"에서 그 값 + ln(Lk) 사이라서, 상수 C가 얼마나 여유
+    있는지 보는 검증용 수치다. 이 모드는 커널이 따로 컴파일되고 4~5% 느리다.
     """
     B, Lq, H, dh = q.shape
     Lk = k.shape[1]
     q_T = q.permute(0, 2, 3, 1).reshape(B * H * dh, Lq).contiguous()
     k_T = k.permute(0, 2, 3, 1).reshape(B * H * dh, Lk).contiguous()
     v_t = v.permute(1, 0, 2, 3).reshape(Lk, B * H * dh).contiguous()
-    o_T = attention_fm(q_T, k_T, v_t, B * H, score_max=score_max)
+    if den_log is not None and score_max is not None:
+        o_T, den = attention_fm(q_T, k_T, v_t, B * H, score_max=score_max, check=True)
+        log_den = den.float().log()
+        den_log.append((log_den.amin().item(), log_den.amax().item()))
+    else:
+        o_T = attention_fm(q_T, k_T, v_t, B * H, score_max=score_max)
     return o_T.reshape(B, H, dh, Lq).permute(0, 3, 1, 2).reshape(B, Lq, H * dh)
 
 
@@ -93,11 +104,12 @@ class KernelSelfAttentionHalf(nn.Module):
     이 부분이 커널(attn_proj)로 바뀌면 배치 변환과 함께 없어진다.
     """
 
-    def __init__(self, half: nn.Module, score_max):
+    def __init__(self, half: nn.Module, score_max, check: bool = False):
         super().__init__()
         # 이름을 half로 두면 nn.Module.half() 메서드에 가려진다.
         self.ref = half
         self.score_max = score_max
+        self.den_log = [] if check else None
 
     def forward(self, x, emb, adaln_lora, rope):
         h = self.ref
@@ -108,18 +120,18 @@ class KernelSelfAttentionHalf(nn.Module):
         q = apply_rope_split_half(h.q_norm(h.q_proj(hn).view(heads)), rope)
         k = apply_rope_split_half(h.k_norm(h.k_proj(hn).view(heads)), rope)
         v = h.v_proj(hn).view(heads)
-        o = h.output_proj(attention_core(q, k, v, self.score_max))
+        o = h.output_proj(attention_core(q, k, v, self.score_max, self.den_log))
         return h.gated_residual(x, gate, o)
 
 
 class KernelCrossAttentionHalf(nn.Module):
     """CrossAttentionHalf의 SDPA만 attention_fm 커널로 바꾼다."""
 
-    def __init__(self, half: nn.Module, score_max):
+    def __init__(self, half: nn.Module, score_max, check: bool = False):
         super().__init__()
-        # 이름을 half로 두면 nn.Module.half() 메서드에 가려진다.
         self.ref = half
         self.score_max = score_max
+        self.den_log = [] if check else None
 
     def forward(self, x, emb, adaln_lora, context, kv=None):
         h = self.ref
@@ -128,7 +140,7 @@ class KernelCrossAttentionHalf(nn.Module):
         B, L, _ = hn.shape
         q = h.q_norm(h.q_proj(hn).view(B, L, h.num_heads, h.head_dim))
         k, v = kv if kv is not None else h.context_kv(context)
-        o = h.output_proj(attention_core(q, k, v, self.score_max))
+        o = h.output_proj(attention_core(q, k, v, self.score_max, self.den_log))
         return h.gated_residual(x, gate, o)
 
 
@@ -142,38 +154,57 @@ def _score_bounds(halves, rope_split_half: bool):
     return bounds
 
 
-def shared_score_max(bounds, window: float = 64.0):
-    """블록별 상한 -> 블록별 score_max. 빠른 경로를 쓰는 블록은 상수 하나를 같이 쓴다.
+def block_score_max(bounds, window: float = 59.0, step: float = 8 * LN2):
+    """블록별 점수 상한 -> 블록별 score_max(빠른 경로 상수). None이면 일반 경로다.
 
-    score_max는 커널의 컴파일 시점 상수라서 블록마다 다르면 블록 수만큼 커널을 컴파일한다.
-    커널의 결과는 행 최대값이 [C-75, C+75] 안이면 C에 의존하지 않으므로, 빠른 경로가 가능한
-    블록(상한 <= window)의 상한 중 최대값 하나를 모두가 쓴다. 상한이 window를 넘는 블록은
-    None(일반 경로)이다.
+    빠른 경로의 조건은 "모든 query의 최대 점수가 C - 60 이상"이다. C가 클수록 이 여유가 줄어들므로
+    블록마다 자기 상한에 맞는 상수를 쓴다. 다만 score_max는 커널의 컴파일 시점 상수라서 값이 다르면
+    커널이 하나씩 더 컴파일된다. 그래서 상한을 step 간격으로 올림해 상수 종류를 몇 개로 줄인다
+    (step은 ln2의 배수로 둔다. 커널이 C를 ln2 배수로 올림하므로 손해가 없다).
+    올림한 상수가 window를 넘는 블록은 일반 경로를 쓴다. window는 query의 최대 점수가 0 이상이라는
+    가정에서 59까지 안전하다. 그 가정을 믿지 않으려면 window를 줄인다.
+    """
+    out = []
+    for b in bounds:
+        c = math.ceil(b / step) * step
+        out.append(c if choose_score_max(c, window) is not None else None)
+    return out
+
+
+def shared_score_max(bounds, window: float = 59.0):
+    """블록별 상한 -> 빠른 경로 블록이 상수 하나를 같이 쓰는 설정. 커널을 종류당 하나만 컴파일한다.
+
+    상수가 가장 큰 블록에 맞춰지므로 상한이 작은 블록은 여유를 잃는다. 컴파일 시간을 줄여야 하는
+    측정용이고, 기본값은 block_score_max다.
     """
     fast = [b for b in bounds if choose_score_max(b, window) is not None]
     shared = max(fast) if fast else None
     return [shared if choose_score_max(b, window) is not None else None for b in bounds]
 
 
-def attach_kernels(model: nn.Module, halves=("mlp",), general_path: str = "kernel") -> nn.Module:
+def attach_kernels(model: nn.Module, halves=("mlp",), general_path: str = "kernel",
+                   constants: str = "block", window: float = 59.0, check: bool = False) -> nn.Module:
     """모델의 블록에서 지정한 절반을 커널 판으로 바꾼다. 모델은 이미 장치와 dtype이 정해져 있어야 한다.
 
-    general_path="stock"이면 점수 상한이 넓어 커널의 일반 경로가 필요한 블록은 기준 구현 그대로 둔다.
-    커널의 일반 경로를 검증하기 전에 나머지 커널만 따로 재려는 측정용 설정이다.
+    constants: "block"이면 블록마다 자기 상한을 올림한 상수, "shared"면 종류당 상수 하나.
+    window: 상수가 이 값을 넘는 블록은 일반 경로(정확한 query별 최대값)를 쓴다.
+    general_path="stock"이면 일반 경로가 필요한 블록을 기준 구현 그대로 둔다(측정용).
+    check=True면 빠른 경로의 softmax 분모 범위를 기록한다(attention_margins로 읽는다).
     """
-    assert general_path in ("kernel", "stock")
+    assert general_path in ("kernel", "stock") and constants in ("block", "shared")
+    pick = block_score_max if constants == "block" else shared_score_max
     if "self_attn" in halves:
-        cs = shared_score_max(_score_bounds([b.self_attn for b in model.blocks], rope_split_half=True))
+        cs = pick(_score_bounds([b.self_attn for b in model.blocks], rope_split_half=True), window)
         for block, c in zip(model.blocks, cs):
             if c is None and general_path == "stock":
                 continue
-            block.self_attn = KernelSelfAttentionHalf(block.self_attn, c)
+            block.self_attn = KernelSelfAttentionHalf(block.self_attn, c, check)
     if "cross_attn" in halves:
-        cs = shared_score_max(_score_bounds([b.cross_attn for b in model.blocks], rope_split_half=False))
+        cs = pick(_score_bounds([b.cross_attn for b in model.blocks], rope_split_half=False), window)
         for block, c in zip(model.blocks, cs):
             if c is None and general_path == "stock":
                 continue
-            block.cross_attn = KernelCrossAttentionHalf(block.cross_attn, c)
+            block.cross_attn = KernelCrossAttentionHalf(block.cross_attn, c, check)
     if "mlp" in halves:
         for block in model.blocks:
             block.mlp = KernelFeedForwardHalf(block.mlp)
@@ -186,7 +217,28 @@ def kernel_summary(model: nn.Module) -> dict:
     for name in ("self_attn", "cross_attn"):
         cs = [getattr(getattr(b, name), "score_max", "stock") for b in model.blocks]
         if any(c != "stock" for c in cs):
-            out[name] = {"shared_score_max": next((c for c in cs if c not in (None, "stock")), None),
+            consts = sorted({round(c, 3) for c in cs if c not in (None, "stock")})
+            out[name] = {"score_max_values": consts,
+                         "score_max_per_block": [c if c in (None, "stock") else round(c, 2) for c in cs],
                          "general_path_blocks": [i for i, c in enumerate(cs) if c is None],
                          "stock_blocks": [i for i, c in enumerate(cs) if c == "stock"]}
+    return out
+
+
+def attention_margins(model: nn.Module) -> dict:
+    """check=True로 돌린 뒤, 블록별 softmax 분모 log의 최소·최대를 모은다.
+
+    빠른 경로의 조건은 log 분모가 -60 이상이다. 최소값이 -60에서 얼마나 떨어져 있는지가 여유다.
+    """
+    out = {}
+    for name in ("self_attn", "cross_attn"):
+        rows = []
+        for i, b in enumerate(model.blocks):
+            log = getattr(getattr(b, name), "den_log", None)
+            if log:
+                rows.append({"block": i, "score_max": round(getattr(b, name).score_max, 2), "calls": len(log),
+                             "log_den_min": round(min(lo for lo, _ in log), 2),
+                             "log_den_max": round(max(hi for _, hi in log), 2)})
+        if rows:
+            out[name] = {"worst_log_den_min": min(r["log_den_min"] for r in rows), "per_block": rows}
     return out

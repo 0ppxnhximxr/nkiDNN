@@ -53,6 +53,11 @@ def main():
     p.add_argument("--kernels", default="", help="NKI 커널로 바꿀 절반: mlp,self_attn,cross_attn")
     p.add_argument("--general-path", choices=["kernel", "stock"], default="kernel",
                    help="점수 상한이 넓은 블록의 어텐션을 커널 일반 경로로 할지 기준 구현으로 둘지")
+    p.add_argument("--constants", choices=["block", "shared"], default="block",
+                   help="어텐션 빠른 경로 상수를 블록별로 둘지 종류당 하나로 둘지")
+    p.add_argument("--window", type=float, default=59.0, help="상수가 이 값을 넘는 블록은 일반 경로를 쓴다")
+    p.add_argument("--check-attention", action="store_true",
+                   help="빠른 경로의 softmax 분모 범위를 모든 호출에서 기록한다(상수의 여유 검증)")
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=30)
@@ -84,7 +89,8 @@ def main():
         kernels = {}
         if args.kernels:
             from nkidnn.models.kernelized import attach_kernels, kernel_summary
-            ours = attach_kernels(ours, halves=tuple(args.kernels.split(",")), general_path=args.general_path)
+            ours = attach_kernels(ours, halves=tuple(args.kernels.split(",")), general_path=args.general_path,
+                                  constants=args.constants, window=args.window, check=args.check_attention)
             kernels = {"halves": args.kernels, **kernel_summary(ours)}
         fn = ours
         if args.mode == "compile":
@@ -124,6 +130,10 @@ def main():
               "dit_calls": len(call_ms), "dit_call_ms_first3": call_ms[:3],
               "dit_call_ms_steady_median": sorted(call_ms[3:])[len(call_ms[3:]) // 2] if len(call_ms) > 3 else None,
               "fallback_ops": sorted(str(op) for op in torch_neuronx.get_fallback_ops())}
+
+    if args.kernels and args.check_attention:
+        from nkidnn.models.kernelized import attention_margins
+        result["attention_margins"] = attention_margins(ours)
 
     # 기준과 비교한다. 같은 설정으로 만든 기준일 때만 의미가 있다.
     img = load_png(png)
