@@ -1,0 +1,146 @@
+"""Anima Base 이미지를 Trn2에서 생성해 CPU 기준 이미지와 비교한다. 인스턴스에서 실행한다.
+
+    bash ~/nkidnn/remote/run.sh ~/nkidnn/remote/11_generate_trn2.py --mode compile
+
+샘플러, 텍스트 인코더, VAE는 04_capture_reference.py와 똑같이 ComfyUI의 노드 함수를
+CPU에서 쓴다. DiT만 우리 구현(nkidnn.models.cosmos_predict2)을 neuron 장치에서 BF16으로
+돌린다. 그래서 기준 이미지와의 차이는 DiT의 계산 차이에서만 나온다.
+먼저 04_capture_reference.py --stage all 로 기준 이미지와 latent를 만들어 둔다.
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import torch_neuronx  # noqa: F401
+from safetensors.torch import load_file
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("capture_reference", os.path.join(HERE, "04_capture_reference.py"))
+ref04 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ref04)
+
+sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
+from nkidnn.models import cosmos_predict2 as cp2  # noqa: E402
+
+MODEL = os.path.join(ref04.MODELS, "diffusion_models", ref04.UNET_NAME)
+
+
+def rel_l2(a, b):
+    a, b = a.float(), b.float()
+    return ((a - b).norm() / b.norm()).item()
+
+
+def psnr(a, b):
+    mse = float(np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2))
+    return float("inf") if mse == 0 else 10.0 * np.log10(255.0 ** 2 / mse)
+
+
+def load_png(path):
+    from PIL import Image
+    return np.asarray(Image.open(path).convert("RGB"))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--mode", choices=["compile", "eager"], default="compile")
+    p.add_argument("--tag", default="")
+    p.add_argument("--size", type=int, default=1024)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--steps", type=int, default=30)
+    p.add_argument("--cfg", type=float, default=4.5)
+    p.add_argument("--sampler", default="euler")
+    p.add_argument("--scheduler", default="simple")
+    p.add_argument("--out-root", default=os.path.expanduser("~/nkidnn/out"))
+    args = p.parse_args()
+
+    tag = args.tag or f"trn2_{args.mode}"
+    out_dir = os.path.join(args.out_root, "trn2")
+    ref_dir = os.path.join(args.out_root, "reference")
+    os.makedirs(out_dir, exist_ok=True)
+
+    nodes = ref04.import_comfy()
+    times = {}
+    call_ms = []
+    with torch.inference_mode():
+        # 샘플러가 쓰는 ComfyUI 모델 객체. 안의 DiT forward만 아래에서 바꿔 끼운다.
+        (model,) = nodes.UNETLoader().load_unet(ref04.UNET_NAME, "default")
+        (clip,) = nodes.CLIPLoader().load_clip(ref04.CLIP_NAME, "stable_diffusion")
+        (vae,) = nodes.VAELoader().load_vae(ref04.VAE_NAME)
+        (positive,) = nodes.CLIPTextEncode().encode(clip, ref04.PROMPT)
+        (negative,) = nodes.CLIPTextEncode().encode(clip, ref04.NEGATIVE)
+        (latent,) = nodes.EmptyLatentImage().generate(args.size, args.size, 1)
+
+        t0 = time.time()
+        ours = cp2.build_model(cp2.strip_state_dict_prefix(load_file(MODEL)), dtype=torch.bfloat16).to("neuron")
+        fn = ours
+        if args.mode == "compile":
+            fn = torch.compile(ours, backend="neuron", fullgraph=True, dynamic=False)
+        times["build_s"] = round(time.time() - t0, 1)
+
+        def trn2_forward(x, timesteps, context=None, **kwargs):
+            t_call = time.time()
+            out = fn(
+                x.to("neuron", torch.bfloat16).contiguous(),
+                timesteps.to("neuron", torch.float32).contiguous(),
+                context.to("neuron", torch.bfloat16).contiguous(),
+            )
+            out = out.float().cpu()
+            call_ms.append(round((time.time() - t_call) * 1000, 1))
+            return out
+
+        model.model.diffusion_model.forward = trn2_forward
+
+        t0 = time.time()
+        (samples,) = nodes.KSampler().sample(model, args.seed, args.steps, args.cfg, args.sampler, args.scheduler,
+                                             positive, negative, latent, denoise=1.0)
+        times["sample_s"] = round(time.time() - t0, 1)
+        t0 = time.time()
+        (images,) = nodes.VAEDecode().decode(vae, samples)
+        times["vae_decode_s"] = round(time.time() - t0, 1)
+
+    final = samples["samples"].detach().float().clone()
+    png = os.path.join(out_dir, f"anima_{tag}.png")
+    settings = {"dit": f"nkidnn on neuron, bf16, {args.mode}", "width": args.size, "height": args.size,
+                "seed": args.seed, "steps": args.steps, "cfg": args.cfg, "sampler": args.sampler,
+                "scheduler": args.scheduler}
+    ref04.save_png(images[0], png, settings)
+    torch.save({"samples": final, "settings": settings}, os.path.join(out_dir, f"anima_{tag}_latent.pt"))
+
+    result = {"tag": tag, "settings": settings, "times": times, "png": png,
+              "dit_calls": len(call_ms), "dit_call_ms_first3": call_ms[:3],
+              "dit_call_ms_steady_median": sorted(call_ms[3:])[len(call_ms[3:]) // 2] if len(call_ms) > 3 else None,
+              "fallback_ops": sorted(str(op) for op in torch_neuronx.get_fallback_ops())}
+
+    # 기준과 비교한다. 같은 설정으로 만든 기준일 때만 의미가 있다.
+    img = load_png(png)
+    for name in ("fp32", "bf16"):
+        lat_path = os.path.join(ref_dir, f"anima_{name}_latent.pt")
+        png_path = os.path.join(ref_dir, f"anima_{name}.png")
+        if os.path.exists(lat_path) and os.path.exists(png_path):
+            ref_lat = torch.load(lat_path)["samples"]
+            result[f"vs_cpu_{name}"] = {
+                "latent_rel_l2": rel_l2(final, ref_lat),
+                "png_psnr_db": round(psnr(img, load_png(png_path)), 2),
+            }
+    fp32_lat = os.path.join(ref_dir, "anima_fp32_latent.pt")
+    bf16_lat = os.path.join(ref_dir, "anima_bf16_latent.pt")
+    if os.path.exists(fp32_lat) and os.path.exists(bf16_lat):
+        result["band_cpu_bf16_vs_fp32"] = {
+            "latent_rel_l2": rel_l2(torch.load(bf16_lat)["samples"], torch.load(fp32_lat)["samples"]),
+            "png_psnr_db": round(psnr(load_png(os.path.join(ref_dir, "anima_bf16.png")),
+                                      load_png(os.path.join(ref_dir, "anima_fp32.png"))), 2),
+        }
+
+    print(json.dumps(result, indent=2))
+    with open(os.path.join(out_dir, f"anima_{tag}.json"), "w") as f:
+        json.dump(result, f, indent=2)
+
+
+if __name__ == "__main__":
+    main()
