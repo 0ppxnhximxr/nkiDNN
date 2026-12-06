@@ -55,6 +55,8 @@ def main():
     p.add_argument("--devices", default="neuron",
                    help="--runner가 쓸 장치 목록. 둘 이상이면 배치를 장치에 나눠 동시에 돌린다. "
                         "die가 다른 코어 둘은 NEURON_RT_VISIBLE_CORES=1-2 에서 neuron:0,neuron:1 이다")
+    p.add_argument("--chain", choices=["none", "half", "block"], default="block",
+                   help="--runner가 커널을 몇 개씩 한 NEFF로 묶어 부를지. block이면 블록 하나가 커널 하나다")
     p.add_argument("--kernels", default="", help="NKI 커널로 바꿀 절반: mlp,self_attn,cross_attn")
     p.add_argument("--general-path", choices=["kernel", "stock"], default="kernel",
                    help="점수 상한이 넓은 블록의 어텐션을 커널 일반 경로로 할지 기준 구현으로 둘지")
@@ -100,9 +102,9 @@ def main():
         if args.runner:
             from nkidnn.models.multicore import MultiCoreDiT
             from nkidnn.models.runner import KernelDiT
-            multi = MultiCoreDiT(lambda: KernelDiT(cp2.build_model(sd, dtype=torch.bfloat16),
-                                                   constants=args.constants, window=args.window), devices)
-            kernels = {"runner": True, "devices": devices, **multi.runners[0].summary()}
+            multi = MultiCoreDiT(lambda: KernelDiT(cp2.build_model(sd, dtype=torch.bfloat16), constants=args.constants,
+                                                   window=args.window, chain=args.chain), devices)
+            kernels = {"runner": True, "devices": devices, "chain": args.chain, **multi.runners[0].summary()}
         else:
             ours = cp2.build_model(sd, dtype=torch.bfloat16).to("neuron")
             if args.kernels:

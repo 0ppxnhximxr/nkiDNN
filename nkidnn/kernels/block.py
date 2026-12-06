@@ -1,0 +1,83 @@
+"""DiT 블록 하나를 커널 하나로 실행한다(커널 연결).
+
+    셀프 어텐션 절반:  attn_front_fm -> attention_fm -> attn_back_fm
+    크로스 어텐션 절반: attn_front_fm(q만) -> attention_fm -> attn_back_fm
+    FFN 절반:          ffn_half_fm
+
+절반 커널들을 그대로 차례로 부른다. @nki.jit 커널 안에서 부른 @nki.jit 커널은 바깥 커널에
+인라인되어 NEFF 하나가 된다. 중간 텐서(q, k, v, 어텐션 출력, 잔차)는 HBM에 남는다. 커널을
+따로 부를 때 드는 전환 비용(배치 1에서 호출당 약 30 µs, 블록당 7번)이 없어진다.
+
+커널 사이에는 물리 코어 장벽(nki.lnc.core_barrier)을 둔다. LNC 2에서는 두 물리 코어가 같은
+프로그램을 나눠 실행하는데, 커널마다 일을 나누는 축이 다르다(앞단·뒷단은 토큰 블록, 어텐션은
+head). 그래서 한 코어가 읽을 HBM 구간을 다른 코어가 쓰고, 한 커널 안에서는 이 코어 간 의존성이
+자동으로 지켜지지 않는다. 장벽이 없으면 아직 쓰이지 않은 값을 읽는다(측정: 출력이 17% 틀어짐).
+
+어텐션 상수(score_max)는 컴파일 시점 값이라 (셀프 상수, 크로스 상수) 조합마다 커널이 하나씩
+컴파일된다.
+"""
+
+import nki
+import nki.lnc as lnc
+
+from nkidnn.kernels.attention import attention_fm
+from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+from nkidnn.kernels.ffn import ffn_half_fm
+
+
+def _one(t):
+    return t[0] if isinstance(t, (tuple, list)) else t
+
+
+def _sync(*tensors):
+    """두 물리 코어가 이 HBM 텐서들을 다 쓴 뒤에야 다음 읽기가 나가게 한다."""
+    for t in tensors:
+        lnc.core_barrier(t, (0, 1))
+
+
+@nki.jit
+def self_half_fm(x_T, s1p, shift, gate, wq_t, wk_t, wv_t, q_norm_w, k_norm_w, rope_T, wo_t,
+                 heads, head_dim=128, score_max=None, eps=1e-6):
+    """셀프 어텐션 절반. x_T [D, B*L] -> [D, B*L]. heads는 배치를 접은 head 수(B*H)다."""
+    q, k, v = attn_front_fm(x_T, s1p, shift, wq_t, wk_t, wv_t, q_norm_w, k_norm_w, rope_T,
+                            head_dim=head_dim, eps=eps)
+    _sync(q, k, v)
+    o = attention_fm(q, k, v, heads, score_max=score_max)
+    _sync(o)
+    return attn_back_fm(x_T, o, gate, wo_t)
+
+
+@nki.jit
+def cross_half_chain_fm(x_T, s1p, shift, gate, wq_t, q_norm_w, k_T, v, wo_t,
+                        heads, head_dim=128, score_max=None, eps=1e-6):
+    """크로스 어텐션 절반. k_T [B*F, N], v [N, B*F]는 프롬프트당 한 번 계산해 둔 것이다."""
+    q = _one(attn_front_fm(x_T, s1p, shift, wq_t=wq_t, q_norm_w=q_norm_w, head_dim=head_dim, eps=eps))
+    _sync(q)
+    o = attention_fm(q, k_T, v, heads, score_max=score_max)
+    _sync(o)
+    return attn_back_fm(x_T, o, gate, wo_t)
+
+
+@nki.jit
+def dit_block_fm(x_T,
+                 sa_s1p, sa_shift, sa_gate, sa_wq, sa_wk, sa_wv, sa_qn, sa_kn, rope_T, sa_wo,
+                 ca_s1p, ca_shift, ca_gate, ca_wq, ca_qn, k_T, v, ca_wo,
+                 ff_s1p, ff_shift, ff_gate, ff_w1, ff_w2,
+                 heads, head_dim=128, self_score_max=None, cross_score_max=None, eps=1e-6):
+    """블록 하나(셀프 어텐션, 크로스 어텐션, FFN). x_T [D, B*L] -> [D, B*L]."""
+    q, k, v_s = attn_front_fm(x_T, sa_s1p, sa_shift, sa_wq, sa_wk, sa_wv, sa_qn, sa_kn, rope_T,
+                              head_dim=head_dim, eps=eps)
+    _sync(q, k, v_s)
+    o = attention_fm(q, k, v_s, heads, score_max=self_score_max)
+    _sync(o)
+    x1 = attn_back_fm(x_T, o, sa_gate, sa_wo)
+    _sync(x1)
+
+    q2 = _one(attn_front_fm(x1, ca_s1p, ca_shift, wq_t=ca_wq, q_norm_w=ca_qn, head_dim=head_dim, eps=eps))
+    _sync(q2)
+    o2 = attention_fm(q2, k_T, v, heads, score_max=cross_score_max)
+    _sync(o2)
+    x2 = attn_back_fm(x1, o2, ca_gate, ca_wo)
+    _sync(x2)
+
+    return ffn_half_fm(x2, ff_s1p, ff_shift, ff_gate, ff_w1, ff_w2, eps=eps)

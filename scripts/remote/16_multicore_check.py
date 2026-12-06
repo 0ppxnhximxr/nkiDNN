@@ -41,6 +41,7 @@ def main():
     p.add_argument("--cores", type=int, default=2)
     p.add_argument("--latent", type=int, default=128)
     p.add_argument("--iters", type=int, default=10)
+    p.add_argument("--chain", choices=["none", "half", "block"], default="block")
     args = p.parse_args()
 
     n = args.cores
@@ -48,7 +49,7 @@ def main():
     ref = torch.load(os.path.join(OUT, f"ref_{args.latent}_b2.pt"))
     sd = cp2.strip_state_dict_prefix(load_file(MODEL))
     bf = torch.bfloat16
-    result = {"cores": n, "latent": args.latent, "devices": torch.neuron.device_count()}
+    result = {"cores": n, "latent": args.latent, "devices": torch.neuron.device_count(), "chain": args.chain}
 
     # 코어 i는 샘플 i % 2 를 맡는다(배치 2의 두 샘플을 번갈아).
     runners, inputs = [], []
@@ -56,7 +57,7 @@ def main():
         for i in range(n):
             dev = f"neuron:{i}"
             s = i % 2
-            r = KernelDiT(cp2.build_model(sd, dtype=bf)).to(dev)
+            r = KernelDiT(cp2.build_model(sd, dtype=bf), chain=args.chain).to(dev)
             x = ref["x"][s:s + 1].to(dev, bf).contiguous()
             t = ref["t"][s:s + 1].to(dev).contiguous()
             kv = r.prepare_context(ref["ctx"][s:s + 1].to(dev, bf).contiguous())

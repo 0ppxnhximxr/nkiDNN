@@ -16,6 +16,7 @@ from torch import nn
 
 from nkidnn.kernels.attention import attention_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm, attn_qk_row_order, attn_v_group
+from nkidnn.kernels.block import cross_half_chain_fm, dit_block_fm, self_half_fm
 from nkidnn.kernels.ffn import ffn_half_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
 
@@ -59,8 +60,17 @@ class KernelDiT(nn.Module):
     커널 배치의 버퍼로 옮겨지고 ref.blocks는 비워진다.
     """
 
-    def __init__(self, ref: nn.Module, window: float = 59.0, constants: str = "block"):
+    def __init__(self, ref: nn.Module, window: float = 59.0, constants: str = "block", chain: str = "none",
+                 compile_edges: bool = False):
         super().__init__()
+        if chain not in ("none", "half", "block"):
+            raise ValueError("chain must be 'none', 'half' or 'block'")
+        self.chain = chain      # 커널을 몇 개씩 한 NEFF로 묶어 부를지: 따로 / 절반 단위 / 블록 단위
+        # 블록 앞뒤 단계(임베딩·변조, 마지막 층)를 각각 그래프 하나로 컴파일할지. 작은 연산 수십 개가
+        # 하나씩 나가는 대신 NEFF 둘이 된다.
+        self.compile_edges = compile_edges
+        self._edge_fns = None
+        self._rope_cache = {}
         cfg = ref.cfg
         if cfg.extra_per_block_abs_pos_emb:
             raise NotImplementedError("extra per-block position embedding is not wired to the kernels yet")
@@ -129,24 +139,78 @@ class KernelDiT(nn.Module):
 
     # ---- 본체
 
-    def forward(self, x, timesteps, context=None, context_kv=None):
+    def _head(self, x, timesteps):
+        """블록 앞 단계: 패치 임베딩, 타임스텝 임베딩, 변조 벡터. -> (x_T [D, B*L], 1+scale, shift, gate, emb, lora)."""
         ref = self.ref
         dtype = ref.dtype
-        T0, H0, W0 = x.shape[2:]
-        tokens, grid = ref.embed_input(x.to(dtype))
+        tokens, _ = ref.embed_input(x.to(dtype))
         B, L, D = tokens.shape
-        rope = ref.pos_embedder(*grid, device=tokens.device, fps=None)          # [2, L, dh/2] fp32
-        rope_T = rope.transpose(1, 2).float().contiguous()                       # [2, dh/2, L]
         emb, lora = ref.embed_timestep(timesteps, dtype)
         scale1p, shift, gate = self.modulation(emb, lora)
+        x_T = tokens.reshape(B * L, D).transpose(0, 1).contiguous()
+        return x_T, scale1p, shift, gate, emb, lora
+
+    def _tail(self, x_T, emb, lora, batch: int, grid, crop):
+        """블록 뒤 단계: 마지막 층과 패치 풀기. x_T [D, B*L] -> [B, C_out, T, H, W]."""
+        ref = self.ref
+        tokens = x_T.transpose(0, 1).reshape(batch, -1, x_T.shape[0])
+        y = ref.final_layer(tokens.to(ref.dtype), emb, lora)
+        return ref.unpatchify(y, grid)[:, :, :crop[0], :crop[1], :crop[2]]
+
+    def _edges(self):
+        if self._edge_fns is None:
+            if self.compile_edges:
+                opts = dict(backend="neuron", fullgraph=True, dynamic=False)
+                self._edge_fns = (torch.compile(self._head, **opts), torch.compile(self._tail, **opts))
+            else:
+                self._edge_fns = (self._head, self._tail)
+        return self._edge_fns
+
+    def _rope_T(self, grid, device):
+        """RoPE 표 [2, dh/2, L] fp32. 격자가 같으면 다시 만들지 않는다."""
+        key = (tuple(grid), str(device))
+        if key not in self._rope_cache:
+            rope = self.ref.pos_embedder(*grid, device=device, fps=None)         # [2, L, dh/2] fp32
+            self._rope_cache[key] = rope.transpose(1, 2).float().contiguous()
+        return self._rope_cache[key]
+
+    def forward(self, x, timesteps, context=None, context_kv=None):
+        cfg = self.ref.cfg
+        B = x.shape[0]
+        crop = tuple(x.shape[2:])
+        p, pt = cfg.patch_spatial, cfg.patch_temporal
+        grid = (-(-crop[0] // pt), -(-crop[1] // p), -(-crop[2] // p))
+        head, tail = self._edges()
+        x_T, scale1p, shift, gate, emb, lora = head(x, timesteps)                # x_T [D, B*L]
+        rope_T = self._rope_T(grid, x_T.device)
         if context_kv is None:
             context_kv = self.prepare_context(context)
         heads = B * self.num_heads
 
-        x_T = tokens.reshape(B * L, D).transpose(0, 1).contiguous()             # [D, B*L]
         for i in range(self.num_blocks):
             g = lambda name: getattr(self, f"b{i}_{name}")  # noqa: E731
             j = 3 * i
+            k_T, v_t = context_kv[i]
+            if self.chain == "block":
+                x_T = dit_block_fm(
+                    x_T,
+                    scale1p[j], shift[j], gate[j], g("sa_wq"), g("sa_wk"), g("sa_wv"), g("sa_qn"), g("sa_kn"),
+                    rope_T, g("sa_wo"),
+                    scale1p[j + 1], shift[j + 1], gate[j + 1], g("ca_wq"), g("ca_qn"), k_T, v_t, g("ca_wo"),
+                    scale1p[j + 2], shift[j + 2], gate[j + 2], g("ff_w1"), g("ff_w2"),
+                    heads, head_dim=self.head_dim, self_score_max=self.c_self[i],
+                    cross_score_max=self.c_cross[i], eps=self.eps)
+                continue
+            if self.chain == "half":
+                x_T = self_half_fm(x_T, scale1p[j], shift[j], gate[j], g("sa_wq"), g("sa_wk"), g("sa_wv"),
+                                   g("sa_qn"), g("sa_kn"), rope_T, g("sa_wo"), heads, head_dim=self.head_dim,
+                                   score_max=self.c_self[i], eps=self.eps)
+                x_T = cross_half_chain_fm(x_T, scale1p[j + 1], shift[j + 1], gate[j + 1], g("ca_wq"), g("ca_qn"),
+                                          k_T, v_t, g("ca_wo"), heads, head_dim=self.head_dim,
+                                          score_max=self.c_cross[i], eps=self.eps)
+                x_T = ffn_half_fm(x_T, scale1p[j + 2], shift[j + 2], gate[j + 2], g("ff_w1"), g("ff_w2"),
+                                  eps=self.eps)
+                continue
             q, k, v = attn_front_fm(x_T, scale1p[j], shift[j], g("sa_wq"), g("sa_wk"), g("sa_wv"),
                                     g("sa_qn"), g("sa_kn"), rope_T, head_dim=self.head_dim, eps=self.eps)
             o = attention_fm(q, k, v, heads, score_max=self.c_self[i])
@@ -157,15 +221,12 @@ class KernelDiT(nn.Module):
             # 출력이 하나뿐인 커널은 PyTorch 쪽에서 튜플이 아니라 텐서 하나로 돌아온다.
             if isinstance(q, (tuple, list)):
                 q = q[0]
-            k_T, v_t = context_kv[i]
             o = attention_fm(q, k_T, v_t, heads, score_max=self.c_cross[i])
             x_T = attn_back_fm(x_T, o, gate[j + 1], g("ca_wo"))
 
             x_T = ffn_half_fm(x_T, scale1p[j + 2], shift[j + 2], gate[j + 2], g("ff_w1"), g("ff_w2"), eps=self.eps)
 
-        tokens = x_T.transpose(0, 1).reshape(B, L, D)
-        y = ref.final_layer(tokens.to(dtype), emb, lora)
-        return ref.unpatchify(y, grid)[:, :, :T0, :H0, :W0]
+        return tail(x_T, emb, lora, B, grid, crop)
 
     def summary(self) -> dict:
         def one(cs):
