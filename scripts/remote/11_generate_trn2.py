@@ -50,6 +50,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["compile", "eager"], default="compile")
     p.add_argument("--tag", default="")
+    p.add_argument("--runner", action="store_true",
+                   help="커널만으로 도는 실행기(KernelDiT)를 쓴다. 잔차 스트림이 특징 우선으로 유지된다")
     p.add_argument("--kernels", default="", help="NKI 커널로 바꿀 절반: mlp,self_attn,cross_attn")
     p.add_argument("--general-path", choices=["kernel", "stock"], default="kernel",
                    help="점수 상한이 넓은 블록의 어텐션을 커널 일반 경로로 할지 기준 구현으로 둘지")
@@ -67,7 +69,7 @@ def main():
     p.add_argument("--out-root", default=os.path.expanduser("~/nkidnn/out"))
     args = p.parse_args()
 
-    tag = args.tag or (f"trn2_{args.mode}" + ("_kernels" if args.kernels else ""))
+    tag = args.tag or ("trn2_runner" if args.runner else f"trn2_{args.mode}" + ("_kernels" if args.kernels else ""))
     out_dir = os.path.join(args.out_root, "trn2")
     ref_dir = os.path.join(args.out_root, "reference")
     os.makedirs(out_dir, exist_ok=True)
@@ -97,13 +99,27 @@ def main():
             fn = torch.compile(ours, backend="neuron", fullgraph=True, dynamic=False)
         times["build_s"] = round(time.time() - t0, 1)
 
+        kv_cache = {}
+        if args.runner:
+            from nkidnn.models.runner import KernelDiT
+            del ours
+            runner = KernelDiT(cp2.build_model(cp2.strip_state_dict_prefix(load_file(MODEL)), dtype=torch.bfloat16),
+                               constants=args.constants, window=args.window).to("neuron")
+            kernels = {"runner": True, **runner.summary()}
+
         def trn2_forward(x, timesteps, context=None, **kwargs):
             t_call = time.time()
-            out = fn(
-                x.to("neuron", torch.bfloat16).contiguous(),
-                timesteps.to("neuron", torch.float32).contiguous(),
-                context.to("neuron", torch.bfloat16).contiguous(),
-            )
+            xn = x.to("neuron", torch.bfloat16).contiguous()
+            tn = timesteps.to("neuron", torch.float32).contiguous()
+            if args.runner:
+                # 크로스 어텐션의 K/V는 프롬프트에만 의존한다. context가 바뀔 때만 다시 계산한다.
+                key = (tuple(context.shape), float(context.float().sum()), float(context.float().abs().max()))
+                if kv_cache.get("key") != key:
+                    kv_cache["key"] = key
+                    kv_cache["kv"] = runner.prepare_context(context.to("neuron", torch.bfloat16).contiguous())
+                out = runner(xn, tn, context_kv=kv_cache["kv"])
+            else:
+                out = fn(xn, tn, context.to("neuron", torch.bfloat16).contiguous())
             out = out.float().cpu()
             call_ms.append(round((time.time() - t_call) * 1000, 1))
             return out

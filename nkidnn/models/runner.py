@@ -1,0 +1,174 @@
+"""DiT 전체를 NKI 융합 커널만으로 실행한다.
+
+기준 구현(cosmos_predict2.CosmosPredict2DiT)에서 가중치를 꺼내 커널 배치로 한 번 정리해 두고,
+블록마다 커널 7개를 부른다. 잔차 스트림은 처음부터 끝까지 특징 우선 [D, B*L]이다.
+
+    셀프 어텐션 절반:  attn_front_fm -> attention_fm -> attn_back_fm
+    크로스 어텐션 절반: attn_front_fm(q만) -> attention_fm -> attn_back_fm
+    FFN 절반:          ffn_half_fm
+
+커널 밖에 남는 것은 토큰과 무관하거나 한 번만 하는 일이다: 패치 임베딩, 타임스텝 임베딩과
+변조 벡터, RoPE 표, 프롬프트당 한 번 계산하는 크로스 어텐션 K/V, 마지막 층.
+"""
+
+import torch
+from torch import nn
+
+from nkidnn.kernels.attention import attention_fm
+from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm, attn_qk_row_order, attn_v_group
+from nkidnn.kernels.ffn import ffn_half_fm
+from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
+
+P = 128
+
+
+def tile_v_weight_token_major(w: torch.Tensor) -> torch.Tensor:
+    """v_proj.weight [F, D] -> 토큰 우선 V용 [F/G, 128, D/128, G]. attn_proj.attn_tile_v_weight_tm의 torch 판."""
+    f, d = w.shape
+    g = attn_v_group(f)
+    assert d % P == 0, "d_in must be a multiple of 128"
+    return w.reshape(f // g, g, d // P, P).permute(0, 3, 2, 1).contiguous()
+
+
+class _ContextKV(nn.Module):
+    """크로스 어텐션의 K, V. 프롬프트에만 의존하므로 프롬프트당 한 번 계산한다.
+
+    512토큰짜리 작은 계산이라 PyTorch 연산으로 두고, 결과를 attention_fm이 받는 배치로 낸다.
+    """
+
+    def __init__(self, half: nn.Module):
+        super().__init__()
+        self.k_proj, self.v_proj, self.k_norm = half.k_proj, half.v_proj, half.k_norm
+        self.num_heads, self.head_dim = half.num_heads, half.head_dim
+
+    def forward(self, context):
+        B, N, _ = context.shape
+        heads = (B, N, self.num_heads, self.head_dim)
+        feats = self.num_heads * self.head_dim
+        k = self.k_norm(self.k_proj(context).view(heads))
+        v = self.v_proj(context).view(heads)
+        k_T = k.permute(0, 2, 3, 1).reshape(B * feats, N).contiguous()
+        v_t = v.permute(1, 0, 2, 3).reshape(N, B * feats).contiguous()
+        return k_T, v_t
+
+
+class KernelDiT(nn.Module):
+    """forward(x [B, C, 1, H, W], timesteps [B], context [B, N, Dc]) -> [B, C_out, 1, H, W].
+
+    ref는 CPU에 있는 기준 모델이다. 만든 뒤 .to("neuron")으로 옮긴다. ref의 블록 가중치는
+    커널 배치의 버퍼로 옮겨지고 ref.blocks는 비워진다.
+    """
+
+    def __init__(self, ref: nn.Module, window: float = 59.0, constants: str = "block"):
+        super().__init__()
+        cfg = ref.cfg
+        if cfg.extra_per_block_abs_pos_emb:
+            raise NotImplementedError("extra per-block position embedding is not wired to the kernels yet")
+        self.num_heads, self.head_dim = cfg.num_heads, cfg.head_dim
+        self.num_blocks = len(ref.blocks)
+        feats = cfg.num_heads * cfg.head_dim
+        order = torch.tensor(attn_qk_row_order(feats, cfg.head_dim))
+
+        pick = block_score_max if constants == "block" else shared_score_max
+        self.c_self = pick(_score_bounds([b.self_attn for b in ref.blocks], rope_split_half=True), window)
+        self.c_cross = pick(_score_bounds([b.cross_attn for b in ref.blocks], rope_split_half=False), window)
+
+        mod_w1, mod_w2 = [], []
+        for i, blk in enumerate(ref.blocks):
+            sa, ca, ff = blk.self_attn, blk.cross_attn, blk.mlp
+            for half in (sa, ca, ff):
+                proj = half.adaln_modulation
+                if len(proj) != 3:
+                    raise NotImplementedError("modulation without AdaLN-LoRA is not wired to the kernels yet")
+                mod_w1.append(proj[1].weight.detach())
+                mod_w2.append(proj[2].weight.detach())
+            buf = {
+                "sa_wq": tile_weight(sa.q_proj.weight.detach()[order]),
+                "sa_wk": tile_weight(sa.k_proj.weight.detach()[order]),
+                "sa_wv": tile_v_weight_token_major(sa.v_proj.weight.detach()),
+                "sa_qn": sa.q_norm.weight.detach().float(),
+                "sa_kn": sa.k_norm.weight.detach().float(),
+                "sa_wo": tile_weight(sa.output_proj.weight.detach()),
+                "ca_wq": tile_weight(ca.q_proj.weight.detach()[order]),
+                "ca_qn": ca.q_norm.weight.detach().float(),
+                "ca_wo": tile_weight(ca.output_proj.weight.detach()),
+                "ff_w1": tile_weight(ff.layer1.weight.detach()),
+                "ff_w2": tile_weight(ff.layer2.weight.detach()),
+            }
+            for name, tensor in buf.items():
+                self.register_buffer(f"b{i}_{name}", tensor.contiguous(), persistent=False)
+        # 변조 벡터는 블록 3절반 x 블록 수만큼 있다. 가중치를 쌓아 두고 행렬곱 두 번으로 한꺼번에 구한다.
+        self.register_buffer("mod_w1", torch.stack(mod_w1), persistent=False)     # [3N, lora, D]
+        self.register_buffer("mod_w2", torch.stack(mod_w2), persistent=False)     # [3N, 3D, lora]
+        self.eps = ref.blocks[0].mlp.eps
+        self.context_kv = nn.ModuleList(_ContextKV(blk.cross_attn) for blk in ref.blocks)
+
+        ref.blocks = nn.ModuleList()          # 블록 가중치는 위 버퍼로 옮겼다
+        self.ref = ref
+
+    # ---- 커널 밖의 준비 단계
+
+    def modulation(self, emb, lora):
+        """emb [B, 1, D], lora [B, 1, 3D] -> ((1+scale), shift, gate) 각 [3N, B, D] float32.
+
+        순서는 블록 i의 (셀프, 크로스, FFN)이 3i, 3i+1, 3i+2다.
+        """
+        if emb.shape[1] != 1:
+            raise NotImplementedError("per-frame modulation (video) is not wired to the kernels yet")
+        s = torch.nn.functional.silu(emb[:, 0])                       # [B, D]
+        h = torch.matmul(self.mod_w1, s.transpose(0, 1))              # [3N, lora, B]
+        m = torch.matmul(self.mod_w2, h).transpose(1, 2)              # [3N, B, 3D]
+        m = m + lora[:, 0]
+        shift, scale, gate = m.float().chunk(3, dim=-1)
+        return (1 + scale).contiguous(), shift.contiguous(), gate.contiguous()
+
+    def prepare_context(self, context):
+        """context [B, N, Dc] -> 블록별 (k_T, v). 프롬프트가 바뀔 때만 다시 부른다."""
+        context = context.to(self.ref.dtype)
+        return [kv(context) for kv in self.context_kv]
+
+    # ---- 본체
+
+    def forward(self, x, timesteps, context=None, context_kv=None):
+        ref = self.ref
+        dtype = ref.dtype
+        T0, H0, W0 = x.shape[2:]
+        tokens, grid = ref.embed_input(x.to(dtype))
+        B, L, D = tokens.shape
+        rope = ref.pos_embedder(*grid, device=tokens.device, fps=None)          # [2, L, dh/2] fp32
+        rope_T = rope.transpose(1, 2).float().contiguous()                       # [2, dh/2, L]
+        emb, lora = ref.embed_timestep(timesteps, dtype)
+        scale1p, shift, gate = self.modulation(emb, lora)
+        if context_kv is None:
+            context_kv = self.prepare_context(context)
+        heads = B * self.num_heads
+
+        x_T = tokens.reshape(B * L, D).transpose(0, 1).contiguous()             # [D, B*L]
+        for i in range(self.num_blocks):
+            g = lambda name: getattr(self, f"b{i}_{name}")  # noqa: E731
+            j = 3 * i
+            q, k, v = attn_front_fm(x_T, scale1p[j], shift[j], g("sa_wq"), g("sa_wk"), g("sa_wv"),
+                                    g("sa_qn"), g("sa_kn"), rope_T, head_dim=self.head_dim, eps=self.eps)
+            o = attention_fm(q, k, v, heads, score_max=self.c_self[i])
+            x_T = attn_back_fm(x_T, o, gate[j], g("sa_wo"))
+
+            q = attn_front_fm(x_T, scale1p[j + 1], shift[j + 1], wq_t=g("ca_wq"), q_norm_w=g("ca_qn"),
+                              head_dim=self.head_dim, eps=self.eps)
+            # 출력이 하나뿐인 커널은 PyTorch 쪽에서 튜플이 아니라 텐서 하나로 돌아온다.
+            if isinstance(q, (tuple, list)):
+                q = q[0]
+            k_T, v_t = context_kv[i]
+            o = attention_fm(q, k_T, v_t, heads, score_max=self.c_cross[i])
+            x_T = attn_back_fm(x_T, o, gate[j + 1], g("ca_wo"))
+
+            x_T = ffn_half_fm(x_T, scale1p[j + 2], shift[j + 2], gate[j + 2], g("ff_w1"), g("ff_w2"), eps=self.eps)
+
+        tokens = x_T.transpose(0, 1).reshape(B, L, D)
+        y = ref.final_layer(tokens.to(dtype), emb, lora)
+        return ref.unpatchify(y, grid)[:, :, :T0, :H0, :W0]
+
+    def summary(self) -> dict:
+        def one(cs):
+            return {"score_max_values": sorted({round(c, 3) for c in cs if c is not None}),
+                    "general_path_blocks": [i for i, c in enumerate(cs) if c is None]}
+        return {"self_attn": one(self.c_self), "cross_attn": one(self.c_cross)}
