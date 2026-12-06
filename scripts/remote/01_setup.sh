@@ -49,6 +49,14 @@ done < "$WORK/comfy_reqs.txt"
 echo "failed:${FAILED:- (none)}"
 "$PY" -m pip list 2>/dev/null | grep -i -E "^(torch|torchvision|torchsde|numpy|transformers|neuronx-cc|nki|torch-neuronx) "
 
+echo "== [4b] nrtpy (nki.execute가 칩에서 커널을 직접 실행할 때 쓰는 런타임 바인딩) =="
+# 설치된 런타임 라이브러리(aws-neuronx-runtime-lib)와 같은 버전을 Neuron 저장소에서 받는다.
+# PyPI에는 이름만 같은 0.0.1이 있으므로 버전을 반드시 고정한다.
+NRT_VER="$(dpkg-query -W -f='${Version}' aws-neuronx-runtime-lib | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+"$PY" -m pip install -q "nrtpy==${NRT_VER}.*" -c "$WORK/constraints.txt" \
+    --extra-index-url https://pip.repos.neuron.amazonaws.com >> "$WORK/logs/pip.log" 2>&1 \
+    && "$PY" -m pip list 2>/dev/null | grep -i "^nrtpy " || echo "FAIL nrtpy"
+
 echo "== [5/6] models =="
 "$PY" - <<'EOF'
 import os

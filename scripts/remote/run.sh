@@ -6,6 +6,8 @@ set -euo pipefail
 # torch-neuronx는 컴파일러(neuronx-cc)를 PATH에서 찾아 실행한다. 가상환경을
 # activate 없이 쓰면 "posix_spawn failed: No such file or directory"로 죽는다.
 export PATH="$HOME/venvs/anima/bin:/opt/aws/neuron/bin:$PATH"
+# nrtpy(nki.execute의 런타임 바인딩)가 libnrt.so.1을 찾을 수 있게 한다.
+export LD_LIBRARY_PATH="/opt/aws/neuron/lib:${LD_LIBRARY_PATH:-}"
 export NEURON_PLATFORM_TARGET_OVERRIDE=trn2
 # trn2.3xlarge의 시스템 기본값(neuron-ls의 logical-neuroncore-config)과 같게 둔다.
 export NEURON_LOGICAL_NC_CONFIG="${NEURON_LOGICAL_NC_CONFIG:-2}"
