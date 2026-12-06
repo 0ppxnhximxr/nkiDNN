@@ -13,6 +13,9 @@ export NEURON_PLATFORM_TARGET_OVERRIDE=trn2
 export NEURON_LOGICAL_NC_CONFIG="${NEURON_LOGICAL_NC_CONFIG:-2}"
 # 컴파일 결과를 /tmp에 두면 재부팅 때 사라진다.
 export TORCH_NEURONX_NEFF_CACHE_DIR="$HOME/nkidnn/neff_cache"
+# NKI 커널 캐시는 커널 소스와 인자만 보고 재사용한다. 커널이 부르는 다른 모듈의
+# 코드를 고치면 옛 바이너리가 그대로 쓰일 수 있어서, 개발 중에는 끈다.
+export NKI_ENABLE_TRACE_CACHE="${NKI_ENABLE_TRACE_CACHE:-0}"
 mkdir -p "$TORCH_NEURONX_NEFF_CACHE_DIR" "$HOME/nkidnn/out" "$HOME/nkidnn/logs"
 
 cd "$HOME/ComfyUI"
