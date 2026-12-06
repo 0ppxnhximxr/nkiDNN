@@ -50,6 +50,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["compile", "eager"], default="compile")
     p.add_argument("--tag", default="")
+    p.add_argument("--kernels", default="", help="NKI 커널로 바꿀 절반: mlp,self_attn,cross_attn")
+    p.add_argument("--general-path", choices=["kernel", "stock"], default="kernel",
+                   help="점수 상한이 넓은 블록의 어텐션을 커널 일반 경로로 할지 기준 구현으로 둘지")
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=30)
@@ -59,7 +62,7 @@ def main():
     p.add_argument("--out-root", default=os.path.expanduser("~/nkidnn/out"))
     args = p.parse_args()
 
-    tag = args.tag or f"trn2_{args.mode}"
+    tag = args.tag or (f"trn2_{args.mode}" + ("_kernels" if args.kernels else ""))
     out_dir = os.path.join(args.out_root, "trn2")
     ref_dir = os.path.join(args.out_root, "reference")
     os.makedirs(out_dir, exist_ok=True)
@@ -78,6 +81,11 @@ def main():
 
         t0 = time.time()
         ours = cp2.build_model(cp2.strip_state_dict_prefix(load_file(MODEL)), dtype=torch.bfloat16).to("neuron")
+        kernels = {}
+        if args.kernels:
+            from nkidnn.models.kernelized import attach_kernels, kernel_summary
+            ours = attach_kernels(ours, halves=tuple(args.kernels.split(",")), general_path=args.general_path)
+            kernels = {"halves": args.kernels, **kernel_summary(ours)}
         fn = ours
         if args.mode == "compile":
             fn = torch.compile(ours, backend="neuron", fullgraph=True, dynamic=False)
@@ -112,7 +120,7 @@ def main():
     ref04.save_png(images[0], png, settings)
     torch.save({"samples": final, "settings": settings}, os.path.join(out_dir, f"anima_{tag}_latent.pt"))
 
-    result = {"tag": tag, "settings": settings, "times": times, "png": png,
+    result = {"tag": tag, "settings": settings, "kernels": kernels, "times": times, "png": png,
               "dit_calls": len(call_ms), "dit_call_ms_first3": call_ms[:3],
               "dit_call_ms_steady_median": sorted(call_ms[3:])[len(call_ms[3:]) // 2] if len(call_ms) > 3 else None,
               "fallback_ops": sorted(str(op) for op in torch_neuronx.get_fallback_ops())}

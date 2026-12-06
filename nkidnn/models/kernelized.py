@@ -155,15 +155,24 @@ def shared_score_max(bounds, window: float = 64.0):
     return [shared if choose_score_max(b, window) is not None else None for b in bounds]
 
 
-def attach_kernels(model: nn.Module, halves=("mlp",)) -> nn.Module:
-    """모델의 블록에서 지정한 절반을 커널 판으로 바꾼다. 모델은 이미 장치와 dtype이 정해져 있어야 한다."""
+def attach_kernels(model: nn.Module, halves=("mlp",), general_path: str = "kernel") -> nn.Module:
+    """모델의 블록에서 지정한 절반을 커널 판으로 바꾼다. 모델은 이미 장치와 dtype이 정해져 있어야 한다.
+
+    general_path="stock"이면 점수 상한이 넓어 커널의 일반 경로가 필요한 블록은 기준 구현 그대로 둔다.
+    커널의 일반 경로를 검증하기 전에 나머지 커널만 따로 재려는 측정용 설정이다.
+    """
+    assert general_path in ("kernel", "stock")
     if "self_attn" in halves:
         cs = shared_score_max(_score_bounds([b.self_attn for b in model.blocks], rope_split_half=True))
         for block, c in zip(model.blocks, cs):
+            if c is None and general_path == "stock":
+                continue
             block.self_attn = KernelSelfAttentionHalf(block.self_attn, c)
     if "cross_attn" in halves:
         cs = shared_score_max(_score_bounds([b.cross_attn for b in model.blocks], rope_split_half=False))
         for block, c in zip(model.blocks, cs):
+            if c is None and general_path == "stock":
+                continue
             block.cross_attn = KernelCrossAttentionHalf(block.cross_attn, c)
     if "mlp" in halves:
         for block in model.blocks:
@@ -176,7 +185,8 @@ def kernel_summary(model: nn.Module) -> dict:
     out = {}
     for name in ("self_attn", "cross_attn"):
         cs = [getattr(getattr(b, name), "score_max", "stock") for b in model.blocks]
-        if cs and cs[0] != "stock":
-            out[name] = {"shared_score_max": next((c for c in cs if c is not None), None),
-                         "general_path_blocks": [i for i, c in enumerate(cs) if c is None]}
+        if any(c != "stock" for c in cs):
+            out[name] = {"shared_score_max": next((c for c in cs if c not in (None, "stock")), None),
+                         "general_path_blocks": [i for i, c in enumerate(cs) if c is None],
+                         "stock_blocks": [i for i, c in enumerate(cs) if c == "stock"]}
     return out
