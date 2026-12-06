@@ -1,0 +1,24 @@
+# 개인·로컬 전용 파일. 커밋하지 않는다.
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.superpower*/
+reports/
+research_notes/
+*.local.env
+.env
+.env.*
+*.pem
+*.key
+
+# 실행 산출물과 캐시
+__pycache__/
+*.pyc
+.venv/
+out/
+logs/
+neff_cache/
+*.pt
+*.safetensors
+*.neff
+*.ntff
