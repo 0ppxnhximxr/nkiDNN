@@ -57,6 +57,25 @@ case "$cmd" in
     get)
         scp "${SSH_OPTS[@]}" -r "ubuntu@$(ip):$1" "$2"
         ;;
+    job)
+        # job <이름> '<명령>': 인스턴스에서 백그라운드로 실행한다. 명령에 작은따옴표를 쓰지 않는다.
+        name="$1"
+        shift
+        ssh "${SSH_OPTS[@]}" "ubuntu@$(ip)" "mkdir -p ~/nkidnn/logs; rm -f ~/nkidnn/logs/$name.done; nohup bash -c '( $* ) > ~/nkidnn/logs/$name.log 2>&1; echo \$? > ~/nkidnn/logs/$name.done' > /dev/null 2>&1 < /dev/null & echo started $name"
+        ;;
+    wait)
+        # wait <이름> [최대 분] [출력할 줄 수]: 작업이 끝날 때까지 기다렸다가 종료 코드와 로그 끝을 보여 준다.
+        name="$1"
+        max_min="${2:-60}"
+        host="ubuntu@$(ip)"
+        for _ in $(seq 1 $((max_min * 3))); do
+            if ssh "${SSH_OPTS[@]}" "$host" "test -f ~/nkidnn/logs/$name.done"; then
+                break
+            fi
+            sleep 20
+        done
+        ssh "${SSH_OPTS[@]}" "$host" "echo \"exit code: \$(cat ~/nkidnn/logs/$name.done 2>/dev/null || echo still-running)\"; tail -n ${3:-80} ~/nkidnn/logs/$name.log"
+        ;;
     start)
         id="$(iid)"
         $AWS ec2 start-instances --instance-ids "$id" --query "StartingInstances[].CurrentState.Name" --output text

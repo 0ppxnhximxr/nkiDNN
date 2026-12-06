@@ -25,6 +25,10 @@ OUT = os.path.expanduser("~/nkidnn/out")
 def build_dit(dtype):
     """ComfyUI의 Anima 클래스를 ModelPatcher 없이 직접 만들고 가중치를 싣는다."""
     sys.path.insert(0, COMFY)
+    # ComfyUI는 --cpu 없이 뜨면 CUDA 장치를 찾다가 죽는다. 라이브러리로 쓸 때는
+    # model_management를 불러오기 전에 같은 플래그를 직접 켠다.
+    import comfy.cli_args
+    comfy.cli_args.args.cpu = True
     import comfy.model_detection
     import comfy.ops
     import comfy.utils
