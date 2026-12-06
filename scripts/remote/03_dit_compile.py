@@ -1,104 +1,99 @@
-"""Anima Base DiT를 torch.compile(backend="neuron")으로 통째로 컴파일해 본다. 인스턴스에서 실행한다.
+"""자체 DiT 구현을 torch.compile(backend="neuron")으로 통째로 컴파일해 기준선을 잰다. 인스턴스에서 실행한다.
 
     bash ~/nkidnn/remote/run.sh ~/nkidnn/remote/03_dit_compile.py --latent 128 --batch 1
 
+"기본 스택이 주는 성능"의 기준선이다. 직접 짠 커널은 이 숫자와 비교한다.
 먼저 같은 --latent/--batch로 02_dit_check.py --stage cpu 를 돌려 기준 출력을 만들어 둔다.
-여기서 재는 시간은 호스트에서 본 호출 시간이다. 디바이스 실행 시간과 엔진 활용률은
-Neuron Explorer 프로파일로 따로 잰다.
+여기서 재는 시간은 호스트에서 본 호출 시간이다. 런타임이 읽은 NEFF가 --out 폴더에
+남으므로, 디바이스 시간과 프로파일은 그 NEFF를 kbench.py로 재서 얻는다.
 """
 
 import argparse
-import importlib.util
+import glob
 import json
 import os
+import sys
 import time
 import traceback
 
-import torch
+p = argparse.ArgumentParser()
+p.add_argument("--latent", type=int, default=128)
+p.add_argument("--batch", type=int, default=1)
+p.add_argument("--iters", type=int, default=10)
+p.add_argument("--mode", choices=["compile", "eager"], default="compile")
+p.add_argument("--no-fullgraph", action="store_true")
+p.add_argument("--out", default="")
+args = p.parse_args()
 
 OUT = os.path.expanduser("~/nkidnn/out")
+MODEL = os.path.expanduser("~/models/anima/split_files/diffusion_models/anima-base-v1.0.safetensors")
+tag = f"dit_{args.mode}_{args.latent}_b{args.batch}"
+neff_dir = os.path.expanduser(args.out) if args.out else os.path.join(OUT, "art", tag)
 
-_spec = importlib.util.spec_from_file_location(
-    "dit_check", os.path.join(os.path.dirname(os.path.abspath(__file__)), "02_dit_check.py"))
-dit_check = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(dit_check)
+# 런타임이 읽는 NEFF를 남기게 한다. torch_neuronx를 불러오기 전에 정해야 한다.
+os.makedirs(neff_dir, exist_ok=True)
+os.environ["NEURON_RT_INSPECT_ENABLE"] = "1"
+os.environ["NEURON_RT_INSPECT_DEVICE_PROFILE"] = "1"
+os.environ["NEURON_RT_INSPECT_OUTPUT_DIR"] = neff_dir
+
+import torch  # noqa: E402
+import torch_neuronx  # noqa: E402
+from safetensors.torch import load_file  # noqa: E402
+
+sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
+from nkidnn.models import cosmos_predict2 as cp2  # noqa: E402
 
 
-class DitCore(torch.nn.Module):
-    """ComfyUI의 패치용 래퍼(WrapperExecutor)를 건너뛰고 DiT 본체만 부른다."""
-
-    def __init__(self, dit):
-        super().__init__()
-        self.dit = dit
-
-    def forward(self, x, t, ctx):
-        return self.dit._forward(x, t, ctx)
-
-
-def sync():
-    fn = getattr(torch.neuron, "synchronize", None)
-    if fn is not None:
-        fn()
+def compare(out, ref):
+    diff = out.float() - ref.float()
+    return {"rel_l2": (diff.norm() / ref.float().norm()).item(), "max_abs": diff.abs().max().item()}
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--latent", type=int, default=128)
-    p.add_argument("--batch", type=int, default=1)
-    p.add_argument("--iters", type=int, default=10)
-    p.add_argument("--no-fullgraph", action="store_true")
-    args = p.parse_args()
+    ref = torch.load(os.path.join(OUT, f"ref_{args.latent}_b{args.batch}.pt"))
+    result = {"mode": args.mode, "latent": args.latent, "batch": args.batch,
+              "torch_neuronx": torch_neuronx.__version__, "neff_dir": neff_dir}
 
-    import torch_neuronx
-
-    ref_path = os.path.join(OUT, f"ref_{args.latent}_b{args.batch}.pt")
-    ref = torch.load(ref_path)
-    result = {"latent": args.latent, "batch": args.batch,
-              "torch_neuronx": torch_neuronx.__version__}
-
-    dit, info = dit_check.build_dit(torch.bfloat16)
-    core = DitCore(dit).to("neuron")
+    model = cp2.build_model(cp2.strip_state_dict_prefix(load_file(MODEL)), dtype=torch.bfloat16).to("neuron")
     x = ref["x"].to("neuron", torch.bfloat16).contiguous()
     t = ref["t"].to("neuron").contiguous()
     ctx = ref["ctx"].to("neuron", torch.bfloat16).contiguous()
 
-    fullgraph = not args.no_fullgraph
-    compiled = torch.compile(core, backend="neuron", fullgraph=fullgraph, dynamic=False)
-    result["fullgraph"] = fullgraph
+    fn = model
+    if args.mode == "compile":
+        fullgraph = not args.no_fullgraph
+        result["fullgraph"] = fullgraph
+        fn = torch.compile(model, backend="neuron", fullgraph=fullgraph, dynamic=False)
 
     with torch.inference_mode():
         t0 = time.time()
         try:
-            out = compiled(x, t, ctx)
-            sync()
+            out = fn(x, t, ctx)
+            torch.neuron.synchronize()
         except Exception as exc:
-            result["compile_error"] = f"{type(exc).__name__}: {str(exc)[:3000]}"
+            result["error"] = f"{type(exc).__name__}: {str(exc)[:3000]}"
             print(json.dumps(result, indent=2))
             traceback.print_exc()
             raise SystemExit(1)
         result["first_call_s"] = round(time.time() - t0, 1)
-        print(f"first call (compile + run): {result['first_call_s']} s", flush=True)
+        print(f"first call: {result['first_call_s']} s", flush=True)
 
         times = []
         for _ in range(args.iters):
             t0 = time.time()
-            out = compiled(x, t, ctx)
-            sync()
-            times.append(time.time() - t0)
+            out = fn(x, t, ctx)
+            torch.neuron.synchronize()
+            times.append(round((time.time() - t0) * 1000, 1))
         out_cpu = out.float().cpu()
 
-    times_ms = sorted(round(v * 1000, 1) for v in times)
-    result["call_ms_sorted"] = times_ms
-    result["call_ms_median"] = times_ms[len(times_ms) // 2]
-    result["vs_fp32"] = dit_check.compare(out_cpu, ref["out_fp32"])
-    result["vs_cpu_bf16"] = dit_check.compare(out_cpu, ref["out_cpu_bf16"])
-    try:
-        result["fallback_ops"] = sorted(str(op) for op in torch_neuronx.get_fallback_ops())
-    except Exception as exc:
-        result["fallback_ops_error"] = f"{type(exc).__name__}: {exc}"
-
+    result["call_ms_sorted"] = sorted(times)
+    result["vs_fp32"] = compare(out_cpu, ref["out_fp32"])
+    result["vs_cpu_bf16"] = compare(out_cpu, ref["out_cpu_bf16"])
+    result["fallback_ops"] = sorted(str(op) for op in torch_neuronx.get_fallback_ops())
+    neffs = glob.glob(os.path.join(neff_dir, "**", "*.neff"), recursive=True)
+    result["neffs"] = sorted(((os.path.getsize(n), n) for n in neffs), reverse=True)[:6]
     print(json.dumps(result, indent=2))
-    with open(os.path.join(OUT, f"neuron_compiled_{args.latent}_b{args.batch}.json"), "w") as f:
+    with open(os.path.join(OUT, f"{tag}.json"), "w") as f:
         json.dump(result, f, indent=2)
 
 
