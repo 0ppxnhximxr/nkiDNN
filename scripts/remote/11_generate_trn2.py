@@ -65,6 +65,8 @@ def main():
     p.add_argument("--window", type=float, default=59.0, help="상수가 이 값을 넘는 블록은 일반 경로를 쓴다")
     p.add_argument("--check-attention", action="store_true",
                    help="빠른 경로의 softmax 분모 범위를 모든 호출에서 기록한다(상수의 여유 검증)")
+    p.add_argument("--prompt", default=None, help="기본값은 기준 이미지의 프롬프트다. 바꾸면 기준 비교는 건너뛴다")
+    p.add_argument("--negative", default=None)
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=30)
@@ -91,8 +93,10 @@ def main():
         (model,) = nodes.UNETLoader().load_unet(ref04.UNET_NAME, "default")
         (clip,) = nodes.CLIPLoader().load_clip(ref04.CLIP_NAME, "stable_diffusion")
         (vae,) = nodes.VAELoader().load_vae(ref04.VAE_NAME)
-        (positive,) = nodes.CLIPTextEncode().encode(clip, ref04.PROMPT)
-        (negative,) = nodes.CLIPTextEncode().encode(clip, ref04.NEGATIVE)
+        prompt = ref04.PROMPT if args.prompt is None else args.prompt
+        neg_prompt = ref04.NEGATIVE if args.negative is None else args.negative
+        (positive,) = nodes.CLIPTextEncode().encode(clip, prompt)
+        (negative,) = nodes.CLIPTextEncode().encode(clip, neg_prompt)
         (latent,) = nodes.EmptyLatentImage().generate(args.size, args.size, 1)
 
         t0 = time.time()
@@ -161,9 +165,11 @@ def main():
         from nkidnn.models.kernelized import attention_margins
         result["attention_margins"] = attention_margins(ours)
 
-    # 기준과 비교한다. 같은 설정으로 만든 기준일 때만 의미가 있다.
+    # 기준과 비교한다. 같은 프롬프트와 설정으로 만든 기준일 때만 의미가 있다.
     img = load_png(png)
-    for name in ("fp32", "bf16"):
+    same_as_reference = args.prompt is None and args.negative is None
+    result["prompt"] = {"positive": prompt, "negative": neg_prompt}
+    for name in ("fp32", "bf16") if same_as_reference else ():
         lat_path = os.path.join(ref_dir, f"anima_{name}_latent.pt")
         png_path = os.path.join(ref_dir, f"anima_{name}.png")
         if os.path.exists(lat_path) and os.path.exists(png_path):
@@ -174,7 +180,7 @@ def main():
             }
     fp32_lat = os.path.join(ref_dir, "anima_fp32_latent.pt")
     bf16_lat = os.path.join(ref_dir, "anima_bf16_latent.pt")
-    if os.path.exists(fp32_lat) and os.path.exists(bf16_lat):
+    if same_as_reference and os.path.exists(fp32_lat) and os.path.exists(bf16_lat):
         result["band_cpu_bf16_vs_fp32"] = {
             "latent_rel_l2": rel_l2(torch.load(bf16_lat)["samples"], torch.load(fp32_lat)["samples"]),
             "png_psnr_db": round(psnr(load_png(os.path.join(ref_dir, "anima_bf16.png")),
