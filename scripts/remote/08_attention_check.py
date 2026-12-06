@@ -28,6 +28,11 @@ import nki  # noqa: E402
 
 from nkidnn.kernels.attention import attention_fm  # noqa: E402
 
+try:  # 예전 커널(대조용)에는 없다
+    from nkidnn.kernels.attention import check_denominators  # noqa: E402
+except ImportError:
+    check_denominators = None
+
 BF16 = ml_dtypes.bfloat16
 
 
@@ -52,6 +57,31 @@ def make_inputs(G, dh, Tq, Tk, gain, peak_frac, seed):
     return to_bf(q), to_bf(k), to_bf(v)
 
 
+def make_adversarial(G, dh, Tq, Tk, seed):
+    """일반 경로를 깨려고 만든 입력. key마다 공통 방향 e 성분이 크고, query는 세 무리다.
+
+    - 25 %: -e 방향(모든 key와 반대). 행 최대 점수가 약 -75로, 노름으로 구한 상한보다 170 넘게 낮다.
+    - 25 %: 어떤 key의 3.2배. 행 최대 점수가 약 +150인 봉우리.
+    - 50 %: 보통 크기의 무작위 query.
+    한 head 안에서 행 최대 점수가 200 넘게 퍼진다.
+    """
+    rng = np.random.default_rng(seed)
+    q = np.empty((G, Tq, dh))
+    k = np.empty((G, Tk, dh))
+    for g in range(G):
+        e = rng.standard_normal(dh)
+        e /= np.linalg.norm(e)
+        k[g] = 20.0 * e + rng.standard_normal((Tk, dh))
+        kind = rng.integers(0, 4, size=Tq)              # 0: 반대, 1: 봉우리, 2-3: 보통
+        anti = -50.0 * e + 0.3 * rng.standard_normal((Tq, dh))
+        peak = 3.2 * k[g, rng.integers(0, Tk, size=Tq)]
+        norm = 1.5 * rng.standard_normal((Tq, dh))
+        q[g] = np.where((kind == 0)[:, None], anti, np.where((kind == 1)[:, None], peak, norm))
+    v = rng.standard_normal((G, Tk, dh))
+    to_bf = lambda x: x.astype(np.float32).astype(BF16)
+    return to_bf(q), to_bf(k), to_bf(v)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["sim", "device"], required=True)
@@ -66,6 +96,10 @@ def main():
     p.add_argument("--score-max", default="cs", help="'cs'면 데이터의 코시-슈바르츠 상한, 'none'이면 일반 경로(커널이 query별로 구함), 숫자면 그 값")
     p.add_argument("--inputs", default=None, help="실제 활성값 npz(q, k, v [B, H, L, D] bf16). 주면 --heads/--tq/--tk를 덮어쓴다")
     p.add_argument("--wrong", choices=["none", "scale"], default="none")
+    p.add_argument("--case", choices=["normal", "adversarial"], default="normal", help="합성 입력의 종류")
+    p.add_argument("--extreme", type=int, default=0,
+                   help="실제 입력에서 행 최대값의 폭이 가장 큰 head 2개만 남기고, head마다 행 최대값이 가장 "
+                        "낮은 query와 가장 높은 query를 이 수만큼씩 고른다(시뮬레이터용 축소판)")
     p.add_argument("--art", default=None, help="device 모드에서 NEFF를 남길 폴더(NKI_ARTIFACTS_DIR)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--kw", action="append", default=[], help="커널 추가 인자 key=value (정수·불리언·실수)")
@@ -78,9 +112,22 @@ def main():
         G = B * H
         # np.savez는 bf16을 2바이트 void로 저장한다. 같은 비트를 bf16으로 다시 본다.
         q, k, v = (d[n].view(BF16).reshape(G, -1, dh) for n in ("q", "k", "v"))
+        if args.extreme:
+            # 폭이 큰 head와 극단의 query만 남긴다. key와 value는 그대로 둔다.
+            qf_, kf_ = q.astype(np.float32), k.astype(np.float32)
+            rm = np.stack([(qf_[g] @ kf_[g].T).max(-1) for g in range(G)]) / math.sqrt(dh)
+            heads = np.argsort(rm.max(-1) - rm.min(-1))[-2:]
+            n = args.extreme
+            sel = [np.concatenate([np.argsort(rm[g])[:n], np.argsort(rm[g])[-n:]]) for g in heads]
+            q = np.stack([q[g][ix] for g, ix in zip(heads, sel)])
+            k, v = k[heads], v[heads]
+            G, Tq = 2, 2 * n
     else:
         G, dh, Tq, Tk = args.heads, args.dh, args.tq, args.tk
-        q, k, v = make_inputs(G, dh, Tq, Tk, args.gain, args.peak_frac, args.seed)
+        if args.case == "adversarial":
+            q, k, v = make_adversarial(G, dh, Tq, Tk, args.seed)
+        else:
+            q, k, v = make_inputs(G, dh, Tq, Tk, args.gain, args.peak_frac, args.seed)
     scale = 1.0 / math.sqrt(dh)
 
     # 기준: 같은 bf16 값을 fp32로 올려 PyTorch SDPA(CPU)로 계산한다.
@@ -128,19 +175,31 @@ def main():
 
     t0 = time.time()
     if args.mode == "sim":
-        out = np.asarray(nki.simulate(attention_fm)(q_T, k_T, v_in, **kw))
+        res = nki.simulate(attention_fm)(q_T, k_T, v_in, **kw)
     else:
         if args.art:
             os.makedirs(args.art, exist_ok=True)
             os.environ["NKI_ARTIFACTS_DIR"] = args.art
-        out = np.asarray(nki.execute(attention_fm, q_T, k_T, v_in, **kw))
+        res = nki.execute(attention_fm, q_T, k_T, v_in, **kw)
     info["run_s"] = round(time.time() - t0, 1)
+    if kw.get("check"):
+        out, den = (np.asarray(x) for x in res)
+        info["den_range_log"] = [round(float(np.log(max(np.nanmin(den), 1e-45))), 2), round(float(np.log(np.nanmax(den))), 2)]
+        try:
+            check_denominators(den)
+            info["den_check"] = "ok"
+        except FloatingPointError as e:
+            info["den_check"] = str(e)
+    else:
+        out = np.asarray(res)
 
     o = out.astype(np.float32).reshape(G, dh, Tq).transpose(0, 2, 1)
     diff = o - ref
     info["rel_l2"] = float(np.linalg.norm(diff) / np.linalg.norm(ref))
     info["max_abs"] = float(np.abs(diff).max())
     info["torch_bf16_rel_l2"] = float(np.linalg.norm(ref_bf - ref) / np.linalg.norm(ref))
+    # 커널 출력과 PyTorch BF16 출력의 직접 차이(둘 다 bf16 근사라 기준이 아니라 참고값이다)
+    info["rel_l2_vs_torch_bf16_out"] = float(np.linalg.norm(o - ref_bf) / np.linalg.norm(ref_bf))
     per_head = np.linalg.norm(diff.reshape(G, -1), axis=1) / np.linalg.norm(ref.reshape(G, -1), axis=1)
     info["worst_head_rel_l2"] = float(per_head.max())
     info["finite"] = bool(np.isfinite(o).all())

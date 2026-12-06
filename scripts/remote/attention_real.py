@@ -32,6 +32,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--step", type=int, default=10)
     p.add_argument("--save-blocks", default="0,13,25,27")
+    p.add_argument("--ref", default=None, help="capture 대신 out/ref_*.pt(x, t, ctx)를 입력으로 쓴다. 저장 이름 앞에 tag가 붙는다")
+    p.add_argument("--tag", default=None)
     args = p.parse_args()
     os.makedirs(OUT, exist_ok=True)
     save_blocks = {int(b) for b in args.save_blocks.split(",") if b}
@@ -39,8 +41,14 @@ def main():
 
     from safetensors.torch import load_file
     model = cp2.build_model(cp2.strip_state_dict_prefix(load_file(MODEL)), dtype=torch.float32)
-    rec = torch.load(f"{CAP}/step{args.step:02d}.pt", map_location="cpu", weights_only=False)["calls"][0]
-    kw = {k: v for k, v in rec["other_kwargs"].items() if torch.is_tensor(v)}
+    if args.ref:
+        r = torch.load(os.path.expanduser(args.ref), map_location="cpu", weights_only=False)
+        rec = {"x": r["x"], "timesteps": r["t"], "context": r["ctx"], "output": None}
+        kw = {}
+    else:
+        rec = torch.load(f"{CAP}/step{args.step:02d}.pt", map_location="cpu", weights_only=False)["calls"][0]
+        kw = {k: v for k, v in rec["other_kwargs"].items() if torch.is_tensor(v)}
+    ftag = args.tag or f"step{args.step:02d}"
     print("inputs:", {k: tuple(v.shape) for k, v in [("x", rec["x"]), ("t", rec["timesteps"]),
                                                      ("context", rec["context"])] + list(kw.items())})
 
@@ -84,7 +92,7 @@ def main():
             print(json.dumps(row), flush=True)
             if blk in save_blocks:
                 bf = lambda t: t.detach().float().numpy().astype(ml_dtypes.bfloat16)
-                np.savez(f"{OUT}/step{args.step:02d}_b{blk:02d}_{kind}.npz", q=bf(q), k=bf(k), v=bf(v))
+                np.savez(f"{OUT}/{ftag}_b{blk:02d}_{kind}.npz", q=bf(q), k=bf(k), v=bf(v))
         return orig(q, k, v, *a, **k2)
 
     cp2.F.scaled_dot_product_attention = sdpa
@@ -92,9 +100,10 @@ def main():
     with torch.inference_mode():
         out = model(rec["x"].float(), rec["timesteps"].float(), rec["context"].float(), **kw)
     print("forward s", round(time.time() - t0, 1))
-    ref = rec["output"].float()
-    print("output rel_l2 vs capture", float((out - ref).norm() / ref.norm()))
-    with open(f"{OUT}/step{args.step:02d}_score_stats.json", "w") as f:
+    if rec["output"] is not None:
+        ref = rec["output"].float()
+        print("output rel_l2 vs capture", float((out - ref).norm() / ref.norm()))
+    with open(f"{OUT}/{ftag}_score_stats.json", "w") as f:
         json.dump(stats, f, indent=1)
 
 

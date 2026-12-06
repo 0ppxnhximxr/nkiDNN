@@ -26,11 +26,14 @@ dh <= 128, Tq, Tk >= 1 아무 값.
 Scalar Engine(exp, 1.2 GHz x 128 lane)과 Tensor Engine(두 행렬곱)의 일이 거의 같아서 둘 다 거의
 쉬지 않게 하는 것이 목표다. Vector Engine은 unit 경계의 정리만 한다.
 
-최대값 빼기 대신 상수 C(score_max)를 뺀다. query별 최대값은 이 배치에서 partition 방향 축소라
-비싸기 때문이다. 결과는 C와 무관하고, 모든 query에서 max_k(scale*s) - C 가 fp32/bf16 지수
-범위 안(대략 [-75, 75])이면 정확도도 변하지 않는다. QK 정규화가 있는 모델은 가중치로 상한을
-구한다(qk_norm_score_bound). 상한이 너무 커서 이 창을 보장하지 못하면 score_max=None으로
-일반 경로를 쓴다(query마다 코시-슈바르츠 상한을 커널 안에서 구해 뺀다).
+빠른 경로는 최대값 빼기 대신 상수 C(score_max)를 뺀다. query별 최대값은 이 배치에서 partition
+방향 축소라 비싸기 때문이다. 결과는 C와 무관하고, 모든 query의 최대 점수 m_q가
+[C' - 60, C' + 88 - ln(Tk max|V|)] 안이면(C'는 C를 ln2 배수로 올린 값) 정확도도 변하지 않는다.
+QK 정규화가 있는 모델은 가중치로 상한을 구해 C로 쓴다(qk_norm_score_bound). 그러면 위쪽은 늘
+만족하고 남는 조건은 m_q >= C' - 60이다. 이것을 보장할 수 없으면(어떤 query가 모든 key와 반대
+방향이면 m_q가 상한보다 한참 낮다) score_max=None으로 일반 경로를 쓴다. 일반 경로는 query마다
+정확한 최대값을 한 번 따로 구해 빼므로 어떤 유한한 입력에서도 맞다. check=True는 빠른 경로의
+분모를 내보내 조건 위반을 잡게 한다(check_denominators).
 
 LNC=2면 (head, query 블록) 단위를 두 물리 코어가 반씩 나눈다.
 """
@@ -109,7 +112,7 @@ class AttentionBuffers:
     출력 전치는 DMA로 하므로 PSUM을 쓰지 않는다.
     """
 
-    def __init__(self, shape, n_prob=3, spare_bank=False):
+    def __init__(self, shape, n_prob=3, n_spare=0):
         s = shape
         P, dh = s.P, s.dh
         bank = nl.tile_size.psum_fmax * 4                 # bank 하나의 partition당 바이트
@@ -117,7 +120,7 @@ class AttentionBuffers:
         assert (dh + 1) * 4 <= bank, "O_aug row must fit one PSUM bank"
         self.n_prob = n_prob
         s_banks = s.kgroup * _cdiv(s.qb * 4, bank)
-        self.n_s = min(3, (n_banks - s.nsub - int(spare_bank)) // s_banks)
+        self.n_s = min(3, (n_banks - s.nsub - n_spare) // s_banks)
         assert self.n_s >= 2, f"PSUM too small for q_block={s.qb}, kgroup={s.kgroup}"
         addr = 0
         self.o_acc = []
@@ -130,10 +133,10 @@ class AttentionBuffers:
             self.s_ps.append(nl.ndarray((P, s.kgroup, bank // 4), dtype=nl.float32, buffer=nl.psum,
                                         address=(0, addr)))
             addr += s_banks * bank
-        # 일반 경로에서 query·key 노름을 구하는 작은 행렬곱용 bank(partition 0만 쓴다).
-        self.n_ps = None
-        if spare_bank:
-            self.n_ps = nl.ndarray((P, bank // 4), dtype=nl.float32, buffer=nl.psum, address=(0, addr))
+        # 일반 경로의 최대값 사전 계산(query가 partition인 점수 조각)용 bank.
+        self.x_ps = []
+        for _ in range(n_spare):
+            self.x_ps.append(nl.ndarray((P, bank // 4), dtype=nl.float32, buffer=nl.psum, address=(0, addr)))
             addr += bank
         assert addr <= n_banks * bank
         self.p_sb = nl.ndarray((P, n_prob, s.kgroup, s.qb), dtype=nl.bfloat16, buffer=nl.sbuf)
@@ -172,10 +175,10 @@ def attention_pipeline(units, shape, bufs, scale, score_max, hooks=None, after_u
     defer: unit이 끝난 뒤 정규화·출력 전치를 몇 반복 미룰지.
     bias: None이면 -score_max를 명령 상수로 쓴다. [P, 1] fp32 SBUF 텐서면 그것을 exp 앞 bias로 읽는다
         (실행 중에 정한 오프셋. unit마다 다르면 함수 bias(u)를 넘긴다).
-    q_offset: 일반 경로. (neg_row, off_rows) — neg_row는 -1로 채운 [1, P] bf16, off_rows(u)는
-        unit u의 query별 오프셋 c_q 행 [1, >=q_off+qbu] bf16(SBUF partition 0)을 돌려준다.
-        MM1 뒤에 K=1 행렬곱 (-1)^T c 를 같은 PSUM에 누산해 점수에서 c_q를 뺀다(query마다 다른
-        상수라 softmax는 그대로다). Tensor Engine 비용은 MM1 한 번 더(512열/key 타일).
+    q_offset: 일반 경로. (neg, off_tiles) — neg는 -1로 채운 [Kp, P] bf16, off_tiles(u)는 unit u의
+        오프셋 행렬 [Kp, >=q_off+qbu] bf16을 돌려준다. MM1 뒤에 행렬곱 neg^T D 를 같은 PSUM에 누산해
+        점수 열 q마다 sum_p D[p, q]를 뺀다. D는 128 query마다 대각에 query별 최대값을 둔 블록이다
+        (Kp=128). query마다 다른 상수라 softmax는 그대로다. Tensor Engine 비용은 MM1 한 번 더.
     """
     s = shape
     P, MOV, STAT, dh = s.P, s.MOV, s.STAT, s.dh
@@ -206,10 +209,11 @@ def attention_pipeline(units, shape, bufs, scale, score_max, hooks=None, after_u
                                moving=un.q[0:dh, un.q_off + c * MOV:un.q_off + c * MOV + w],
                                accumulate=False)
                 if q_offset is not None:
-                    neg_row, off_rows = q_offset
+                    neg, off_tiles = q_offset
+                    kp = neg.shape[0]
                     nisa.nc_matmul(dst=ps[0:kr, j, c * MOV:c * MOV + w],
-                                   stationary=neg_row[0:1, 0:kr],
-                                   moving=off_rows(u)[0:1, un.q_off + c * MOV:un.q_off + c * MOV + w],
+                                   stationary=neg[0:kp, 0:kr],
+                                   moving=off_tiles(u)[0:kp, un.q_off + c * MOV:un.q_off + c * MOV + w],
                                    accumulate=True)
         if bias is None:
             b = neg_c
@@ -293,15 +297,23 @@ def attention_pipeline(units, shape, bufs, scale, score_max, hooks=None, after_u
 
 @nki.jit
 def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layout="token", q_block=512,
-                 kgroup=2, kv_chunk=8, hwdge=True, depth=2, bias_ap=False):
+                 kgroup=2, kv_chunk=8, hwdge=True, depth=2, bias_ap=False, check=False):
     """특징 우선 어텐션. 모듈 설명 참고.
 
     q_T [G*dh, Tq], k_T [G*dh, Tk] bf16. v는 v_layout에 따라 [Tk, G*dh] 또는 [G*dh, Tk].
     heads: G(배치를 접은 head 수). softmax_scale 기본값 1/sqrt(dh).
-    score_max: 빠른 경로의 상수 C. 모든 query의 max_k(scale*s)가 [C-75, C+75] 안에 있어야 한다.
-        None이면 일반 경로: query마다 c_q = scale*||q||*max_k||k||(코시-슈바르츠 상한)를 커널 안에서
-        구해 뺀다. 넘침은 없고, max_k(scale*s) >= c_q - 75 인 query에서 정확하다. Tensor Engine 일이
-        MM1 한 번만큼 늘고(약 +25%), 이 경로는 key 타일을 묶지 않는다(PSUM 한 bank를 노름 계산에 쓴다).
+    score_max: 빠른 경로의 상수 C. 커널은 C를 ln2의 배수로 올린 C'를 쓴다(C' - C < 0.7).
+        정확한 조건(query마다, m_q = max_k scale*q.k):
+            C' - 60 <= m_q <= C' + 88 - ln(Tk * max|V|)
+        아래쪽을 넘으면 확률이 fp32 정상 범위 아래로 내려가 정확도가 떨어지고, C' - 87 아래면 분모가
+        0이 되어 NaN이 된다. 위쪽을 넘으면 넘친다(Inf). 모델 상수로는 모든 블록의 점수 상한을 C로
+        쓰는 것이 안전하다(위쪽은 자동으로 만족). 그러면 조건은 "모든 query의 최대 점수가 C-60 이상".
+        None이면 일반 경로: query마다 정확한 최대값 m_q를 따로 한 번 계산해(점수를 query가 partition인
+        방향으로 한 번 더 구하고 Vector Engine이 free 축 최대값을 낸다) 점수에서 뺀다. 어떤 유한한
+        입력에서도 지수가 0 이하이고 최대 항이 1이라 분모 >= 1이다. 비용은 Tensor Engine 점수
+        행렬곱 두 번(최대값용, 오프셋 빼기용)과 Vector Engine 최대값 한 번이 더 든다.
+    check: True면 (o_T, den)을 돌려준다. den [G, Tq] fp32는 query별 분모 sum_k exp(scale*s - C')다.
+        check_denominators(den, ...)로 위 조건을 어긴 query를 잡는다(빠른 경로의 조용한 실패를 막는다).
     반환 o_T [G*dh, Tq] bf16.
     """
     GD, Tq = q_T.shape
@@ -361,19 +373,22 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
     v_sb = [nl.ndarray((P, nkt, v_row), dtype=k_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
     for b in range(n_kv):
         nisa.memset(dst=v_sb[b][:, :, dh:dh + 1], value=1.0)
-    bufs = AttentionBuffers(s, n_prob=depth + 1, spare_bank=general)
+    bufs = AttentionBuffers(s, n_prob=depth + 1, n_spare=2 if general else 0)
+    MOV = s.MOV
+    nkc = _cdiv(Tk, MOV)
     if general:
-        # 일반 경로 작업 공간: query별 오프셋 행(head 버퍼마다), 제곱 임시, -1 행, 1 열.
-        c_rows = nl.ndarray((1, n_kv, lmax), dtype=nl.bfloat16, buffer=nl.sbuf)
-        sqk = nl.ndarray((dh, nkt * P), dtype=nl.bfloat16, buffer=nl.sbuf)
-        sqq = nl.ndarray((dh, lmax), dtype=nl.bfloat16, buffer=nl.sbuf)
-        qn2 = nl.ndarray((1, lmax), dtype=nl.float32, buffer=nl.sbuf)
-        neg_row = nl.ndarray((1, P), dtype=nl.bfloat16, buffer=nl.sbuf)
-        ones_col = nl.ndarray((dh, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
-        kmax = nl.ndarray((1, _cdiv(nkt * P, s.MOV) + 1), dtype=nl.float32, buffer=nl.sbuf)
-        m2 = nl.ndarray((1, n_kv), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.memset(dst=neg_row, value=-1.0)
-        nisa.memset(dst=ones_col, value=1.0)
+        # 일반 경로 작업 공간: head 버퍼마다 오프셋 행렬 D(128 query마다 대각에 최대값), -1 행렬,
+        # key 조각별 최대값, 128 query 타일의 최대값.
+        d_off = nl.ndarray((P, n_kv, lmax), dtype=nl.bfloat16, buffer=nl.sbuf)
+        neg = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.sbuf)
+        mx = nl.ndarray((P, nkc), dtype=nl.float32, buffer=nl.sbuf)
+        mtile = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        mpad = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(dst=neg, value=-1.0)
+        nisa.memset(dst=mx, value=0.0)
+        nisa.memset(dst=mtile, value=0.0)
+    if check:
+        den = nl.ndarray((G, Tq), dtype=nl.float32, buffer=nl.shared_hbm)
 
     units = []
     for i, (h, b) in enumerate(work):
@@ -382,6 +397,7 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
         qbu = min(qb, Tq - q0)
         off = q0 - seg[h][0]
         units.append(AttentionUnit(q_sb[slot], k_sb[slot], v_sb[slot], o_sb[slot], qbu, (h, q0), q_off=off, o_off=off))
+    slot_of = {i: head_order.index(units[i].tag[0]) % n_kv for i in range(len(units))}
 
     def dma(dst, src):
         nisa.dma_copy(dst=dst, src=src, **dma_kw)
@@ -414,44 +430,42 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
         lo_ = seg[h][0]
         dma(q_sb[slot][0:dh, a - lo_:b - lo_], q_T[h * dh:(h + 1) * dh, a:b])
 
-    MOV = s.MOV
+    def max_steps(u):
+        """unit u의 query별 정확한 최대 점수(스케일 전)를 구해 D에 쓰는 일을 작은 조각 목록으로 돌려준다.
 
-    def offset_steps(h, slot):
-        """head h의 query별 오프셋 c_q = sqrt(max_k||k||^2 * ||q||^2) (스케일 전 점수 단위)를 만드는 일을
-        작은 조각 목록으로 돌려준다. 조각마다 다른 반복에 넣어, 노름 행렬곱이 Vector/Scalar Engine의
-        뒤처리를 제자리에서 기다리지 않게 한다(기다리면 Tensor Engine에 빈틈이 생기고, 빈틈 뒤에는
-        칩이 Tensor Engine을 한동안 절반 속도로 묶는다(activity throttle)."""
-        lo_, hi_ = seg[h]
-        segl = hi_ - lo_
-        nkc = _cdiv(Tk, MOV)
+        점수를 query가 partition인 방향으로 다시 계산한다: stationary = q 타일 [dh, 128 query],
+        moving = k_T [dh, 512 key] -> [128 query, 512 key] (PSUM). Vector Engine이 free 축 최대값을
+        낸다. 조각마다 다른 반복에 넣고 PSUM 두 bank를 번갈아 써서 Tensor Engine이 제자리에서
+        Vector Engine을 기다리지 않게 한다(기다린 뒤에는 칩이 Tensor Engine을 한동안 반 속도로 묶는다).
+        """
+        un = units[u]
+        slot = slot_of[u]
         steps_ = []
+        for t in range(_cdiv(un.qbu, P)):
+            qr = min(P, un.qbu - t * P)
+            c0q = un.q_off + t * P
+            for c in range(nkc):
+                def chunk(c=c, qr=qr, c0q=c0q, t=t):
+                    w = min(MOV, Tk - c * MOV)
+                    xp = bufs.x_ps[(t * nkc + c) % 2]
+                    nisa.nc_matmul(dst=xp[0:qr, 0:w], stationary=q_sb[slot][0:dh, c0q:c0q + qr],
+                                   moving=k_sb[slot][0:dh, c * MOV:c * MOV + w], accumulate=False)
+                    nisa.tensor_reduce(dst=mx[0:qr, c:c + 1], op=nl.maximum, data=xp[0:qr, 0:w], axis=1)
+                steps_.append(chunk)
 
-        def squares():
-            nisa.tensor_tensor(dst=sqk[0:dh, 0:Tk], data1=k_sb[slot][0:dh, 0:Tk], data2=k_sb[slot][0:dh, 0:Tk],
-                               op=nl.multiply, engine=nisa.engine.vector)
-            nisa.tensor_tensor(dst=sqq[0:dh, 0:segl], data1=q_sb[slot][0:dh, 0:segl],
-                               data2=q_sb[slot][0:dh, 0:segl], op=nl.multiply, engine=nisa.engine.vector)
-        steps_.append(squares)
-        for c in range(nkc):
-            def kchunk(c=c):
-                w = min(MOV, Tk - c * MOV)
-                nisa.nc_matmul(dst=bufs.n_ps[0:1, 0:w], stationary=ones_col[0:dh, 0:1],
-                               moving=sqk[0:dh, c * MOV:c * MOV + w], accumulate=False)
-                nisa.tensor_reduce(dst=kmax[0:1, c:c + 1], op=nl.maximum, data=bufs.n_ps[0:1, 0:w], axis=1)
-            steps_.append(kchunk)
-        steps_.append(lambda: nisa.tensor_reduce(dst=m2[0:1, slot:slot + 1], op=nl.maximum,
-                                                 data=kmax[0:1, 0:nkc], axis=1))
-        for c0 in range(0, segl, MOV):
-            def qchunk(c0=c0):
-                w = min(MOV, segl - c0)
-                nisa.nc_matmul(dst=bufs.n_ps[0:1, 0:w], stationary=ones_col[0:dh, 0:1],
-                               moving=sqq[0:dh, c0:c0 + w], accumulate=False)
-                nisa.tensor_copy(dst=qn2[0:1, c0:c0 + w], src=bufs.n_ps[0:1, 0:w], engine=nisa.engine.vector)
-            steps_.append(qchunk)
-        # sqrt는 head마다 한 명령(Scalar Engine 활성화 표 전환이 head마다 두 번으로 그친다).
-        # +1: 0인 query에서도 sqrt 입력이 유효 범위 안에 있게 한다(오프셋이 1 커질 뿐이다).
-        steps_.append(lambda: nisa.activation(dst=c_rows[0:1, slot, 0:segl], op=nl.sqrt, data=qn2[0:1, 0:segl],
-                                              scale=m2[0:1, slot:slot + 1], bias=1.0))
+            def finalize(qr=qr, c0q=c0q):
+                nisa.tensor_reduce(dst=mtile[0:qr, 0:1], op=nl.maximum, data=mx[0:qr, 0:nkc], axis=1)
+                # D는 bf16이라 m이 반올림된다. m + |m|/256으로 올려 두면 반올림(<= |m|/512) 뒤에도 m 이상이라
+                # 지수가 양수가 되지 않는다(최대 항 <= 1, 넘침 없음).
+                nisa.tensor_scalar(dst=mpad[0:qr, 0:1], data=mtile[0:qr, 0:1], op0=nl.abs, operand0=0.0,
+                                   op1=nl.multiply, operand1=2.0 ** -8, engine=nisa.engine.vector)
+                nisa.tensor_tensor(dst=mtile[0:qr, 0:1], data1=mtile[0:qr, 0:1], data2=mpad[0:qr, 0:1],
+                                   op=nl.add, engine=nisa.engine.vector)
+                # 대각 블록: D[p, c0q + i] = m_i (p == i), 그 밖은 0. 단위 행렬의 열 i에 m을 곱한다.
+                # (qr < 128이어도 128행 전부 쓴다. 단위 행렬의 아래 행은 0이고 mtile은 늘 유한하다.)
+                nisa.tensor_scalar(dst=d_off[0:P, slot, c0q:c0q + qr], data=bufs.ident[0:P, 0:qr],
+                                   op0=nl.multiply, operand0=mtile[0:P, 0:1], engine=nisa.engine.vector)
+            steps_.append(finalize)
         return steps_
 
     # 적재 시점: head j의 q·K·V는 같은 버퍼를 쓰던 head j-n_kv의 마지막 MM2(반복 끝+depth)
@@ -473,20 +487,15 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
         load_q(h, slot, seg[h][0], seg[h][1])
         load_kv(h, slot)
 
-    def schedule_offsets(h, slot, g0):
-        # 적재가 끝나기를 기다리지 않게 g0(적재 반복 + norm_lag)부터 반복마다 한 조각씩 넣는다.
-        for i, fn in enumerate(offset_steps(h, slot)):
-            at(min(first[h], g0 + i), fn)
-
-    norm_lag = 8
+    g_load = {}
 
     if len(units) > 0:
         h0 = head_order[0]
         lo0, hi0 = seg[h0]
+        g_load[h0] = 0
         if general:
-            # 오프셋에 key 전체의 최대 노름이 필요하므로 첫 head도 한꺼번에 올린다.
+            # 최대값 사전 계산에 key 전체가 필요하므로 첫 head는 한꺼번에 올린다.
             at(0, lambda: head_inputs(h0, 0))
-            schedule_offsets(h0, 0, 0)
         else:
             at(0, lambda: load_kv(h0, 0, chunks=chunk_starts[:1]))
             at(0, lambda: load_q(h0, 0, lo0, min(hi0, lo0 + qb)))
@@ -500,15 +509,35 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
         else:
             g = last[head_order[j - n_kv]] + depth + 1
         assert g <= first[h], "K/V buffer reuse would overwrite live data"
+        g_load[h] = g
         at(g, lambda h=h, slot=j % n_kv: head_inputs(h, slot))
-        if general:
-            schedule_offsets(h, j % n_kv, g + norm_lag)
+    if general:
+        # unit u의 최대값 조각은 앞 unit이 도는 동안(그 head의 적재 뒤에) 고르게 나눠 넣고,
+        # u의 첫 MM1보다 앞서 끝나게 한다.
+        for u in range(len(units)):
+            h = units[u].tag[0]
+            hi_ = span[u][0]
+            lo_ = min(hi_, max(span[u - 1][0] if u > 0 else 0, g_load[h]))
+            fns = max_steps(u)
+            nwin = hi_ - lo_ + 1
+            for i, fn in enumerate(fns):
+                at(lo_ + (i * nwin) // len(fns), fn)
 
     def after_unit(i):
         # 마지막 head는 꼬리를 줄이려고 unit마다, 나머지는 head 구간을 한 번에 내보낸다.
         h, q0 = units[i].tag
         un = units[i]
         lo_, hi_ = seg[h]
+        if check:
+            # 분모(o_raw의 열 dh)를 [G, Tq]로 내보낸다. 128 query 부분 타일마다 한 열.
+            par = i % bufs.n_raw
+            ns_full = un.qbu // P
+            if ns_full > 0:
+                dma(den.ap(pattern=[[1, P], [P, ns_full]], offset=h * Tq + q0), bufs.o_raw[0:P, par, 0:ns_full, dh])
+            if un.qbu > ns_full * P:
+                w = un.qbu - ns_full * P
+                dma(den.ap(pattern=[[1, w], [1, 1]], offset=h * Tq + q0 + ns_full * P),
+                    bufs.o_raw[0:w, par, ns_full:ns_full + 1, dh])
         if h == head_order[-1]:
             dma(o_T[h * dh:(h + 1) * dh, q0:q0 + un.qbu], un.o[0:dh, un.o_off:un.o_off + un.qbu])
         elif i == last_unit[h]:
@@ -521,11 +550,12 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
         nisa.memset(dst=bias, value=-float(score_max))
     q_offset = None
     if general:
-        slot_of = {i: head_order.index(units[i].tag[0]) % n_kv for i in range(len(units))}
-        q_offset = (neg_row, lambda u: c_rows[0:1, slot_of[u], 0:lmax])
+        q_offset = (neg, lambda u: d_off[0:P, slot_of[u], 0:lmax])
     if len(units) > 0:
         attention_pipeline(units, s, bufs, scale, 0.0 if general else score_max, hooks=hooks,
                            after_unit=after_unit, depth=depth, bias=bias, q_offset=q_offset)
+    if check:
+        return o_T, den
     return o_T
 
 
@@ -553,10 +583,32 @@ def qk_norm_score_bound(w_q, w_k, head_dim, rope_split_half=False, softmax_scale
     return scale * dh * m * (1 + 2.0 ** -8) ** 2
 
 
-def choose_score_max(bound, window=64.0):
-    """상한으로 빠른 경로의 C를 고른다. 상한이 window보다 크면 None(일반 경로).
+def choose_score_max(bound, window=59.0, row_max_floor=0.0):
+    """점수 상한 bound로 빠른 경로의 C를 고른다. 창을 보장하지 못하면 None(일반 경로).
 
-    C = 상한이면 넘침이 없고, 행 최대값이 0 이상인 query(자기 자신이나 0 패딩 key가 있으면 거의
-    언제나)는 C - 행 최대값 <= C 라서 C <= window면 지수가 -window 아래로 내려가지 않는다.
+    C = bound면 위쪽 조건은 늘 만족한다. 아래쪽 조건 m_q >= C' - 60 (C' <= C + 0.7)은 모든 query의
+    최대 점수가 row_max_floor 이상이라는 가정에서 bound - row_max_floor <= 59 이면 성립한다.
+    row_max_floor는 호출자가 보장해야 한다(예: 0으로 채운 key가 있으면 그 점수 0이 행 최대값의
+    하한이다). 보장할 수 없으면 None을 넘겨 일반 경로를 쓴다. (인자 순서는 기존 호출
+    choose_score_max(b, window)와 맞춘다.)
     """
-    return float(bound) if bound <= window else None
+    return float(bound) if bound - row_max_floor <= window else None
+
+
+def check_denominators(den, low=-60.0, high=70.0):
+    """check=True로 받은 분모 den(numpy, [G, Tq])이 빠른 경로의 창 안에 있는지 본다. 어기면 예외.
+
+    분모 l_q는 exp(m_q - C') 이상, Tk*exp(m_q - C') 이하다. l_q < e^low면 최대 점수가 C'-60 아래
+    (정확도 손실, 0이면 NaN), l_q > e^high거나 유한하지 않으면 넘침 위험이다.
+    """
+    import numpy as np
+
+    d = np.asarray(den, dtype=np.float64)
+    bad_lo = ~(d >= math.exp(low))
+    bad_hi = ~(d <= math.exp(high))
+    if bad_lo.any() or bad_hi.any():
+        g, q = np.nonzero(bad_lo | bad_hi)
+        raise FloatingPointError(
+            f"attention_fm fast-path window violated for {int((bad_lo | bad_hi).sum())} queries "
+            f"(first: head {int(g[0])}, query {int(q[0])}, denominator {d[g[0], q[0]]!r}); "
+            f"use a larger score_max or score_max=None")
