@@ -1,0 +1,33 @@
+# wrong: 일부러 틀린 변형. 모두 판정 FAIL이어야 하고, 같은 문제의 변형 없는 판(base, 게이트가 자동으로 더 돌린다)은
+# PASS여야 한다. 하나라도 PASS(MISSED)거나 base가 PASS가 아니면(BASEFAIL) 게이트가 실패한다.
+# 변형은 커널 호출만 바꾸고 기준·모사는 그대로 둔다(드라이버의 wrongs()). `wrong=이름:인자`로 인자를 바꿀 수 있다.
+#   python -m nkidnn.bench gate wrong --mode sim -j 6
+# 입력은 기본 inp=bal(잔차와 갱신항의 크기가 비슷하다). 잔차가 갱신항보다 훨씬 크면(inp=big) bf16 출력의 판정은
+# 갱신항의 오류를 잘 보지 못한다: gate x 1.25가 ffn·back은 비율 1.9로 겨우 걸리고 cross는 1.05로 통과한다(시뮬레이터,
+# L=4173 B=2). 갱신항 판정은 K1-T2의 계획 고정 전까지 참고값이다.
+
+# gemm: K 타일 하나를 빼먹는다(커널의 검증용 인자 skip_k)
+gemm:D=256,O=384,T=4173,wrong=skip_k
+gemm:D=384,O=640,T=4173,wrong=skip_k:2
+# gemm: 마지막 토큰 타일(77토큰)만 상대 1% 틀린다. 전체 비율은 1.5 아래이고 128토큰 타일 판정만 거른다
+gemm:D=256,O=384,T=4173,wrong=tail
+# ffn: gate x 1.25, 다른 활성 함수(silu)
+ffn:D=256,H=1024,L=4173,B=2,wrong=gate
+ffn:D=256,H=1024,L=4173,B=2,wrong=act
+ffn:D=256,H=1024,L=4173,B=2,act=silu,wrong=act:gelu
+# front: RoPE 방향 반대(sin 부호), q 정규화 가중치 x 1.25, 1+scale x 1.25
+front:D=256,L=4173,B=2,wrong=rope
+front:D=256,L=4173,B=2,wrong=qnorm
+front:D=256,L=4173,B=2,proj=q,wrong=qnorm
+front:D=256,L=4173,B=2,proj=v,wrong=scale
+# back: gate x 1.25
+back:D=256,L=4173,B=2,wrong=gate
+back:D=256,L=4173,B=2,out=fp32,wrong=gate
+# attn: softmax_scale x 1.1(두 커널, 빠른·일반 경로)
+attn:G=4,Tq=4173,kernel=a2,wrong=scale
+attn:G=4,Tq=4173,kernel=fm,wrong=scale
+attn:G=4,Tq=4173,path=general,kernel=a2,wrong=scale
+attn:G=4,Tq=4173,Tk=512,kernel=a2,wrong=scale
+# cross: gate x 1.25, q 정규화 가중치 x 1.25
+cross:D=512,N=512,L=4173,B=2,wrong=gate
+cross:D=512,N=512,L=4173,B=2,wrong=qnorm

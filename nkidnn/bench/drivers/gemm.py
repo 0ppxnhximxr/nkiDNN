@@ -1,0 +1,89 @@
+"""gemm 드라이버: `gemm_fm`(nkidnn/kernels/gemm.py). out_T[O, T] = W x_T (+ bias).
+
+기술자: `gemm:D=<d_in>,O=<d_out>,T=<토큰>,bias=0|1,wlay=plain|tiles`
+입력: x [T, D] ~ N(0, 1), W [O, D] ~ N(0, 1/D), bias [O] ~ N(0, 0.25). 모두 bf16 값.
+기준(fp64): x W^T + bias.
+모사(F.linear bf16): r16(x W^T + bias) 한 번(fp32 누산).
+틀린 변형: skip_k(인자 K 타일 번호, 기본 0. 커널의 검증용 인자 skip_k로 그 K 타일을 빼먹는다. -1이면 안 뺀다),
+    tail(마지막 128토큰 열 타일의 입력 x를 (1 + 인자)배, 기본 0.01. 그 토큰들만 상대 1% 틀린다. T=4173이면 전체 비율은
+    1.5 아래에 머물고 타일 판정만 거른다. 국소 실패 판정의 음성 대조).
+"""
+
+import sys
+
+import numpy as np
+
+from nkidnn.bench.drivers._common import Call, Wrong, kw_opts, positive, standard_run, weight
+from nkidnn.bench.judge import Item
+from nkidnn.bench.problem import Key
+from nkidnn.bench.refs import bf, bf_vals, r16
+
+KEYS = (
+    Key("D", int, doc="d_in"),
+    Key("O", int, doc="d_out"),
+    Key("T", int, doc="토큰 수"),
+    Key("bias", int, 0, (0, 1)),
+    Key("wlay", str, "plain", ("plain", "tiles"), doc="가중치 배치(plain: [D, O], tiles: arrange_weight)"),
+)
+OPTS = (Key("gm", int, None), Key("gn", int, None), Key("gm0", int, None), Key("xkc", int, None),
+        Key("w_mode", str, None), Key("evac", str, None), Key("strict", int, None), Key("depth", int, None),
+        Key("sb_tiles", int, None))
+WRONGS = {"skip_k": Wrong(0, int, "K 타일 하나를 빼먹는다(커널 인자 skip_k)"),
+          "tail": Wrong(0.01, float, "마지막 128토큰 열 타일의 입력 x (1 + 인자)배(국소 오류)")}
+
+
+def validate(p):
+    positive(p, "D", "O", "T")
+
+
+def make_inputs(p, rng):
+    x = r16(rng.standard_normal((p.T, p.D)))
+    w = weight(rng, p.O, p.D)
+    b = bf_vals(0.5 * rng.standard_normal(p.O)) if p.bias else None
+    return {"x": x, "w": w, "b": b}
+
+
+def ref_fp64(p, x):
+    y = x["x"] @ x["w"].T
+    if x["b"] is not None:
+        y = y + x["b"]
+    return {"out": y.T}
+
+
+def ref_bf16_emul(p, x):
+    return {"out": r16(ref_fp64(p, x)["out"])}
+
+
+def kernel_call(p, x):
+    from nkidnn.kernels.gemm import arrange_weight, gemm_fm
+    w_T = bf(x["w"].T.copy())
+    kw = kw_opts(p)
+    if p.wlay == "tiles":
+        w_T = arrange_weight(w_T)
+        kw["w_layout"] = "tiles"
+    args = {"x_T": bf(x["x"].T.copy()), "w": w_T}
+    if x["b"] is not None:
+        args["bias"] = x["b"]
+    return Call(gemm_fm, args, kw)
+
+
+def wrongs(p):
+    def skip_k(call, x, k):
+        call.kw["skip_k"] = k
+        return call
+
+    def tail(call, x, d):
+        t0 = (p.T - 1) // 128 * 128
+        xt = call.args["x_T"].astype(np.float64)
+        xt[:, t0:] *= 1.0 + d
+        call.args["x_T"] = bf(xt)
+        return call
+    return {"skip_k": skip_k, "tail": tail}
+
+
+def run(p, x, mode, art_dir=None):
+    return standard_run(sys.modules[__name__], p, x, mode, art_dir)
+
+
+def items(p, x, outs, ref, emu):
+    return [Item("out", outs[0], ref["out"], emu["out"], axis=1)]

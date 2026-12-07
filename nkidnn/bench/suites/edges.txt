@@ -1,0 +1,198 @@
+# edges: 경계 shape. 부분 토큰 타일, 블록 안 샘플 경계, 코어 사이 64 단위 분할, 작은 폭(F=256), LNC 1·2,
+# 부분 key 타일, 다른 어텐션 경로, 알려진 결함. 조사([INV] 2.2)의 시뮬레이터 결과를 다시 만든다.
+# 형식: <문제>  [xfail <이유> | expect_assert [<문구>]]   (nkidnn/bench/gate.py)
+#   python -m nkidnn.bench gate edges --mode sim -j 6
+
+# ---- 토큰 수 일반화([INV] 2.2(a)): 작은 폭(D=F=256, head 2, H=1024. 크로스는 D=F=512, head 4, N=512)
+#      L in {4096, 4173, 4608, 5096} x B in {1, 2} x LNC in {1, 2}. gemm은 T = B*L, attn은 G = 2B, Tq = Tk = L.
+gemm:D=256,O=384,T=4096,lnc=1
+ffn:D=256,H=1024,L=4096,B=1,lnc=1
+front:D=256,L=4096,B=1,lnc=1
+back:D=256,L=4096,B=1,lnc=1
+attn:G=2,Tq=4096,kernel=fm,lnc=1
+attn:G=2,Tq=4096,kernel=a2,lnc=1
+cross:D=512,N=512,L=4096,B=1,lnc=1
+gemm:D=256,O=384,T=4173,lnc=1
+ffn:D=256,H=1024,L=4173,B=1,lnc=1
+front:D=256,L=4173,B=1,lnc=1
+back:D=256,L=4173,B=1,lnc=1
+attn:G=2,Tq=4173,kernel=fm,lnc=1
+attn:G=2,Tq=4173,kernel=a2,lnc=1
+cross:D=512,N=512,L=4173,B=1,lnc=1
+gemm:D=256,O=384,T=4608,lnc=1
+ffn:D=256,H=1024,L=4608,B=1,lnc=1
+front:D=256,L=4608,B=1,lnc=1
+back:D=256,L=4608,B=1,lnc=1
+attn:G=2,Tq=4608,kernel=fm,lnc=1
+attn:G=2,Tq=4608,kernel=a2,lnc=1
+cross:D=512,N=512,L=4608,B=1,lnc=1
+gemm:D=256,O=384,T=5096,lnc=1
+ffn:D=256,H=1024,L=5096,B=1,lnc=1
+front:D=256,L=5096,B=1,lnc=1
+back:D=256,L=5096,B=1,lnc=1
+attn:G=2,Tq=5096,kernel=fm,lnc=1
+attn:G=2,Tq=5096,kernel=a2,lnc=1
+cross:D=512,N=512,L=5096,B=1,lnc=1
+gemm:D=256,O=384,T=8192,lnc=1
+ffn:D=256,H=1024,L=4096,B=2,lnc=1
+front:D=256,L=4096,B=2,lnc=1
+back:D=256,L=4096,B=2,lnc=1
+attn:G=4,Tq=4096,kernel=fm,lnc=1
+attn:G=4,Tq=4096,kernel=a2,lnc=1
+cross:D=512,N=512,L=4096,B=2,lnc=1
+gemm:D=256,O=384,T=8346,lnc=1
+ffn:D=256,H=1024,L=4173,B=2,lnc=1
+front:D=256,L=4173,B=2,lnc=1
+back:D=256,L=4173,B=2,lnc=1
+attn:G=4,Tq=4173,kernel=fm,lnc=1
+attn:G=4,Tq=4173,kernel=a2,lnc=1
+cross:D=512,N=512,L=4173,B=2,lnc=1
+gemm:D=256,O=384,T=9216,lnc=1
+ffn:D=256,H=1024,L=4608,B=2,lnc=1
+front:D=256,L=4608,B=2,lnc=1
+back:D=256,L=4608,B=2,lnc=1
+attn:G=4,Tq=4608,kernel=fm,lnc=1
+attn:G=4,Tq=4608,kernel=a2,lnc=1
+cross:D=512,N=512,L=4608,B=2,lnc=1
+gemm:D=256,O=384,T=10192,lnc=1
+ffn:D=256,H=1024,L=5096,B=2,lnc=1
+front:D=256,L=5096,B=2,lnc=1
+back:D=256,L=5096,B=2,lnc=1
+attn:G=4,Tq=5096,kernel=fm,lnc=1
+attn:G=4,Tq=5096,kernel=a2,lnc=1
+cross:D=512,N=512,L=5096,B=2,lnc=1
+gemm:D=256,O=384,T=4096,lnc=2
+ffn:D=256,H=1024,L=4096,B=1,lnc=2
+front:D=256,L=4096,B=1,lnc=2
+back:D=256,L=4096,B=1,lnc=2
+attn:G=2,Tq=4096,kernel=fm,lnc=2
+attn:G=2,Tq=4096,kernel=a2,lnc=2
+cross:D=512,N=512,L=4096,B=1,lnc=2
+gemm:D=256,O=384,T=4173,lnc=2
+ffn:D=256,H=1024,L=4173,B=1,lnc=2
+front:D=256,L=4173,B=1,lnc=2
+back:D=256,L=4173,B=1,lnc=2
+attn:G=2,Tq=4173,kernel=fm,lnc=2
+attn:G=2,Tq=4173,kernel=a2,lnc=2
+cross:D=512,N=512,L=4173,B=1,lnc=2
+gemm:D=256,O=384,T=4608,lnc=2
+ffn:D=256,H=1024,L=4608,B=1,lnc=2
+front:D=256,L=4608,B=1,lnc=2
+back:D=256,L=4608,B=1,lnc=2
+attn:G=2,Tq=4608,kernel=fm,lnc=2
+attn:G=2,Tq=4608,kernel=a2,lnc=2
+cross:D=512,N=512,L=4608,B=1,lnc=2
+gemm:D=256,O=384,T=5096,lnc=2
+ffn:D=256,H=1024,L=5096,B=1,lnc=2
+front:D=256,L=5096,B=1,lnc=2
+back:D=256,L=5096,B=1,lnc=2
+attn:G=2,Tq=5096,kernel=fm,lnc=2
+attn:G=2,Tq=5096,kernel=a2,lnc=2
+cross:D=512,N=512,L=5096,B=1,lnc=2
+gemm:D=256,O=384,T=8192,lnc=2
+ffn:D=256,H=1024,L=4096,B=2,lnc=2
+front:D=256,L=4096,B=2,lnc=2
+back:D=256,L=4096,B=2,lnc=2
+attn:G=4,Tq=4096,kernel=fm,lnc=2
+attn:G=4,Tq=4096,kernel=a2,lnc=2
+cross:D=512,N=512,L=4096,B=2,lnc=2
+gemm:D=256,O=384,T=8346,lnc=2
+ffn:D=256,H=1024,L=4173,B=2,lnc=2
+front:D=256,L=4173,B=2,lnc=2
+back:D=256,L=4173,B=2,lnc=2
+attn:G=4,Tq=4173,kernel=fm,lnc=2
+attn:G=4,Tq=4173,kernel=a2,lnc=2
+cross:D=512,N=512,L=4173,B=2,lnc=2
+gemm:D=256,O=384,T=9216,lnc=2
+ffn:D=256,H=1024,L=4608,B=2,lnc=2
+front:D=256,L=4608,B=2,lnc=2
+back:D=256,L=4608,B=2,lnc=2
+attn:G=4,Tq=4608,kernel=fm,lnc=2
+attn:G=4,Tq=4608,kernel=a2,lnc=2
+cross:D=512,N=512,L=4608,B=2,lnc=2
+gemm:D=256,O=384,T=10192,lnc=2
+ffn:D=256,H=1024,L=5096,B=2,lnc=2
+front:D=256,L=5096,B=2,lnc=2
+back:D=256,L=5096,B=2,lnc=2
+attn:G=4,Tq=5096,kernel=fm,lnc=2
+attn:G=4,Tq=5096,kernel=a2,lnc=2
+cross:D=512,N=512,L=5096,B=2,lnc=2
+
+# ---- 특징 타일 수가 홀수(D=384, head 3)
+gemm:D=384,O=640,T=4173
+ffn:D=384,H=1536,L=4173,B=2
+back:D=384,L=4173,B=2
+cross:D=384,N=512,L=4173,B=2
+attn:G=6,Tq=1000,kernel=fm
+attn:G=6,Tq=1000,kernel=a2
+# attn_front_fm은 dh=128에서 head 수가 짝수여야 한다(호스트 도우미 attn_qk_row_order의 assert)
+front:D=384,L=4173,B=2  expect_assert number of heads must be a multiple of 2
+
+# ---- 어텐션 일반 경로(query별 최대값)
+attn:G=2,Tq=4173,path=general,kernel=fm
+attn:G=2,Tq=5096,path=general,kernel=fm
+attn:G=2,Tq=4173,path=general,kernel=a2
+attn:G=2,Tq=5096,path=general,kernel=a2
+attn:G=4,Tq=4173,path=general,kernel=a2,lnc=1
+# ---- head 구간 나누기 강제(구간 사이 코어 장벽)
+attn:G=6,Tq=1000,kernel=a2,seg_tiles=40
+attn:G=6,Tq=1000,kernel=fm,seg_steps=20
+# ---- query와 key 길이가 다르다(부분 key 타일, 짧은 context)
+attn:G=4,Tq=4173,Tk=512,kernel=a2
+attn:G=4,Tq=4173,Tk=512,kernel=fm
+attn:G=4,Tq=4173,Tk=77,kernel=a2
+attn:G=4,Tq=4173,Tk=77,kernel=fm
+attn:G=4,Tq=4173,Tk=300,path=general,kernel=a2
+# ---- 긴 시퀀스. 일반 경로 16,461은 SBUF 계획 assert가 나야 한다([INV] 2.2, K2-T6에서 다룬다)
+attn:G=1,Tq=10216,kernel=a2
+attn:G=1,Tq=16461,path=general,kernel=a2  expect_assert attention2 SBUF per partition
+
+# ---- 검증용 fp32 출력(out_dtype=float32). 갱신항 비율은 참고값으로 기록된다
+ffn:D=256,H=1024,L=4173,B=2,out=fp32
+ffn:D=384,H=1536,L=4173,B=2,out=fp32
+back:D=256,L=4173,B=2,out=fp32
+back:D=384,L=4173,B=2,out=fp32
+cross:D=512,N=512,L=4173,B=2,out=fp32
+cross:D=512,N=512,L=4173,B=1,out=fp32,lnc=1
+
+# ---- 활성 함수, bias
+ffn:D=256,H=1024,L=4173,B=2,act=silu
+ffn:D=256,H=1024,L=4173,B=2,act=relu
+ffn:D=256,H=1024,L=4173,B=2,act=identity
+ffn:D=256,H=1024,L=4173,B=2,act=gelu_tanh
+ffn:D=256,H=1024,L=4173,B=2,bias=1
+gemm:D=256,O=384,T=4173,bias=1
+
+# ---- gemm: 128의 배수가 아닌 d_in/d_out, 패치 임베딩 꼴(d_in 64), 타일 배치 가중치
+gemm:D=64,O=384,T=4173
+gemm:D=200,O=300,T=777
+gemm:D=256,O=384,T=4173,wlay=tiles
+
+# ---- front: 크로스 q만(RoPE 없음), 마지막 층 v만(특징 우선, global)
+front:D=256,L=4173,B=2,proj=q
+front:D=512,L=4173,B=2,proj=q
+front:D=256,L=4173,B=2,proj=v
+front:D=512,F=256,L=4173,B=2,proj=v
+
+# ---- 잔차 같은 큰 입력(조사 스크립트 sweep.py의 분포). bf16 출력 오차는 잔차 반올림이 좌우한다
+ffn:D=256,H=1024,L=4173,B=2,inp=big
+back:D=256,L=4173,B=2,inp=big
+front:D=256,L=4173,B=2,inp=big
+cross:D=512,N=512,L=4173,B=2,inp=big
+
+# ---- cross: context 길이, 0으로 채운 context(Anima 꼴)
+cross:D=512,N=77,L=4173,B=2
+cross:D=512,N=300,L=4173,B=2
+cross:D=512,N=1000,L=4173,B=2
+cross:D=512,N=512,L=4173,B=2,pad=1
+
+# ---- 알려진 결함: cross_half_fm의 apply_lag(기본 7 TE 슬롯)가 짧은 단계에서 생산자보다 늦게 나가 출력이 NaN이다.
+#      F/128 = 2([INV] 2.2)와, F = 512에서 코어 하나가 맡는 토큰이 256개 이하일 때(V-T1에서 찾음). K1-T4가 고친다.
+cross:D=256,F=256,N=512,L=600,B=1,out=fp32  xfail 알려진 결함(apply_lag, F/128=2), K1-T4
+cross:D=256,F=256,N=512,L=4173,B=1,out=fp32,lnc=1  xfail 알려진 결함(apply_lag, F/128=2), K1-T4
+cross:D=512,F=256,N=512,L=600,B=1,out=fp32  xfail 알려진 결함(apply_lag, F/128=2), K1-T4
+cross:D=512,N=512,L=256,B=1,lnc=1  xfail 알려진 결함(apply_lag, 코어당 토큰 256 이하), K1-T4
+cross:D=512,N=512,L=512,B=1  xfail 알려진 결함(apply_lag, 코어당 토큰 256 이하), K1-T4
+# 같은 크기에서 apply_lag=0이면 맞다(원인 확인용)
+cross:D=256,F=256,N=512,L=600,B=1,out=fp32,apply_lag=0
+cross:D=512,N=512,L=512,B=1,apply_lag=0
