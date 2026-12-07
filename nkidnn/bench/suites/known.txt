@@ -1,0 +1,16 @@
+# known: 알려진 디바이스 시간의 재현(성능 모드). Anima 크기, LNC 2, 배치 1.
+# `expect_ms <ms> [<허용 비율>]`: --perf 잠금 안(칩 독점, 90초 쉼)에서 잰 중앙값이 기대값의 +-허용 비율(기본 0.02) 안이어야
+# 한다. 잠금 밖에서 잰 값은 참고값으로만 기록한다(게이트 판정에 넣지 않는다). 정확성 판정은 언제나 한다.
+#   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/remote/corerun.sh 0 bash ~/nkidnn/remote/run.sh \
+#       ~/nkidnn/bench/remote/bench.py gate known --mode perf --prepare          # NEFF 만들기·검증(독점 아님)
+#   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/remote/corerun.sh --perf 0 bash ~/nkidnn/remote/run.sh \
+#       ~/nkidnn/bench/remote/bench.py gate known --mode perf                    # 시간(칩 독점)
+# --perf는 측정 창(매시 0~10분, 30~40분 UTC)에서만 시작하므로 trn2.sh job으로 걸어 둔다.
+
+# attention2_fm 셀프 head 16, 4096 x 4096: 0.9344 ms(CLAUDE.md 측정 기록, nrtpy device), 0.936 ms([CON] 4)
+attn:G=16,Tq=4096,kernel=a2  expect_ms 0.935
+# ffn_half_fm D 2048, H 8192, 토큰 4096: 1.818~1.822 ms(CLAUDE.md, [CON] 4)
+ffn:D=2048,H=8192,L=4096,B=1  expect_ms 1.820
+# gemm_fm 2048 -> 2048, 토큰 4096: 0.2403 ms(CLAUDE.md "gemm_fm 최적화판"). 가중치 배치는 기록에 없어 둘 다 잰다
+gemm:D=2048,O=2048,T=4096  expect_ms 0.2403
+gemm:D=2048,O=2048,T=4096,wlay=tiles

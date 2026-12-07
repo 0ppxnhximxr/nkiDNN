@@ -8,7 +8,8 @@
    (스펙 7절 제안값. 조사 실측은 1.09배 이하).
 4. 갱신항(참고값): 잔차형 커널이 fp32를 낼 때 (out - x)를 기준 갱신항과 비교한 비율. 검증용 fp32 출력 변형은 SBUF
    계획이 실제 구성과 다를 수 있어(K1-T2의 계획 고정 전) 판정에 넣지 않고 기록만 한다.
-문제의 판정은 모든 출력이 1~3을 지킬 때 PASS다.
+문제의 판정은 모든 출력이 1~3을 지킬 때 PASS다. 그 전에 출력의 개수, shape, dtype이 기대와 같아야 한다(다르면 FAIL.
+브로드캐스트로 엉뚱한 shape이 비교되거나, out_dtype을 무시한 커널 때문에 갱신항 비교가 조용히 빠지지 않게).
 """
 
 from dataclasses import dataclass, field
@@ -24,7 +25,8 @@ TILE = 128
 
 @dataclass
 class Item:
-    """판정할 출력 하나. axis: 토큰 축. valid: 토큰 축의 유효 색인(None이면 전부). upd: (x_in, upd_ref, upd_emu)."""
+    """판정할 출력 하나. axis: 토큰 축. valid: 토큰 축의 유효 색인(None이면 전부). upd: (x_in, upd_ref, upd_emu).
+    out이 None이면 커널이 그 출력을 내지 않은 것이다(FAIL). expect_dtype: 기대 dtype 이름(다르면 FAIL)."""
     name: str
     out: object
     ref: object
@@ -32,7 +34,19 @@ class Item:
     axis: int = -1
     valid: object = None
     upd: tuple = None
+    expect_dtype: str = None
     extra: dict = field(default_factory=dict)
+
+
+def outputs_items(names, outs, make):
+    """커널 출력 목록을 기대 이름에 맞춘다. 모자라면 None(그 출력 FAIL), 남으면 'extra_<i>' 항목으로 FAIL을 만든다.
+
+    make(name, out) -> Item. 남는 출력은 기준이 없으므로 extra 항목의 reasons에 들어가게 out=None인 Item을 쓴다.
+    """
+    items = [make(n, outs[i] if i < len(outs) else None) for i, n in enumerate(names)]
+    for i in range(len(names), len(outs)):
+        items.append(Item(f"extra_{i}", None, None, None, extra={"unexpected": True}))
+    return items
 
 
 def _num(v):
@@ -67,8 +81,20 @@ def rel(out, ref):
 
 
 def judge_item(it):
+    if it.out is None:
+        why = "the kernel returned an unexpected extra output" if it.extra.get("unexpected") else \
+            "the kernel returned no such output"
+        return {"shape": None, "dtype": None, "finite": False, "err": None, "emu_err": None, "ratio": None}, \
+            [f"{it.name}: {why}"]
     out = f64(it.out)
     m = {"shape": list(out.shape), "dtype": str(np.asarray(it.out).dtype)}
+    want_shape = tuple(np.shape(it.ref))
+    if tuple(out.shape) != want_shape:
+        m.update(finite=False, err=None, emu_err=None, ratio=None)
+        return m, [f"{it.name}: shape {tuple(out.shape)} != expected {want_shape}"]
+    if it.expect_dtype is not None and m["dtype"] != it.expect_dtype:
+        m.update(finite=bool(np.isfinite(out).all()), err=None, emu_err=None, ratio=None)
+        return m, [f"{it.name}: dtype {m['dtype']} != expected {it.expect_dtype}"]
     finite = bool(np.isfinite(out).all())
     m["finite"] = finite
     o, r, e = (_sel(a, it.axis, it.valid) for a in (out, f64(it.ref), f64(it.emu)))

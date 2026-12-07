@@ -20,15 +20,19 @@
    - 잔차 갱신 `x + gate*y`는 `torch.addcmul`(기준 구현 `gated_residual`)이라 반올림이 한 번이다: r16(x + gate*y16).
    - LayerNorm·변조: r16(r16(r16(LN(x)) * r16(1+scale)) + shift). 잔차가 fp32면(res=fp32) LN과 변조가 fp32이고
      `.to(bf16)`에서 한 번 반올림한다. 잔차 갱신도 fp32다(반올림은 fp32 저장 하나).
-   - head별 RMSNorm(`F.rms_norm`, 가중치 있음): aten 합성 구현처럼 fp32로 x*rstd를 구해 r16, 그 뒤 bf16 가중치를
-     곱해 다시 r16(두 번).
+   - head별 RMSNorm(`F.rms_norm`, 가중치 있음): x*rstd*w를 fp32로 구해 한 번 r16(torch 2.14 CPU는 융합 커널
+     `_fused_rms_norm`을 쓴다).
    - split-half RoPE: fp32 표로 계산하고 한 번 r16(기준 구현이 그렇게 한다).
-   - SDPA(bf16): CPU(`_scaled_dot_product_flash_attention_cpu`)와 GPU flash 커널의 공통 순서. 점수 fp32(반올림
-     없음), 행 최대값을 빼고 exp(fp32), 행 합은 fp32 exp로, P를 bf16로 반올림해 V와 곱하고 fp32로 누산, 행 합으로
-     나눈 뒤 출력을 r16. 모사는 행 최대값을 전역 최대로 쓴다(torch는 key 블록마다 누적 최대를 쓰지만 반올림의 상대
-     크기는 같다).
+   - SDPA(bf16): torch CPU flash 커널(`_scaled_dot_product_flash_attention_cpu`)의 순서. 점수 fp32(반올림 없음),
+     key 512개 블록마다 누적 최대 m으로 exp(s - m)(fp32), 행 합은 fp32 exp로, P를 bf16로 반올림해 V와 곱하고 fp32로
+     누산(최대가 바뀌면 앞의 값에 exp(m_old - m_new)), 행 합으로 나눈 뒤 출력을 r16.
    - GELU(erf)와 다른 활성 함수: fp32로 계산해 r16.
 4. 커널마다의 연산 순서는 각 드라이버의 문서 문자열에 있다.
+
+칩 대조(2026-12-08, 인스턴스 CPU torch 2.14.0, `python -m nkidnn.bench denom`). 처음 규칙(RMSNorm 두 번 반올림,
+SDPA 전역 최대)은 front q·k에서 e_모사/e_torch 1.08, 어텐션에서 1.03이었다. 같은 bf16 텐서로 변형을 비교해 torch와
+가장 가까운 규칙으로 고쳤다: RMSNorm 한 번 반올림(모사와 torch 출력의 상대 차 1.1e-5, 두 번이면 2.8e-3), SDPA 누적
+최대 512 블록(e 비율 1.0004, 전역 최대 1.030, P를 반올림하지 않으면 0.870).
 """
 
 import math
@@ -151,8 +155,8 @@ def linear_emul(h16, w, b=None):
 
 
 def rms_norm_emul(t16, w, eps=1e-6):
-    """F.rms_norm(bf16, 가중치 bf16): r16(r16(x * rstd) * w)."""
-    return r16(r16(t16 / np.sqrt((t16 ** 2).mean(-1, keepdims=True) + eps)) * w)
+    """F.rms_norm(bf16, 가중치 bf16): r16(x * rstd * w), 반올림 한 번(torch 2.14 CPU의 융합 커널. 칩에서 대조)."""
+    return r16(t16 / np.sqrt((t16 ** 2).mean(-1, keepdims=True) + eps) * w)
 
 
 def rope_emul(t16, cos, sin):
@@ -165,14 +169,32 @@ def gated_residual_emul(x, gate, y16, res):
     return r16(v) if res == "bf16" else r32(v)
 
 
-def sdpa_emul(q16, k16, v16, scale, qchunk=256):
-    """SDPA(bf16) 모사. 입력은 bf16 값(fp64 배열). 모듈 설명 3번의 순서."""
+SDPA_KV_BLOCK = 512     # torch CPU flash 커널의 key 블록(kv 길이 512 이상일 때)
+
+
+def sdpa_emul(q16, k16, v16, scale, qchunk=256, kv_block=SDPA_KV_BLOCK):
+    """SDPA(bf16) 모사. 입력은 bf16 값(fp64 배열). 모듈 설명 3번의 순서.
+
+    key를 kv_block개씩 돌며 누적 최대 m으로 p = exp(s - m)을 구하고, 행 합 l은 fp32 p로, 분자는 bf16(p) V로 쌓는다.
+    최대가 커지면 앞의 l과 분자에 exp(m_old - m_new)를 곱한다(반올림 없음). 끝에 분자 / l을 r16.
+    """
     G, Tq, dh = q16.shape
+    Tk = k16.shape[1]
     out = np.empty((G, Tq, v16.shape[-1]))
     kt = np.ascontiguousarray(k16.transpose(0, 2, 1))
     for c0 in range(0, Tq, qchunk):
         s = np.matmul(q16[:, c0:c0 + qchunk], kt) * scale
-        s -= s.max(-1, keepdims=True)
-        p = np.exp(s)
-        out[:, c0:c0 + qchunk] = np.matmul(r16(p), v16) / p.sum(-1, keepdims=True)
+        nq = s.shape[1]
+        m = np.full((G, nq, 1), -np.inf)
+        l = np.zeros((G, nq, 1))
+        acc = np.zeros((G, nq, v16.shape[-1]))
+        for k0 in range(0, Tk, kv_block):
+            sb = s[:, :, k0:k0 + kv_block]
+            mn = np.maximum(m, sb.max(-1, keepdims=True))
+            p = np.exp(sb - mn)
+            corr = np.exp(m - mn)
+            l = p.sum(-1, keepdims=True) + corr * l
+            acc = acc * corr + np.matmul(r16(p), v16[:, k0:k0 + kv_block])
+            m = mn
+        out[:, c0:c0 + qchunk] = acc / l
     return r16(out)

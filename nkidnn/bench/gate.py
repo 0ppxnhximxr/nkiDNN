@@ -4,13 +4,24 @@
     <문제>                              기대: PASS(커널이 돌고 판정 통과)
     <문제>  xfail <이유>                기대: 판정 FAIL(알려진 결함). PASS면 XPASS로 게이트 실패, assert·오류도 실패
     <문제>  expect_assert [<문구>]      기대: 커널 쪽 AssertionError(문구가 있으면 메시지에 들어 있어야 한다)
+    <문제>  expect_ms <ms> [<허용 비율>] 기대: PASS, 그리고 perf 모드에서 --perf 잠금 안이면 디바이스 시간 중앙값이
+                                        기대값의 +-허용 비율(기본 0.02) 안(PERF_OK, 벗어나면 PERF_OFF로 게이트 실패).
+                                        잠금 밖에서 잰 시간은 PERF_INFO(참고값, 게이트 판정에 넣지 않음)
     <문제 + wrong=이름[:인자]>          틀린 변형. 기대: 변형은 판정 FAIL, 같은 문제의 변형 없는 판(base)은 PASS.
                                         base는 게이트가 자동으로 더 돌린다. 변형이 PASS면 MISSED, base가 PASS가
                                         아니면 BASEFAIL로 게이트 실패(base가 원래 틀려서 걸린 것을 변형이 걸렀다고
                                         세지 않는다).
-문제마다 하위 프로세스(`python -m nkidnn.bench run ... --json --no-record`)를 띄운다. 그 환경에는 문제의 LNC를
-NEURON_LOGICAL_NC_CONFIG로 두고, OMP/OPENBLAS/MKL 스레드가 정해져 있지 않으면 1로 둔다(병렬 시뮬레이터에서 BLAS
-스레드가 겹치면 몇 배 느려진다). 기록은 부모 하나가 JSONL에 쓴다.
+실행 방식
+- sim: 문제마다 하위 프로세스(`python -m nkidnn.bench run ... --json --no-record`)를 -j개까지 함께 띄운다. 그 환경에는
+  문제의 LNC를 NEURON_LOGICAL_NC_CONFIG로 두고, OMP/OPENBLAS/MKL 스레드가 정해져 있지 않으면 1로 둔다(병렬
+  시뮬레이터에서 BLAS 스레드가 겹치면 몇 배 느려진다).
+- chip, perf: 한 프로세스에서 차례로 돈다(잠금 래퍼가 준 논리 코어 하나를 쓰고, eager 호출의 캐시를 프로세스 안에서
+  같이 쓴다). 런타임의 LNC(run.sh가 정한 NEURON_LOGICAL_NC_CONFIG)와 다른 문제는 SKIP으로 남긴다(게이트 실패가
+  아니다). -j와 --timeout은 쓰지 않는다.
+- 분모 대조(chip 모드 기본): 드라이버마다 묶음 순서로 첫 문제(기대 PASS, 출력 원소 10^6개 이상, LNC가 맞는 것)에서
+  실제 torch BF16(인스턴스 CPU)을 같이 돌려 모사 분모와 대조한다. |e_모사/e_torch - 1| > 0.05면 그 줄이 DENOM으로
+  게이트 실패(스펙 판정 5).
+기록은 부모 하나가 JSONL에 쓴다. 줄의 결과가 다 모이는 대로 바로 쓴다(중간에 끊겨도 끝난 줄은 남는다).
 """
 
 import json
@@ -26,7 +37,9 @@ from nkidnn.bench import core, results
 from nkidnn.bench.problem import parse
 
 SUITES = Path(__file__).resolve().parent / "suites"
-GATE_FAIL = {"FAIL", "ERROR", "ASSERT", "TIMEOUT", "CRASH", "XPASS", "MISSED", "BASEFAIL", "BADXFAIL", "NOASSERT"}
+GATE_FAIL = {"FAIL", "ERROR", "ASSERT", "TIMEOUT", "CRASH", "XPASS", "MISSED", "BASEFAIL", "BADXFAIL", "NOASSERT",
+             "DENOM", "PERF_OFF"}
+DENOM_MIN_ELEMENTS = 10 ** 6
 
 
 @dataclass
@@ -36,6 +49,8 @@ class Entry:
     kind: str               # normal / xfail / assert / wrong / base(자동)
     note: str = ""
     lineno: int = 0
+    expect_ms: float = None
+    ms_tol: float = 0.02
 
 
 def suite_path(name):
@@ -70,14 +85,27 @@ def load_suite(name):
             e = Entry(p, "fail", "xfail", note, i)
         elif marker == "expect_assert":
             e = Entry(p, "assert", "assert", note, i)
+        elif marker == "expect_ms":
+            vals = note.split()
+            try:
+                ms = float(vals[0])
+                tol = float(vals[1]) if len(vals) > 1 else 0.02
+                if len(vals) > 2 or ms <= 0 or tol <= 0:
+                    raise ValueError
+            except (ValueError, IndexError):
+                raise ValueError(f"{path}:{i}: expect_ms needs <ms> [<tolerance>]") from None
+            e = Entry(p, "pass", "normal", "", i, ms, tol)
         elif rest:
-            raise ValueError(f"{path}:{i}: unknown marker {rest!r} (xfail <reason> | expect_assert [<text>])")
+            raise ValueError(f"{path}:{i}: unknown marker {rest!r} "
+                             f"(xfail <reason> | expect_assert [<text>] | expect_ms <ms> [<tol>])")
         elif p.get("wrong") is not None:
             e = Entry(p, "fail", "wrong", "", i)
         else:
             e = Entry(p, "pass", "normal", "", i)
         if e.kind in ("xfail", "assert") and p.get("wrong") is not None:
             raise ValueError(f"{path}:{i}: a wrong variant cannot carry {e.kind}")
+        if e.expect_ms is not None and p.get("wrong") is not None:
+            raise ValueError(f"{path}:{i}: a wrong variant cannot carry expect_ms")
         entries.append(e)
     # 틀린 변형의 base를 더한다(같은 문제가 이미 기대 PASS로 있으면 그것을 쓴다)
     have = {e.problem.canon(): e for e in entries}
@@ -95,6 +123,8 @@ def load_suite(name):
     return path, entries
 
 
+# ----------------------------------------------------------------------------- 실행
+
 def _child_env(p):
     env = dict(os.environ)
     env["NEURON_LOGICAL_NC_CONFIG"] = str(p.lnc)
@@ -106,7 +136,7 @@ def _child_env(p):
 
 
 def run_child(p, mode, timeout, out_path):
-    """하위 프로세스로 문제 하나 -> 기록."""
+    """하위 프로세스로 문제 하나 -> 기록(sim 모드)."""
     env, root = _child_env(p)
     cmd = [sys.executable, "-m", "nkidnn.bench", "run", p.canon(), "--mode", mode, "--json", "--no-record"]
     if out_path is not None:
@@ -135,9 +165,40 @@ def run_child(p, mode, timeout, out_path):
     return rec
 
 
-def label(e, rec, base_rec=None):
+def run_inproc(p, mode, out_path, opts):
+    """이 프로세스에서 문제 하나 -> 기록(chip, perf 모드). 런타임의 LNC와 다른 문제는 skip."""
+    have = os.environ.get("NEURON_LOGICAL_NC_CONFIG")
+    if have is not None and have != str(p.lnc):
+        rec = results.base_record(p, mode)
+        rec.update(status="skip", verdict=None, msg=f"problem lnc={p.lnc}, runtime NEURON_LOGICAL_NC_CONFIG={have}",
+                   sec_total=0.0)
+        return rec
+    t0 = time.time()
+    rec = core.run_problem(p, mode, out_path, opts)
+    rec["sec_wall"] = round(time.time() - t0, 1)
+    return rec
+
+
+def denom_targets(entries, mode):
+    """분모 대조를 할 문제: 드라이버마다 묶음 순서로 첫 문제(기대 PASS, 출력 원소 10^6개 이상, LNC가 맞는 것)."""
+    have = os.environ.get("NEURON_LOGICAL_NC_CONFIG")
+    pick = {}
+    for e in entries:
+        p = e.problem
+        if e.kind not in ("normal", "base") or p.driver in pick:
+            continue
+        if mode != "sim" and have is not None and str(p.lnc) != have:
+            continue
+        if core.out_elements(p) >= DENOM_MIN_ELEMENTS:
+            pick[p.driver] = p.canon()
+    return pick
+
+
+def label(e, rec, base_rec=None, mode="sim", prepare=False):
     """기대와 결과 -> 꼬리표. GATE_FAIL에 든 꼬리표면 게이트 실패."""
     oc = core.outcome(rec)
+    if oc == "skip":
+        return "SKIP"
     if e.kind == "xfail":
         return {"fail": "XFAIL", "pass": "XPASS"}.get(oc, "BADXFAIL")
     if e.kind == "assert":
@@ -152,7 +213,21 @@ def label(e, rec, base_rec=None):
         if base_rec is None or core.outcome(base_rec) != "pass":
             return "BASEFAIL"
         return "CAUGHT"
-    return {"pass": "PASS", "fail": "FAIL"}.get(oc, oc.upper())
+    lb = {"pass": "PASS", "fail": "FAIL"}.get(oc, oc.upper())
+    if lb != "PASS":
+        return lb
+    dc = rec.get("denom_check")
+    if dc is not None and not dc["ok"]:
+        return "DENOM"
+    if e.expect_ms is not None and mode == "perf" and not prepare:
+        pf = rec.get("perf") or {}
+        med = pf.get("median_ms")
+        if med is None:
+            return "ERROR"
+        if pf.get("lock") != "exclusive":
+            return "PERF_INFO"
+        return "PERF_OK" if abs(med / e.expect_ms - 1.0) <= e.ms_tol else "PERF_OFF"
+    return lb
 
 
 def _cost(p):
@@ -167,13 +242,45 @@ def _cost(p):
     return lnc * t * d.get("D", 128) * (1 + d.get("H", 0) / max(d.get("D", 1), 1))
 
 
-def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=print):
+def parse_part(text):
+    """'K/N' -> (K, N), 1 <= K <= N."""
+    try:
+        k, n = (int(v) for v in text.split("/"))
+    except ValueError:
+        raise ValueError(f"--part must look like K/N, got {text!r}") from None
+    if not 1 <= k <= n:
+        raise ValueError(f"--part {text}: need 1 <= K <= N")
+    return k, n
+
+
+def select_part(entries, k, n):
+    """묶음을 N조각으로 나눠 K번째만 남긴다. 틀린 변형과 그 base는 같은 조각에 둔다(같은 base를 쓰는 줄끼리 한 무리).
+
+    무리를 묶음 순서로 번호 매겨 번호 % N == K-1인 것을 고른다(드라이버와 크기가 조각마다 고루 섞인다).
+    """
+    groups = []
+    index = {}
+    for e in entries:
+        key = e.problem.base().canon()
+        if key not in index:
+            index[key] = len(groups)
+            groups.append([])
+        groups[index[key]].append(e)
+    return [e for i, g in enumerate(groups) if i % n == k - 1 for e in g]
+
+
+def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=print, opts=None, part=None):
+    """opts: torch_check("auto" chip 기본, "none", "all"), prepare·force·warmup·iters·rounds·profile(perf).
+    part: 'K/N'이면 묶음의 K번째 조각만(select_part). 칩 작업 하나를 10분 안에 끝내려고 나눈다."""
+    opts = dict(opts or {})
     path, entries = load_suite(name)
     if filt:
         keep = [e for e in entries if filt in e.problem.canon()]
         # 틀린 변형의 base는 함께 남긴다
         bases = {e.problem.base().canon() for e in keep if e.kind == "wrong"}
         entries = [e for e in entries if e in keep or (e.kind == "base" and e.problem.canon() in bases)]
+    if part:
+        entries = select_part(entries, *parse_part(part))
     probs, tags = {}, {}
     for e in entries:
         probs.setdefault(e.problem.canon(), e.problem)
@@ -181,9 +288,22 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
             tags.setdefault(e.problem.canon(), []).append(
                 {"xfail": "[xfail]", "assert": "[expect_assert]", "wrong": "[wrong: expect FAIL]",
                  "base": "[base of wrong]"}[e.kind])
-    order = sorted(probs.values(), key=_cost, reverse=True)
+        if e.expect_ms is not None:
+            tags.setdefault(e.problem.canon(), []).append(f"[expect {e.expect_ms} ms +-{100 * e.ms_tol:g}%]")
+    tc = opts.pop("torch_check", "auto")
+    if tc == "auto":
+        tc = "first" if mode == "chip" else "none"
+    targets = {}
+    if tc == "first":
+        targets = {c: d for d, c in denom_targets(entries, mode).items()}
+    elif tc == "all":
+        targets = {c: probs[c].driver for c in probs}
     out_path = Path(out_path) if out_path else results.default_path()
-    log(f"gate {name} ({path}), mode {mode}, {len(entries)} entries, {len(order)} problems, -j {jobs}")
+    inproc = mode in ("chip", "perf")
+    log(f"gate {name}{f' part {part}' if part else ''} ({path}), mode {mode}, {len(entries)} entries, "
+        f"{len(probs)} problems, "
+        + ("in-process" if inproc else f"-j {jobs}")
+        + (f", denominator check on {len(targets)} problem(s)" if targets else ""))
     t0 = time.time()
     recs = {}
     labels = [None] * len(entries)
@@ -199,22 +319,33 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
                 base_rec = recs.get(e.problem.base().canon())
                 if base_rec is None:
                     continue
-            lb = label(e, recs[e.problem.canon()], base_rec)
+            lb = label(e, recs[e.problem.canon()], base_rec, mode, opts.get("prepare", False))
             labels[i] = lb
-            results.append(dict(recs[e.problem.canon()],
-                                gate={"suite": str(name), "line": e.lineno, "expect": e.expect, "kind": e.kind,
-                                      "note": e.note, "label": lb, "gate_fail": lb in GATE_FAIL}), out_path)
+            g = {"suite": str(name), "part": part, "line": e.lineno, "expect": e.expect, "kind": e.kind,
+                 "note": e.note, "label": lb, "gate_fail": lb in GATE_FAIL}
+            if e.expect_ms is not None:
+                g.update(expect_ms=e.expect_ms, ms_tol=e.ms_tol)
+            results.append(dict(recs[e.problem.canon()], gate=g), out_path)
 
-    with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-        futs = {ex.submit(run_child, p, mode, timeout, out_path): p for p in order}
-        for f in as_completed(futs):
-            p = futs[f]
-            rec = f.result()
-            recs[p.canon()] = rec
-            done[0] += 1
-            tag = " ".join(tags.get(p.canon(), []))
-            log(f"[{done[0]:3d}/{len(order)}] {core.summary_line(rec)}" + (f"  {tag}" if tag else ""))
-            settle()
+    def finish(p, rec):
+        recs[p.canon()] = rec
+        done[0] += 1
+        tag = " ".join(tags.get(p.canon(), []))
+        log(f"[{done[0]:3d}/{len(probs)}] {core.summary_line(rec)}" + (f"  {tag}" if tag else ""))
+        settle()
+
+    if inproc:
+        for c, p in probs.items():                      # 묶음 순서
+            o = dict(opts, torch_check=c in targets)
+            finish(p, run_inproc(p, mode, out_path, o))
+    else:
+        if targets:
+            raise ValueError("the denominator check runs in chip mode or with `denom` (needs torch)")
+        order = sorted(probs.values(), key=_cost, reverse=True)
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+            futs = {ex.submit(run_child, p, mode, timeout, out_path): p for p in order}
+            for f in as_completed(futs):
+                finish(futs[f], f.result())
     wall = time.time() - t0
     rows, counts, failed = [], {}, []
     for e, lb in zip(entries, labels):
@@ -225,7 +356,8 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
             failed.append((e, rec, lb))
     ok = not failed
     log("")
-    log(f"gate {name}: {'PASSED' if ok else 'FAILED'}  entries {len(entries)}  wall {wall:.0f}s  -> {out_path}")
+    log(f"gate {name}{f' part {part}' if part else ''}: {'PASSED' if ok else 'FAILED'}  entries {len(entries)}  "
+        f"wall {wall:.0f}s  -> {out_path}")
     log("  " + "  ".join(f"{k} {v}" for k, v in sorted(counts.items())))
     by_drv = {}
     for e, rec, lb in rows:
@@ -233,6 +365,19 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         d[lb] = d.get(lb, 0) + 1
     for drv, d in sorted(by_drv.items()):
         log(f"  {drv:6s} " + "  ".join(f"{k} {v}" for k, v in sorted(d.items())))
+    if tc == "first":
+        drivers = sorted({e.problem.driver for e in entries})
+        picked = {d: c for c, d in targets.items()}
+        log("denominator check (emulation vs torch BF16 on the host CPU):")
+        for drv in drivers:
+            c = picked.get(drv)
+            dc = recs.get(c, {}).get("denom_check") if c else None
+            if dc is None:
+                log(f"  {drv:6s} none ({'no problem with >= 1e6 output elements' if c is None else 'not run'})")
+                continue
+            r = ", ".join(f"{k} e_emul {o['e_emul']:.4e} e_torch {o['e_torch']:.4e} ratio {o['emul_over_torch']:.4f}"
+                          for k, o in dc["outputs"].items())
+            log(f"  {drv:6s} {'OK ' if dc['ok'] else 'OFF'} {c}: {r}")
     if failed:
         log("gate failures:")
         for e, rec, lb in failed:

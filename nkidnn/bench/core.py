@@ -50,22 +50,90 @@ def _where(tb):
     return None, inner
 
 
+def _root_assert(exc):
+    """예외 사슬(__cause__, __context__)에서 AssertionError를 찾는다. TorchNeuron eager 호출은 커널의 assert를
+    RuntimeError("[NkiDispatch] ... lower_func failed")로 감싸 다시 낸다."""
+    seen, e = set(), exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, AssertionError):
+            return e
+        e = e.__cause__ or e.__context__
+    return None
+
+
 def _classify(exc, tb):
-    """AssertionError는 assert 문이 bench 코드에 있으면 error(도구 결함), 아니면 assert(커널·호스트 도우미·nki)."""
+    """AssertionError는 assert 문이 bench 코드에 있으면 error(도구 결함), 아니면 assert(커널·호스트 도우미·nki).
+
+    감싼 예외는 사슬에서 AssertionError를 찾아 그것으로 가른다(wrapped에 바깥 예외 이름). 사슬이 끊겨 있으면 바깥
+    메시지에 'AssertionError'가 들어 있을 때 그 뒤의 문구를 assert 메시지로 쓴다(where는 모른다).
+    """
     where, inner = _where(tb)
-    status = "error"
-    if isinstance(exc, AssertionError) and not (inner or "").startswith("nkidnn/bench/"):
-        status = "assert"
-    return {"status": status, "exc": type(exc).__name__, "msg": str(exc)[:600], "where": where, "where_inner": inner}
+    rec = {"status": "error", "exc": type(exc).__name__, "msg": str(exc)[:600], "where": where, "where_inner": inner}
+    a = _root_assert(exc)
+    if a is not None:
+        if a is not exc:
+            where, inner = _where(a.__traceback__)
+            rec.update(exc=type(a).__name__, msg=str(a)[:600], where=where, where_inner=inner,
+                       wrapped=type(exc).__name__, wrapper_msg=str(exc)[:300])
+        if not (inner or "").startswith("nkidnn/bench/"):
+            rec["status"] = "assert"
+        return rec
+    text = str(exc)
+    k = text.find("AssertionError")
+    if k >= 0:
+        rec.update(status="assert", exc="AssertionError", msg=text[k + len("AssertionError"):].lstrip(": ")[:600],
+                   wrapped=type(exc).__name__, wrapper_msg=text[:300], where=None)
+    return rec
 
 
-def art_dir_for(p, out_path=None):
+def neff_root(out_path=None):
     base = Path(out_path).parent if out_path else results.default_path().parent
-    return base / "neff" / p.hash()
+    return base / "neff"
 
 
-def run_problem(p, mode="sim", out_path=None):
-    """-> 기록(dict). 예외를 밖으로 내지 않는다."""
+def _perf_run(p, m, x, rec, opts, out_path):
+    """perf 모드: NEFF 준비(필요하면 nki.execute로 컴파일) -> nrtpy로 실제 입력 실행(정확성) -> device 시간."""
+    from nkidnn.bench import perf
+    from nkidnn.bench.drivers._common import build_call
+    call = build_call(m, p, x)
+    meta, exec_outs = perf.prepare(p, call, neff_root(out_path), rec["code"]["kernels"], force=opts.get("force"))
+    model = perf.load(meta["neff"])
+    ins = perf.nrt_inputs(model, call)
+    outs = perf.nrt_run(model, ins, meta, exec_outs)
+    if exec_outs is not None:
+        perf.save_meta(meta)
+    pr = {"neff": meta["neff"], "reused": meta["reused"], "lock": perf.lock_state()}
+    if exec_outs is not None:
+        pr["nrt_equals_execute"] = all(np.array_equal(np.ascontiguousarray(a).view(np.uint8),
+                                                      np.ascontiguousarray(b).view(np.uint8))
+                                       for a, b in zip(outs, exec_outs))
+    if not opts.get("prepare"):
+        pr["chip_before"] = perf.chip_state()
+        b = perf.benchmark(model, ins, opts.get("warmup", 5), opts.get("iters", 20), opts.get("rounds", 5))
+        pr["chip_after"] = perf.chip_state()
+        pr.update(b)
+        g = m.gflop(p)
+        pr["gflop"] = g
+        pr["lnc"] = p.lnc
+        pr["peak_tflops"] = perf.peak_tflops(p.lnc)
+        r_med, r_min = perf.rates(g, b["median_ms"], p.lnc), perf.rates(g, b["min_ms"], p.lnc)
+        pr.update(tflops_median=r_med["tflops"], pct_of_peak_median=r_med["pct_of_peak"],
+                  pct_of_peak_min=r_min["pct_of_peak"])
+        if opts.get("profile"):
+            pr["profile"] = perf.profile(model, ins, meta["neff"])
+    rec["perf"] = pr
+    return outs
+
+
+def run_problem(p, mode="sim", out_path=None, opts=None):
+    """-> 기록(dict). 예외를 밖으로 내지 않는다.
+
+    mode: sim(nki.simulate), chip(TorchNeuron eager 호출), perf(NEFF + nrtpy device 시간, perf.py).
+    opts: torch_check(분모 대조를 함께, 인스턴스 CPU torch), prepare(perf: NEFF 준비·검증만), force(perf: NEFF 다시 만들기),
+          warmup·iters·rounds·profile(perf).
+    """
+    opts = opts or {}
     m = driver_module(p.driver)
     rec = results.base_record(p, mode)
     rec["wrong"] = p.get("wrong")
@@ -74,11 +142,11 @@ def run_problem(p, mode="sim", out_path=None):
     try:
         x = m.make_inputs(p, rng)
         t1 = time.time()
-        art = art_dir_for(p, out_path) if mode == "chip" else None
-        outs = m.run(p, x, mode, art)
+        if mode == "perf":
+            outs = _perf_run(p, m, x, rec, opts, out_path)
+        else:
+            outs = m.run(p, x, mode)
         t2 = time.time()
-        if art is not None:
-            rec["neff_dir"] = str(art)
     except Exception as e:  # noqa: BLE001
         rec.update(_classify(e, sys.exc_info()[2]))
         rec["verdict"] = None
@@ -88,21 +156,69 @@ def run_problem(p, mode="sim", out_path=None):
         ref = m.ref_fp64(p, x)
         emu = m.ref_bf16_emul(p, x)
         jd = J.judge(m.items(p, x, outs, ref, emu))
+        t3 = time.time()
+        if opts.get("torch_check"):
+            rec["denom_check"] = denom_check(p, x, ref, emu)
     except Exception as e:  # noqa: BLE001  기준·판정 쪽 예외는 도구 결함이다
         rec.update(_classify(e, sys.exc_info()[2]))
         rec["status"] = "error"
         rec["verdict"] = None
         rec["sec_total"] = round(time.time() - t0, 2)
         return rec
-    t3 = time.time()
     rec["status"] = "ok"
     rec["verdict"] = jd.pop("verdict")
     rec["judge"] = dict(jd, denom="emul", ratio_max=J.RATIO_MAX, tile_factor_max=J.TILE_FACTOR_MAX, tile=J.TILE)
     rec["sec_inputs"] = round(t1 - t0, 2)
     rec["sec_kernel"] = round(t2 - t1, 2)
     rec["sec_ref"] = round(t3 - t2, 2)
-    rec["sec_total"] = round(t3 - t0, 2)
+    rec["sec_total"] = round(time.time() - t0, 2)
     return rec
+
+
+DENOM_TOL = 0.05        # 스펙 판정 5: |e_모사 / e_torch - 1| <= 0.05
+
+
+def denom_check(p, x=None, ref=None, emu=None):
+    """모사 분모와 실제 torch BF16(인스턴스 CPU)의 분모를 대조한다 -> dict.
+
+    출력마다 e_emul = rel(모사, fp64 기준), e_torch = rel(torch BF16, fp64 기준), r = e_emul / e_torch.
+    모든 출력에서 |r - 1| <= DENOM_TOL이면 ok. 커널은 부르지 않는다(칩이 필요 없다).
+    """
+    from nkidnn.bench import torchref
+    m = driver_module(p.driver)
+    t0 = time.time()
+    if x is None:
+        x = m.make_inputs(p, np.random.default_rng(p.seed))
+    if ref is None:
+        ref = m.ref_fp64(p, x)
+    if emu is None:
+        emu = m.ref_bf16_emul(p, x)
+    t1 = time.time()
+    tor = m.torch_bf16(p, x)
+    t2 = time.time()
+    outs, ok = {}, True
+    for name, t in tor.items():
+        e_emul = J.rel(emu[name], ref[name])
+        e_torch = J.rel(t, ref[name])
+        r = e_emul / e_torch if e_torch > 0 else float("inf")
+        good = bool(abs(r - 1.0) <= DENOM_TOL)
+        ok = ok and good
+        outs[name] = {"e_emul": e_emul, "e_torch": e_torch, "emul_over_torch": r, "ok": good,
+                      "emul_vs_torch_rel": J.rel(emu[name], t), "elements": int(np.asarray(t).size)}
+    return {"ok": ok, "tol": DENOM_TOL, "outputs": outs, "torch": torchref.info(),
+            "sec_ref": round(t1 - t0, 2), "sec_torch": round(t2 - t1, 2)}
+
+
+def out_elements(p):
+    """판정할 출력의 원소 수(대략. 분모 대조 대상 고르기용)."""
+    d = p.params()
+    if p.driver == "gemm":
+        return d["O"] * d["T"]
+    if p.driver == "attn":
+        return d["G"] * d["dh"] * d["Tq"]
+    if p.driver == "front":
+        return d["F"] * d["B"] * d["L"]
+    return d["D"] * d["B"] * d["L"]
 
 
 def outcome(rec):
@@ -129,5 +245,15 @@ def summary_line(rec):
             s += "  | " + "; ".join(j["reasons"])
     elif rec.get("msg") is not None:
         s += f"  | {rec.get('exc')} at {rec.get('where')}: {rec['msg'][:160]}"
+    pf = rec.get("perf")
+    if pf and pf.get("median_ms") is not None:
+        s += (f"  | {pf['median_ms']:.4f} ms median ({pf['pct_of_peak_median']:.1f}% of peak), "
+              f"min {pf['min_ms']:.4f}, lock {pf['lock']}")
+    elif pf:
+        s += f"  | NEFF {'reused' if pf.get('reused') else 'built'}"
+    dc = rec.get("denom_check")
+    if dc:
+        r = ", ".join(f"{k} {o['emul_over_torch']:.4f}" for k, o in dc["outputs"].items())
+        s += f"  | denom emul/torch {r} {'OK' if dc['ok'] else 'OFF'}"
     s += f"  {rec.get('sec_total', 0):.1f}s"
     return s

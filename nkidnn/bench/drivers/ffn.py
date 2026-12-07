@@ -7,16 +7,16 @@
 기준(fp64): 위 식 그대로.
 모사(FeedForwardHalf를 BF16으로): he = normalize(x) (refs.modulate_emul), a = r16(he W1^T + b1), g = r16(act(a)),
     y = r16(g W2^T + b2), out = addcmul(x, gate, y) = r16(x + gate*y)(res=fp32면 fp32). 갱신항 모사 = gate*y.
-틀린 변형: gate(gate 벡터 x 인자, 기본 1.25), act(다른 활성 함수, 기본 silu).
+틀린 변형: gate(gate 벡터 x 인자, 기본 1.25), act(다른 활성 함수, 기본 silu), outdtype(out=fp32에서 out_dtype을 빼고
+    부른다. 출력이 bf16이 되어 dtype 판정이 거른다).
 """
 
 import sys
 
 import numpy as np
 
-from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, mods, positive, residual, s1p,
-                                          standard_run, to_fm, weight)
-from nkidnn.bench.judge import Item
+from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, mods, positive, residual,
+                                          residual_items, s1p, standard_run, to_fm, weight)
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import ACTS, bf, bf_vals, gated_residual_emul, linear_emul, modulate, modulate_emul, r16
 
@@ -33,7 +33,8 @@ BOOL_OPTS = ("ln_keep_d", "ln_presum", "ln_first_fp32")
 OPTS = (Key("tok_block", int, None), Key("w_ring", int, None), Key("ln_keep_d", bool, None),
         Key("x_dma_split", int, None), Key("ln_presum", bool, None), Key("ln_first_fp32", bool, None))
 WRONGS = {"gate": Wrong(1.25, float, "gate 벡터 x 인자"),
-          "act": Wrong("silu", str, "다른 활성 함수(커널 act 인자)")}
+          "act": Wrong("silu", str, "다른 활성 함수(커널 act 인자)"),
+          "outdtype": Wrong(0, int, "out=fp32인데 out_dtype을 빼고 부른다(커널이 bf16을 낸다. dtype 판정의 음성 대조)")}
 
 
 def validate(p):
@@ -78,6 +79,22 @@ def ref_bf16_emul(p, x):
             "upd": to_fm(x["gate"][:, None, :] * y)}
 
 
+def torch_bf16(p, x):
+    """FeedForwardHalf를 BF16으로(인스턴스 CPU). 잔차는 res dtype."""
+    from nkidnn.bench import torchref as tr
+    F = tr.torch().nn.functional
+    xt = tr.residual(x["x"], p.res)
+    h = tr.normalize(xt, x["scale"], x["shift"], EPS)
+    b1 = None if x["b1"] is None else tr.t16(x["b1"])
+    b2 = None if x["b2"] is None else tr.t16(x["b2"])
+    y = F.linear(tr.act(p.act, F.linear(h, tr.t16(x["w1"]), b1)), tr.t16(x["w2"]), b2)
+    return {"out": to_fm(tr.np64(tr.gated_residual(xt, x["gate"], y)))}
+
+
+def gflop(p):
+    return 4.0 * p.B * p.L * p.D * p.H / 1e9
+
+
 def kernel_call(p, x):
     import nki.language as nl
     from nkidnn.kernels.ffn import ffn_half_fm, ffn_tile_weight
@@ -101,7 +118,14 @@ def wrongs(p):
     def act(call, x, name):
         call.kw["act"] = name
         return call
-    return {"gate": gate, "act": act}
+
+    def outdtype(call, x, _):
+        call.kw.pop("out_dtype", None)
+        return call
+    w = {"gate": gate, "act": act}
+    if p.out == "fp32" and p.res == "bf16":
+        w["outdtype"] = outdtype
+    return w
 
 
 def run(p, x, mode, art_dir=None):
@@ -109,8 +133,4 @@ def run(p, x, mode, art_dir=None):
 
 
 def items(p, x, outs, ref, emu):
-    o = outs[0]
-    upd = None
-    if np.asarray(o).dtype == np.float32:
-        upd = (to_fm(x["x"]), ref["upd"], emu["upd"])
-    return [Item("out", o, ref["out"], emu["out"], axis=1, upd=upd)]
+    return residual_items(p, x, outs, ref, emu)

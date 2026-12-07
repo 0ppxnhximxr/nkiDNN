@@ -13,8 +13,7 @@ import sys
 import numpy as np
 
 from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, mods, positive, residual,
-                                          standard_run, to_fm, weight)
-from nkidnn.bench.judge import Item
+                                          residual_items, standard_run, to_fm, weight)
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import bf, gated_residual_emul, r16
 
@@ -57,6 +56,19 @@ def ref_bf16_emul(p, x):
     return {"out": to_fm(gated_residual_emul(x["x"], x["gate"], y, p.res)), "upd": to_fm(x["gate"][:, None, :] * y)}
 
 
+def torch_bf16(p, x):
+    """output_proj + gated_residual을 BF16으로(인스턴스 CPU)."""
+    from nkidnn.bench import torchref as tr
+    F = tr.torch().nn.functional
+    xt = tr.residual(x["x"], p.res)
+    y = F.linear(tr.t16(x["o"].transpose(0, 2, 1)), tr.t16(x["wo"]))
+    return {"out": to_fm(tr.np64(tr.gated_residual(xt, x["gate"], y)))}
+
+
+def gflop(p):
+    return 2.0 * p.B * p.L * p.F * p.D / 1e9
+
+
 def kernel_call(p, x):
     import nki.language as nl
     from nkidnn.kernels.attn_proj import attn_back_fm, attn_tile_weight
@@ -80,6 +92,4 @@ def run(p, x, mode, art_dir=None):
 
 
 def items(p, x, outs, ref, emu):
-    o = outs[0]
-    upd = (to_fm(x["x"]), ref["upd"], emu["upd"]) if np.asarray(o).dtype == np.float32 else None
-    return [Item("out", o, ref["out"], emu["out"], axis=1, upd=upd)]
+    return residual_items(p, x, outs, ref, emu)

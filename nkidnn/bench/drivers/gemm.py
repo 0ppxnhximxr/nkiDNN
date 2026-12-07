@@ -14,7 +14,7 @@ import sys
 import numpy as np
 
 from nkidnn.bench.drivers._common import Call, Wrong, kw_opts, positive, standard_run, weight
-from nkidnn.bench.judge import Item
+from nkidnn.bench.judge import Item, outputs_items
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import bf, bf_vals, r16
 
@@ -54,6 +54,18 @@ def ref_bf16_emul(p, x):
     return {"out": r16(ref_fp64(p, x)["out"])}
 
 
+def torch_bf16(p, x):
+    """F.linear(bf16 x, bf16 W, bf16 bias). 인스턴스 CPU."""
+    from nkidnn.bench import torchref as tr
+    F = tr.torch().nn.functional
+    y = F.linear(tr.t16(x["x"]), tr.t16(x["w"]), None if x["b"] is None else tr.t16(x["b"]))
+    return {"out": tr.np64(y).T}
+
+
+def gflop(p):
+    return 2.0 * p.T * p.D * p.O / 1e9
+
+
 def kernel_call(p, x):
     from nkidnn.kernels.gemm import arrange_weight, gemm_fm
     w_T = bf(x["w"].T.copy())
@@ -86,4 +98,5 @@ def run(p, x, mode, art_dir=None):
 
 
 def items(p, x, outs, ref, emu):
-    return [Item("out", outs[0], ref["out"], emu["out"], axis=1)]
+    return outputs_items(["out"], outs,
+                         lambda n, o: Item(n, o, ref[n], emu[n], axis=1, expect_dtype="bfloat16"))

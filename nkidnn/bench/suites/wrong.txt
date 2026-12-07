@@ -15,11 +15,15 @@ gemm:D=256,O=384,T=4173,wrong=tail
 ffn:D=256,H=1024,L=4173,B=2,wrong=gate
 ffn:D=256,H=1024,L=4173,B=2,wrong=act
 ffn:D=256,H=1024,L=4173,B=2,act=silu,wrong=act:gelu
+# ffn: out=fp32인데 out_dtype을 빼고 부른다(출력이 bf16. dtype 판정만 거른다)
+ffn:D=256,H=1024,L=4173,B=2,out=fp32,wrong=outdtype
 # front: RoPE 방향 반대(sin 부호), q 정규화 가중치 x 1.25, 1+scale x 1.25
 front:D=256,L=4173,B=2,wrong=rope
 front:D=256,L=4173,B=2,wrong=qnorm
 front:D=256,L=4173,B=2,proj=q,wrong=qnorm
 front:D=256,L=4173,B=2,proj=v,wrong=scale
+# front: q 가중치를 빼고 부른다(출력이 k, v 둘. 출력 개수 판정이 거른다)
+front:D=256,L=4173,B=2,wrong=noq
 # back: gate x 1.25
 back:D=256,L=4173,B=2,wrong=gate
 back:D=256,L=4173,B=2,out=fp32,wrong=gate

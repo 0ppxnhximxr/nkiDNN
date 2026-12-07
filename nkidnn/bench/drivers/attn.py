@@ -18,7 +18,7 @@ import sys
 import numpy as np
 
 from nkidnn.bench.drivers._common import Call, Wrong, kw_opts, positive, standard_run, unit_rows
-from nkidnn.bench.judge import Item
+from nkidnn.bench.judge import Item, outputs_items
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import bf, r16, sdpa, sdpa_emul
 
@@ -73,6 +73,19 @@ def ref_bf16_emul(p, x):
     return {"o": _out(sdpa_emul(x["q"], x["k"], x["v"], scale_of(p)))}
 
 
+def torch_bf16(p, x):
+    """F.scaled_dot_product_attention(bf16 q, k, v) [1, G, T, dh](인스턴스 CPU)."""
+    from nkidnn.bench import torchref as tr
+    F = tr.torch().nn.functional
+    q, k, v = (tr.t16(x[n])[None] for n in ("q", "k", "v"))
+    o = F.scaled_dot_product_attention(q, k, v)
+    return {"o": _out(tr.np64(o[0]))}
+
+
+def gflop(p):
+    return 4.0 * p.G * p.Tq * p.Tk * p.dh / 1e9
+
+
 def kernel_call(p, x):
     if p.kernel == "a2":
         from nkidnn.kernels.attention2 import attention2_fm as kern
@@ -98,4 +111,4 @@ def run(p, x, mode, art_dir=None):
 
 
 def items(p, x, outs, ref, emu):
-    return [Item("o", outs[0], ref["o"], emu["o"], axis=1)]
+    return outputs_items(["o"], outs, lambda n, o: Item(n, o, ref[n], emu[n], axis=1, expect_dtype="bfloat16"))

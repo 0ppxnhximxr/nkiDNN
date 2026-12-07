@@ -7,7 +7,7 @@ out = x + gate * W_o SDPA(RMSNorm_head(W_q h), K, V), h = LN(x)(1+scale) + shift
     1(모델의 k_norm 뒤와 같은 꼴), V ~ N(0, 1). bf16 값. exp 오프셋 C = scale*dh*max|w_q|*(1+2^-8)^2(점수 상한),
     커널 입력 score_bias = cross_score_bias(C).
 기준(fp64): 위 식.
-모사(CrossAttentionHalf를 BF16으로): he = normalize(x), q = r16(he W_q^T), q = r16(r16(q*rstd)*w)(F.rms_norm),
+모사(CrossAttentionHalf를 BF16으로): he = normalize(x), q = r16(he W_q^T), q = r16(q*rstd*w)(F.rms_norm),
     o = SDPA 모사(refs.sdpa_emul), y = r16(o W_o^T), out = r16(x + gate*y)(res=fp32면 fp32). 갱신항 모사 = gate*y.
 틀린 변형: gate(gate 벡터 x 인자, 기본 1.25), qnorm(q 정규화 가중치 x 인자, 기본 1.25).
 """
@@ -17,9 +17,8 @@ import sys
 
 import numpy as np
 
-from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, mods, positive, residual, s1p,
-                                          standard_run, to_fm, unit_rows, weight)
-from nkidnn.bench.judge import Item
+from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, mods, positive, residual,
+                                          residual_items, s1p, standard_run, to_fm, unit_rows, weight)
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import (bf, bf_vals, gated_residual_emul, linear_emul, modulate, modulate_emul, r16,
                                rms_norm, rms_norm_emul, sdpa, sdpa_emul)
@@ -103,6 +102,24 @@ def ref_bf16_emul(p, x):
     return {"out": to_fm(gated_residual_emul(x["x"], x["gate"], y, p.res)), "upd": to_fm(x["gate"][:, None, :] * y)}
 
 
+def torch_bf16(p, x):
+    """CrossAttentionHalf를 BF16으로(인스턴스 CPU). K, V는 이미 정규화한 bf16 값."""
+    from nkidnn.bench import torchref as tr
+    T = tr.torch()
+    F = T.nn.functional
+    H = p.F // p.dh
+    xt = tr.residual(x["x"], p.res)
+    h = tr.normalize(xt, x["scale"], x["shift"], EPS)
+    q = F.rms_norm(F.linear(h, tr.t16(x["wq"])).view(p.B, p.L, H, p.dh), (p.dh,), tr.t16(x["qn"]), eps=NORM_EPS)
+    o = F.scaled_dot_product_attention(q.transpose(1, 2), tr.t16(x["k"]), tr.t16(x["v"]))
+    y = F.linear(o.transpose(1, 2).reshape(p.B, p.L, p.F), tr.t16(x["wo"]))
+    return {"out": to_fm(tr.np64(tr.gated_residual(xt, x["gate"], y)))}
+
+
+def gflop(p):
+    return (2.0 * p.B * p.L * p.D * p.F * 2 + 4.0 * p.B * p.L * p.N * p.F) / 1e9
+
+
 def kernel_call(p, x):
     import nki.language as nl
     from nkidnn.kernels.cross_half import cross_half_fm, cross_score_bias, cross_tile_weight
@@ -137,6 +154,4 @@ def run(p, x, mode, art_dir=None):
 
 
 def items(p, x, outs, ref, emu):
-    o = outs[0]
-    upd = (to_fm(x["x"]), ref["upd"], emu["upd"]) if np.asarray(o).dtype == np.float32 else None
-    return [Item("out", o, ref["out"], emu["out"], axis=1, upd=upd)]
+    return residual_items(p, x, outs, ref, emu)

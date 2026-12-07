@@ -9,9 +9,10 @@
     U(-pi, pi), 앞 min(L, 77)토큰은 회전 없음(텍스트 토큰처럼 cos 1, sin 0).
 기준(fp64): 위 식. RoPE는 split-half.
 모사(SelfAttentionHalf / CrossAttentionHalf 앞부분을 BF16으로): he = normalize(x), t = r16(he W^T),
-    t = r16(r16(t * rstd) * w)(F.rms_norm), q/k = r16(rope_fp32(t)), v = r16(he Wv^T).
+    t = r16(t * rstd * w)(F.rms_norm), q/k = r16(rope_fp32(t)), v = r16(he Wv^T).
 틀린 변형: rope(sin x 인자, 기본 -1 = 회전 방향 반대. proj=qkv), qnorm(q 정규화 가중치 x 인자, 기본 1.25.
-    proj=qkv|q), scale(1+scale x 인자, 기본 1.25. 모든 proj).
+    proj=qkv|q), scale(1+scale x 인자, 기본 1.25. 모든 proj), noq(q 가중치를 빼고 부른다. 커널은 k, v 둘만 내고
+    판정은 출력 개수가 모자라 거른다. proj=qkv).
 """
 
 import math
@@ -21,7 +22,7 @@ import numpy as np
 
 from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, mods, positive, residual, s1p,
                                           standard_run, to_fm, weight)
-from nkidnn.bench.judge import Item
+from nkidnn.bench.judge import Item, outputs_items
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import (bf, bf_vals, linear_emul, modulate, modulate_emul, rms_norm, rms_norm_emul, rope_emul,
                                rope_split_half)
@@ -41,7 +42,8 @@ OPTS = (Key("tok_block", int, None), Key("first_block", int, None), Key("w_ring"
         Key("qk_defer", int, None), Key("qk_store", str, None), Key("rsqrt_engine", str, None))
 WRONGS = {"rope": Wrong(-1.0, float, "RoPE 표의 sin x 인자(-1이면 회전 방향 반대)"),
           "qnorm": Wrong(1.25, float, "q 정규화 가중치 x 인자"),
-          "scale": Wrong(1.25, float, "커널에 넘기는 1+scale x 인자")}
+          "scale": Wrong(1.25, float, "커널에 넘기는 1+scale x 인자"),
+          "noq": Wrong(0, int, "q 가중치를 빼고 부른다(출력이 k, v 둘. 출력 개수 판정의 음성 대조)")}
 
 
 def validate(p):
@@ -112,6 +114,31 @@ def ref_bf16_emul(p, x):
     return r
 
 
+def torch_bf16(p, x):
+    """SelfAttentionHalf / CrossAttentionHalf 앞부분을 BF16으로(인스턴스 CPU)."""
+    from nkidnn.bench import torchref as tr
+    F = tr.torch().nn.functional
+    xt = tr.residual(x["x"], p.res)
+    h = tr.normalize(xt, x["scale"], x["shift"], EPS)
+    H = p.F // p.dh
+    r = {}
+    for nm in _names(p):
+        if nm == "v":
+            r["v"] = _v_out(tr.np64(F.linear(h, tr.t16(x["wv"]))), p)
+            continue
+        t = F.linear(h, tr.t16(x["w" + nm])).view(p.B, p.L, H, p.dh)
+        t = F.rms_norm(t, (p.dh,), tr.t16(x[nm + "n"]), eps=NORM_EPS)
+        if p.proj == "qkv":
+            t = tr.rope_split_half(t, x["cos"], x["sin"])
+        r[nm] = _qk_out(tr.np64(t).transpose(0, 2, 1, 3), p)          # [B, L, H, dh] -> [B, H, L, dh]
+    return r
+
+
+def gflop(p):
+    n = {"qkv": 3, "q": 1, "v": 1}[p.proj]
+    return 2.0 * n * p.B * p.L * p.D * p.F / 1e9
+
+
 def kernel_call(p, x):
     from nkidnn.kernels.attn_proj import (attn_front_fm, attn_rope_table_fm, attn_tile_qk_weight,
                                           attn_tile_v_weight_tm, attn_tile_weight)
@@ -142,11 +169,16 @@ def wrongs(p):
     def scale(call, x, f):
         call.args["scale1p"] = (call.args["scale1p"].astype(np.float64) * f).astype(np.float32)
         return call
+    def noq(call, x, _):
+        call.kw.pop("wq_t", None)
+        call.kw.pop("q_norm_w", None)
+        return call
     w = {"scale": scale}
     if p.proj in ("qkv", "q"):
         w["qnorm"] = qnorm
     if p.proj == "qkv":
         w["rope"] = rope
+        w["noq"] = noq
     return w
 
 
@@ -155,8 +187,7 @@ def run(p, x, mode, art_dir=None):
 
 
 def items(p, x, outs, ref, emu):
-    res = []
-    for nm, o in zip(_names(p), outs):
+    def make(nm, o):
         axis = 0 if (nm == "v" and p.proj == "qkv") else 1
-        res.append(Item(nm, o, ref[nm], emu[nm], axis=axis))
-    return res
+        return Item(nm, o, ref[nm], emu[nm], axis=axis, expect_dtype="bfloat16")
+    return outputs_items(list(_names(p)), outs, make)
