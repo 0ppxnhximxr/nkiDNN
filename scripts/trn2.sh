@@ -8,6 +8,10 @@
 #   bash scripts/trn2.sh start             중지된 인스턴스 켜기
 #   bash scripts/trn2.sh stop              인스턴스 중지 (종료가 아니다)
 #   bash scripts/trn2.sh allow-my-ip       지금 PC의 공인 IP를 SSH 허용 목록에 추가
+#   bash scripts/trn2.sh clone             기준 인스턴스와 같은 설정으로 스팟 인스턴스를 하나 더 띄운다
+#
+# 다른 인스턴스를 다룰 때는 NKIDNN_INSTANCE_NAME=<이름> 을 앞에 붙인다(기본값 nkidnn-trn2).
+# clone은 그 이름으로 새 인스턴스를 만든다. 인스턴스를 늘리는 일이므로 사용자에게 먼저 묻는다.
 #
 # 이 스크립트에는 종료(terminate)와 스팟 요청 취소가 없다. 스팟 요청을 취소하면
 # 중지된 인스턴스가 삭제되고, 인스턴스를 종료하면 요청이 새 인스턴스를 띄운다.
@@ -22,7 +26,8 @@ if [ -f "$HERE/trn2.local.env" ]; then
 fi
 PROFILE="${NKIDNN_AWS_PROFILE:?NKIDNN_AWS_PROFILE is not set (see scripts/trn2.local.env.example)}"
 REGION="${NKIDNN_REGION:-ap-southeast-4}"
-NAME=nkidnn-trn2
+BASE_NAME=nkidnn-trn2
+NAME="${NKIDNN_INSTANCE_NAME:-$BASE_NAME}"
 SG_NAME=nkidnn-trn2-ssh
 KEY="${NKIDNN_SSH_KEY:?NKIDNN_SSH_KEY is not set (see scripts/trn2.local.env.example)}"
 KNOWN="${NKIDNN_KNOWN_HOSTS:-$HOME/.ssh/known_hosts_nkidnn_trn2}"
@@ -87,6 +92,17 @@ case "$cmd" in
         $AWS ec2 stop-instances --instance-ids "$id" --query "StoppingInstances[].CurrentState.Name" --output text
         $AWS ec2 wait instance-stopped --instance-ids "$id"
         echo "stopped"
+        ;;
+    clone)
+        # 기준 인스턴스의 이미지, 서브넷, 보안 그룹, 키, 디스크 크기를 그대로 쓴다. 스팟 요청은 기준과 같이
+        # persistent, 중단 동작 stop이다(중지했다가 다시 켤 수 있다).
+        [ "$NAME" != "$BASE_NAME" ] || { echo "set NKIDNN_INSTANCE_NAME to a new name"; exit 1; }
+        [ -z "$(iid)" ] || { echo "instance $NAME already exists"; exit 1; }
+        read -r ami subnet sg key itype vol dev <<< "$($AWS ec2 describe-instances             --filters "Name=tag:Name,Values=$BASE_NAME" "Name=instance-state-name,Values=pending,running,stopping,stopped"             --query "Reservations[0].Instances[0].[ImageId,SubnetId,SecurityGroups[0].GroupId,KeyName,InstanceType,BlockDeviceMappings[0].Ebs.VolumeId,BlockDeviceMappings[0].DeviceName]"             --output text | tr -d '')"
+        read -r vsize vtype <<< "$($AWS ec2 describe-volumes --volume-ids "$vol"             --query "Volumes[0].[Size,VolumeType]" --output text | tr -d '')"
+        $AWS ec2 run-instances --image-id "$ami" --instance-type "$itype" --key-name "$key"             --subnet-id "$subnet" --security-group-ids "$sg"             --block-device-mappings "[{\"DeviceName\":\"$dev\",\"Ebs\":{\"VolumeSize\":$vsize,\"VolumeType\":\"$vtype\",\"DeleteOnTermination\":true}}]"             --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}'             --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME}]" "ResourceType=volume,Tags=[{Key=Name,Value=$NAME}]"             --query "Instances[0].State.Name" --output text
+        $AWS ec2 wait instance-running --instance-ids "$(iid)"
+        echo "running ($itype, $vsize GB $vtype)"
         ;;
     allow-my-ip)
         myip="$(curl -s https://checkip.amazonaws.com | tr -d '\r\n')"
