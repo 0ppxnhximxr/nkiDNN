@@ -11,7 +11,7 @@ attn_front_fm(q만) -> attention_fm -> attn_back_fm 세 커널과 같은 계산�
 배치
     x_T [D, T] bf16 또는 fp32 (T = B*L, 샘플마다 토큰이 연속) scale1p, shift, gate [B, D] fp32
         fp32면 LayerNorm 통계와 residual 덧셈을 반올림하지 않은 잔차로 하고 fp32로 쓴다. 평균 뺀 값은 x 버퍼에
-        제자리로 쓰고(_LN.inplace), 결과는 residual 재적재 칸에 제자리로 쓴다(SBUF는 bf16 판보다 적다). 블록당 HBM
+        제자리로 쓰고(norm.StepNorm.inplace), 결과는 residual 재적재 칸에 제자리로 쓴다(SBUF는 bf16 판보다 적다). 블록당 HBM
         트래픽이 22 -> 28 MiB로 늘어(x 두 번 읽기와 저장이 두 배) O 구간(가중치·재적재·저장이 몰리는 곳)이 DMA에
         묶이므로 fp32 기본값(X32_CROSS)은 DMA를 A 구간으로 옮긴다: LN x는 그 LN을 하는 주기의 A 구간 앞쪽에 8조각으로
         (앞 LN의 정규화가 끝난 뒤라 제자리 쓰기와 겹치지 않는다), residual 재적재는 6칸·4타일 앞으로 늘리고 O 블록
@@ -89,7 +89,7 @@ SBUF 계획(partition당, Anima D=F=2048, dh=128, N=512, tok_block 512, 코어�
     제곱합 13.6 us, LN 통계, 첫 두 블록의 fp32 제곱합)이 추정 약 35 us, 정상 구간의 남은 정지가 약 14 us, 끝의
     비우기가 약 5 us다.
 
-나중에 붙일 단계를 위해 단계별 조각(_LN, _Stream, _Attn, RMS/O 비우기 함수)을 분리해 두었다. 각 조각은 자기 SBUF를
+나중에 붙일 단계를 위해 단계별 조각(정규화 norm.StepNorm, _Stream, _Attn, RMS/O 비우기 함수)을 분리해 두었다. 각 조각은 자기 SBUF를
 생성자에서 잡고, PSUM은 위 고정 bank를 인자로 받는다.
 """
 
@@ -101,6 +101,8 @@ import nki.language as nl
 
 from nkidnn.kernels.attn_proj import F_MOV, P, W_CHUNK_TILES, _cdiv, _dma_kw, _segments, attn_tile_weight
 from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
+from nkidnn.kernels.norm import KINDS, StepNorm
+from nkidnn.kernels.norm import rstd as _rstd  # noqa: F401  (block_tail.py가 여기서 가져간다)
 
 LN2 = math.log(2.0)
 QU = 128                  # 어텐션 unit 하나의 query 수(O_aug 누산 그룹 하나 = bank 하나)
@@ -148,7 +150,7 @@ def cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, keep_d, n
                           x_bytes=2, n_io=3, n_out=None):
     """partition당 SBUF 사용량 추정(바이트). 커널이 잡는 버퍼를 그대로 센다(임시값은 넉넉히).
 
-    x_bytes: 잔차 원소 크기(bf16 2, fp32 4). fp32 잔차의 평균 뺀 값은 x 버퍼에 제자리로 쓴다(_LN.inplace).
+    x_bytes: 잔차 원소 크기(bf16 2, fp32 4). fp32 잔차의 평균 뺀 값은 x 버퍼에 제자리로 쓴다(norm.StepNorm.inplace).
     잔차와 출력이 둘 다 fp32면 residual 재적재 칸에 결과를 제자리로 쓴다(출력 스테이징을 따로 잡지 않는다).
     n_io: residual 재적재 칸 수. n_out: 출력 스테이징 칸 수(None이면 n_io. 계획을 고정한 검증 변형만 줄인다).
     """
@@ -332,27 +334,6 @@ class _Prog:
 # 단계별 조각
 # ---------------------------------------------------------------------------
 
-def _rstd(dst, src, scale, eps, mode, tmp):
-    """dst = (src * scale + eps)^(-1/2). src는 PSUM [P, n] fp32. ScalarE rsqrt는 쓰지 않는다(표 바꿈, 모듈 설명).
-
-    mode "gpsimd":   VectorE가 src*scale+eps를 SBUF로 꺼내고 GpSimd rsqrt(1 ULP, [128, 512]에 약 2.2 us).
-         "gpsimd_s": 같은데 꺼내기를 ScalarE copy(scale, bias)로(copy는 모든 표에 있다).
-         "lnexp":    ScalarE ln, exp 두 명령(exp와 같은 표, 칩 최대 상대 오차 3.9e-6).
-    VectorE에는 power가 없다: tensor_tensor(op=power)는 GpSimd로 내려가 [128, 512]에 68 us가 걸렸다.
-    """
-    if mode == "gpsimd":
-        nisa.tensor_scalar(dst=tmp, data=src, op0=nl.multiply, operand0=scale, op1=nl.add, operand1=eps,
-                           engine=nisa.engine.vector)
-        nisa.tensor_scalar(dst=dst, data=tmp, op0=nl.rsqrt, operand0=0.0, engine=nisa.engine.gpsimd)
-    elif mode == "gpsimd_s":
-        nisa.activation(dst=tmp, op=nl.copy, data=src, scale=scale, bias=eps)
-        nisa.tensor_scalar(dst=dst, data=tmp, op0=nl.rsqrt, operand0=0.0, engine=nisa.engine.gpsimd)
-    else:
-        assert mode == "lnexp", f"unknown rstd mode {mode}"
-        nisa.activation(dst=tmp, op=nl.log, data=src, scale=scale, bias=eps)
-        nisa.activation(dst=dst, op=nl.exp, data=tmp, scale=-0.5)
-
-
 class _Stream:
     """(가중치, 출력 타일, 수축 타일 수) 목록을 TE 순서대로 흘린다. 링 버퍼로 nr-1 덩어리 앞서 싣는다.
 
@@ -399,234 +380,6 @@ class _Stream:
                                    moving=mov_sb[0:P, k, 0:n_tok], accumulate=(k > 0))
                 fns.append(fn)
         return fns
-
-
-class _LN:
-    """특징 우선 LayerNorm + 변조(ffn.py / attn_proj._LayerNormFM과 같은 산법), 단계 함수로 쪼갠 판.
-
-    평균은 PSUM에서 SBUF(-mean, fp32)로 한 번 옮겨 PSUM bank를 곧바로 비운다. 분산은 평균을 뺀 값의 제곱합(fp32)이다.
-    mode "pe": 합을 1 행렬 행렬곱으로(제곱합은 fp32 행렬곱). Tensor Engine이 노는 첫 블록용.
-    mode "fold": VectorE가 특징 타일을 fp32로 먼저 더하고 hi+lo 두 조각만 행렬곱한다(통계당 2번).
-        sum_pe=True면 x 합만 1 행렬 행렬곱(D/128번, bf16 x라 정확하다)으로 해 VectorE 일을 줄인다.
-    steps()는 [(종류, fn)]을 돌려준다. "a"는 x 합과 평균 뺀 값(ScalarE를 안 쓴다), "b"는 제곱합부터 정규화까지다.
-    """
-
-    def __init__(self, x_T, L, eps, s1p_sb, shift_sb, tbm, keep_d, x_split, ones, ones32, ln_ps,
-                 rstd_mode, x_dma=None, sum_pe=False):
-        """ln_ps(n) -> PSUM [P, n] fp32 보기(통계를 쌓을 bank). steps()에서 블록마다 바꿀 수 있다."""
-        D, T = x_T.shape
-        self.x_T, self.D, self.T, self.Dt, self.L, self.eps = x_T, D, T, D // P, L, eps
-        self.s1p_sb, self.shift_sb = s1p_sb, shift_sb
-        self.keep_d, self.split = keep_d, x_split
-        self.ones, self.ones32, self.ps = ones, ones32, ln_ps
-        self.rstd_mode, self.sum_pe = rstd_mode, sum_pe
-        self.dma = _dma_kw(x_dma)
-        # 잔차 x는 bf16 또는 fp32. 통계 조각(hi/lo)과 1 행렬은 bf16이다. fp32 x를 바로 행렬곱하는 합(mode "pe",
-        # sum_pe)은 fp32 1 행렬로 한다(통계 행렬곱의 두 피연산자 dtype을 섞지 않는다).
-        bf16, fp32 = nl.bfloat16, nl.float32
-        self.xdt = x_T.dtype
-        assert self.xdt in (bf16, fp32), "x_T must be bf16 or fp32"
-        self.x32 = self.xdt == fp32
-        self.bf16, self.fp32, self.tbm = bf16, fp32, tbm
-        self.x_sb = nl.ndarray((P, self.Dt, tbm), dtype=self.xdt, buffer=nl.sbuf)
-        # fp32 x면 평균 뺀 값(fp32)을 x 버퍼에 제자리로 쓴다(inplace). x는 합과 평균 빼기에서 타일마다 한 번만
-        # 읽히므로 값은 같고 SBUF는 bf16 x + fp32 d보다 16 KiB 적다. 대신 다음 블록의 x는 이 블록의 정규화가
-        # 그 타일을 읽은 뒤에야 실을 수 있다(커널의 일정이 맞춘다).
-        self.inplace = keep_d and self.x32
-        if self.inplace:
-            self.d_sb = self.x_sb
-        else:
-            self.d_sb = nl.ndarray((P, self.Dt, tbm), dtype=fp32, buffer=nl.sbuf) if keep_d else None
-        self.negmu = nl.ndarray((P, tbm), dtype=fp32, buffer=nl.sbuf)
-        self.acc = nl.ndarray((P, tbm), dtype=fp32, buffer=nl.sbuf)
-        self.acc2 = nl.ndarray((P, tbm), dtype=fp32, buffer=nl.sbuf)
-        self.rstd = nl.ndarray((P, tbm), dtype=fp32, buffer=nl.sbuf)
-        self.var = nl.ndarray((P, tbm), dtype=fp32, buffer=nl.sbuf)
-        self.hl = nl.ndarray((P, 4, tbm), dtype=bf16, buffer=nl.sbuf)
-
-    def _hi_lo(self, src, i0, tb):
-        """fp32 [P, tb] -> bf16 hi, lo (hi + lo가 fp32 값의 상위 약 16비트를 보존한다)."""
-        hi, lo = self.hl[0:P, i0, 0:tb], self.hl[0:P, i0 + 1, 0:tb]
-        nisa.tensor_copy(dst=hi, src=src[0:P, 0:tb], engine=nisa.engine.vector)
-        nisa.tensor_tensor(dst=lo, data1=src[0:P, 0:tb], data2=hi, op=nl.subtract, engine=nisa.engine.vector)
-        return [hi, lo]
-
-    def _col_sum(self, ps, parts, tb, ones, onezero=False):
-        for k, part in enumerate(parts):
-            nisa.nc_matmul(dst=ps, stationary=ones[0:P, 0:P], moving=part, accumulate=(k > 0),
-                           is_stationary_onezero=onezero)
-
-    def _x_sum(self, ps, tb):
-        """x 타일 D/128개의 열 합을 1 행렬 행렬곱으로(bf16 x: bf16 행렬곱, fp32 x: fp32 행렬곱, bf16의 1/4 속도)."""
-        parts = [self.x_sb[0:P, k, 0:tb] for k in range(self.Dt)]
-        if self.x32:
-            self._col_sum(ps, parts, tb, self.ones32, onezero=True)
-        else:
-            self._col_sum(ps, parts, tb, self.ones)
-
-    def _d(self, k, tb, keep):
-        """d_k = x_k - mean (fp32). keep이면 d_sb에 남긴다."""
-        d = self.d_sb[0:P, k, 0:tb] if keep else nl.ndarray((P, self.tbm), dtype=self.fp32,
-                                                            buffer=nl.sbuf)[0:P, 0:tb]
-        nisa.tensor_tensor(dst=d, data1=self.x_sb[0:P, k, 0:tb], data2=self.negmu[0:P, 0:tb], op=nl.add,
-                           engine=nisa.engine.vector)
-        return d
-
-    def steps(self, hn, t0, tb, mode, ps=None, load_dma=None, affine="scalar"):
-        """ps: 통계 PSUM 보기 함수(None이면 생성자의 것). 다른 사용자와 같이 쓰는 bank면 쓰기와 읽기를 한 단계에
-        묶어 내므로 사이에 다른 사용자가 끼지 않는다. "pe"의 제곱합 누산은 여러 단계에 걸치므로, 같이 쓰는 bank에서는
-        한 단계(stats2)로 묶고, 혼자 쓰는 bank(ps를 준 경우)에서는 타일마다 나눈다."""
-        Dt, fp32 = self.Dt, self.fp32
-        if Dt < 2:
-            mode = "pe"
-        own = ps is not None
-        # load_dma: x 적재 DMA들이 돌아가며 쓸 경로 목록(None이면 생성자의 것 하나). affine: 변조(scale, shift)를
-        # 할 엔진. "scalar"는 ScalarE activation 한 명령, "alt"는 타일마다 ScalarE와 VectorE를 번갈아(첫 블록처럼
-        # 두 엔진이 다 이 LN만 기다릴 때 사슬을 줄인다).
-        load_kw = [self.dma] if load_dma is None else [_dma_kw(m) for m in load_dma]
-        ps = (ps or self.ps)(tb)
-        out = []
-
-        ns = max(1, min(self.split, Dt))
-        parts = []
-        for g in range(ns):
-            def part(g=g):
-                k0, k1 = (Dt * g) // ns, (Dt * (g + 1)) // ns
-                nisa.dma_copy(dst=self.x_sb[0:P, k0:k1, 0:tb],
-                              src=self.x_T.ap(pattern=[[self.T, P], [P * self.T, k1 - k0], [1, tb]],
-                                              offset=k0 * P * self.T + t0), **load_kw[g % len(load_kw)])
-            parts.append(part)
-
-        def load():
-            for f in parts:
-                f()
-        load.parts = parts                   # 조각별로 다른 슬롯에 펼칠 수 있게(가중치 DMA 사이에 끼운다)
-        out.append(("a", load))
-
-        def mu():
-            nisa.tensor_scalar(dst=self.negmu[0:P, 0:tb], data=ps, op0=nl.multiply,
-                               operand0=-1.0 / self.D, engine=nisa.engine.vector)
-
-        def rstd():
-            _rstd(self.rstd[0:P, 0:tb], ps, 1.0 / self.D, self.eps, self.rstd_mode, self.var[0:P, 0:tb])
-
-        if mode == "pe":
-            def s1():
-                self._x_sum(ps, tb)
-                mu()
-            out.append(("a", s1))
-
-            sqp = {}
-
-            def dsq_v(k):
-                d = self._d(k, tb, self.keep_d)
-                sq = nl.ndarray((P, self.tbm), dtype=fp32, buffer=nl.sbuf)
-                nisa.activation(dst=sq[0:P, 0:tb], op=nl.square, data=d)
-                sqp[k] = sq
-
-            def dsq_t(k):
-                # 분산은 큰 채널 몇 개가 정한다. fp32 제곱을 fp32 행렬곱으로 더한다(bf16이면 0.27%까지 틀린다).
-                nisa.nc_matmul(dst=ps, stationary=self.ones32[0:P, 0:P], moving=sqp.pop(k)[0:P, 0:tb],
-                               accumulate=(k > 0), is_stationary_onezero=True)
-
-            def dsq(k):
-                dsq_v(k)
-                dsq_t(k)
-            if own:
-                # 행렬곱 k는 VectorE/ScalarE의 타일 k+1 일 뒤에 둔다(Tensor Engine이 제곱을 기다리지 않게)
-                seq = []
-                for k in range(Dt):
-                    seq.append(("a", lambda k=k: dsq_v(k)))
-                    if k >= 1:
-                        seq.append(("a", lambda k=k: dsq_t(k - 1)))
-                seq.append(("a", lambda: dsq_t(Dt - 1)))
-                out += seq
-            else:
-                def stats2():
-                    for k in range(Dt):
-                        dsq(k)
-                    rstd()
-                out.append(("b", stats2))
-        else:
-            if self.sum_pe:
-                def s1():
-                    self._x_sum(ps, tb)
-                    mu()
-                out.append(("a", s1))
-            else:
-                def presum(k):
-                    if k == 1:
-                        nisa.tensor_tensor(dst=self.acc[0:P, 0:tb], data1=self.x_sb[0:P, 0, 0:tb],
-                                           data2=self.x_sb[0:P, 1, 0:tb], op=nl.add, engine=nisa.engine.vector)
-                    else:
-                        nisa.tensor_tensor(dst=self.acc[0:P, 0:tb], data1=self.acc[0:P, 0:tb],
-                                           data2=self.x_sb[0:P, k, 0:tb], op=nl.add, engine=nisa.engine.vector)
-                out += [("a", lambda k=k: presum(k)) for k in range(1, Dt)]
-
-                hl1 = {}
-
-                def s1_prep():
-                    hl1["v"] = self._hi_lo(self.acc, 0, tb)
-
-                def s1():
-                    self._col_sum(ps, hl1.pop("v"), tb, self.ones)
-                    mu()
-                out += [("a", s1_prep), ("a", s1)]
-            if self.keep_d:
-                out += [("a", lambda k=k: self._d(k, tb, True)) for k in range(Dt)]
-            sqs = {}
-
-            def add(k):
-                if k == 0:
-                    return
-                nisa.tensor_tensor(dst=self.acc2[0:P, 0:tb], data1=self.acc2[0:P, 0:tb], data2=sqs.pop(k)[0:P, 0:tb],
-                                   op=nl.add, engine=nisa.engine.vector)
-
-            def sq(k):
-                # ScalarE 제곱 k, VectorE는 한 타일 늦게 누적한다(제곱을 기다리는 일이 VectorE 큐 앞을 막지 않게).
-                d = self.d_sb[0:P, k, 0:tb] if self.keep_d else self._d(k, tb, False)
-                if k == 0:
-                    nisa.activation(dst=self.acc2[0:P, 0:tb], op=nl.square, data=d)
-                else:
-                    t_ = nl.ndarray((P, self.tbm), dtype=fp32, buffer=nl.sbuf)
-                    nisa.activation(dst=t_[0:P, 0:tb], op=nl.square, data=d)
-                    sqs[k] = t_
-                if k >= 2:
-                    add(k - 1)
-                if k == Dt - 1 and k >= 1:
-                    add(k)
-            out += [("b", lambda k=k: sq(k)) for k in range(Dt)]
-
-            hl2 = {}
-
-            def s2_prep():
-                hl2["v"] = self._hi_lo(self.acc2, 2, tb)
-
-            def s2():
-                # 제곱합 행렬곱과 그 rstd를 한 단계로: misc bank는 RMS 제곱합과 같이 쓰므로 쓰기와 읽기 사이에 다른
-                # 사용자가 끼면 안 된다. (hi/lo는 앞 단계에서 미리 만든다: Tensor Engine이 VectorE를 기다리지 않게.)
-                self._col_sum(ps, hl2.pop("v"), tb, self.ones)
-                rstd()
-            out += [("b", s2_prep), ("b", s2)]
-        if mode == "pe" and own:
-            out.append(("b", rstd))
-        segs = _segments(t0, tb, self.L)
-
-        def norm(k):
-            d = self.d_sb[0:P, k, 0:tb] if self.keep_d else self._d(k, tb, False)
-            xn = nl.ndarray((P, self.tbm), dtype=fp32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=xn[0:P, 0:tb], data1=d, data2=self.rstd[0:P, 0:tb], op=nl.multiply,
-                               engine=nisa.engine.vector)
-            for off, n, b in segs:
-                if affine == "alt" and k % 2 == 1:
-                    nisa.tensor_scalar(dst=hn[0:P, k, off:off + n], data=xn[0:P, off:off + n], op0=nl.multiply,
-                                       operand0=self.s1p_sb[0:P, b, k:k + 1], op1=nl.add,
-                                       operand1=self.shift_sb[0:P, b, k:k + 1], engine=nisa.engine.vector)
-                else:
-                    nisa.activation(dst=hn[0:P, k, off:off + n], op=nl.copy, data=xn[0:P, off:off + n],
-                                    scale=self.s1p_sb[0:P, b, k:k + 1], bias=self.shift_sb[0:P, b, k:k + 1])
-        out += [("b", lambda k=k: norm(k)) for k in range(Dt)]
-        return out
 
 
 class _Attn:
@@ -778,7 +531,7 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
                   v_dma=("sync", "act"), vec_dma="sync", ln0_affine="scalar", v_stage=True,
                   rms_rstd="lnexp", ln_rstd="lnexp", ln_sum_pe=False, ln1_pe=True, defer_last_o=True,
                   rms_lag=2, apply_lag=7, epi_lag=1, evac_lag=1, xr_ahead="auto", ln_a_frac=0.9, ln_b_frac=0.8,
-                  io_slots="auto", xr_early="auto", xr_first="auto", pin_plan=True):
+                  io_slots="auto", xr_early="auto", xr_first="auto", pin_plan=True, x_norm="layer"):
     """크로스 어텐션 절반. 반환: 갱신된 residual [D, T](x_T와 같은 dtype, out_dtype으로 바꿀 수 있다, 검증용).
 
     인자 배치는 모듈 설명 참고. x_T는 bf16 또는 fp32(잔차를 fp32로 둘 때). q_norm_w는 [head_dim] (fp32 권장).
@@ -821,6 +574,9 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
     x32_load, x32_load_frac, x32_a_shift: fp32 잔차(평균 뺀 값을 x 버퍼에 제자리로 쓴다)에서 LN x를 언제 싣는지.
         "norms"는 앞 LN의 정규화 사이(O 구간), "a"는 그 LN을 하는 주기의 A 구간 앞쪽 x32_load_frac 비율에 펼친다
         (O 구간은 가중치·재적재·저장 DMA가 몰린다). "a"면 "a" 단계를 A 구간의 x32_a_shift 비율 뒤부터 펼친다.
+    x_norm: 잔차 쪽 정규화. "layer"(affine 없는 LayerNorm, Anima) 또는 "rms"(RMSNorm, 가중치는 scale1p에 접는다).
+        정규화 조각은 nkidnn/kernels/norm.py의 StepNorm(예전 _LN)이다. "rms"는 평균 뺀 값 보관(keep_d)을 끈다(정규화
+        단계까지 x를 읽으므로 다음 블록 x를 앞당겨 싣지 않는다).
     pin_plan: 계획 고정(cross_half_plan의 pin_out_bytes). True면 out_dtype을 줘도 keep_d, hn 벌 수, 재적재 칸 수는
         출력이 잔차 dtype일 때(실제 구성)의 SBUF로 정한다. 검증 변형이 실제 구성과 다른 커널을 시험하지 않게 한다.
         그 계획에 검증용 출력 스테이징이 들어가지 않으면 assert로 멈춘다. False면 실제 출력 dtype으로 고른다.
@@ -852,6 +608,9 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
     else:
         assert first_block is None or 0 < first_block <= F_MOV
     assert epi_engine in ("vector", "scalar", "split")
+    assert x_norm in KINDS, f"x_norm must be one of {KINDS}"
+    if x_norm == "rms":
+        keep_d = False
     scale = 1.0 / math.sqrt(dh) if softmax_scale is None else float(softmax_scale)
     x32_in = x_T.dtype == nl.float32
     # "auto": bf16 잔차면 예전 값 그대로(x_dma_split 4, io_dma "sync"), fp32 잔차면 X32_CROSS의 값
@@ -978,8 +737,8 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
     kv_kw = _dma_kw(kv_dma)
     vec_kw = _dma_kw(vec_dma)
 
-    ln = _LN(x_T, L, eps, s1p_sb, shift_sb, tbm, keep_d, x_dma_split, ones, ones32,
-             lambda n: misc_ps[0:P, 0:n], ln_rstd, x_dma, ln_sum_pe)
+    ln = StepNorm(x_T, L, eps, s1p_sb, shift_sb, tbm, keep_d, x_dma_split, ones, ones32,
+                  lambda n: misc_ps[0:P, 0:n], ln_rstd, x_dma, ln_sum_pe, dma_kw=_dma_kw, kind=x_norm)
     att = _Attn(k_sb, v_sb, q_sb, o_sb, bias_sb, s_ps, oa_ps, H, nkt, kr_last, dh, scale, s_kt, epi_engine)
 
     # 마지막 블록의 어텐션은 앞 블록 O 타일과 섞는다(그래야 exp가 행렬곱 뒤에 숨는다). 그러려면 o가 두 벌 있어야

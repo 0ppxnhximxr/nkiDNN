@@ -94,6 +94,18 @@ def cmd_run(a):
     return 0
 
 
+def cmd_list(a):
+    src = _setup_path()
+    import k1_cases
+    seen = []
+    for w in a.which:
+        for n in k1_cases.names(w, src):
+            if n not in seen:
+                seen.append(n)
+                print(n)
+    return 0
+
+
 def _load(path):
     recs = {}
     with open(path, encoding="utf-8") as f:
@@ -140,11 +152,13 @@ def main():
     p1.add_argument("--filter")
     p1.add_argument("--save", action="store_true")
     p1.add_argument("--sim", action="store_true", help="칩 대신 nki.simulate(WSL에서도 돈다)")
+    p0 = sub.add_parser("list")
+    p0.add_argument("which", nargs="+")
     p2 = sub.add_parser("diff")
     p2.add_argument("a")
     p2.add_argument("b")
     a = ap.parse_args()
-    return {"run": cmd_run, "diff": cmd_diff}[a.cmd](a)
+    return {"run": cmd_run, "diff": cmd_diff, "list": cmd_list}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@
 목록
     anima           Anima 형상(D=2048, H=8192, head 16, 토큰 4096/8192, context 512)의 모든 커널과 검증 변형
     chip            anima 가운데 칩에서 바이트 대조할 것(실제 구성: 잔차 bf16·fp32, 블록 커널 attn="a2")
+    knobs           정규화 조각의 기본값이 아닌 변종(커널 인자)과 동결한 block_tail_fm. IR 비교용
+이름 뒤에 +키=값(파이썬 리터럴)을 이어 붙이면 커널 키워드 인자를 더하거나 바꾼다(예: ...+ln_sum_on_pe=True).
     suite:<이름>    bench 묶음 파일의 문제 전부(nkidnn/bench/suites/<이름>.txt)
 """
 
@@ -49,6 +51,24 @@ ANIMA_BENCH = [
 ]
 ANIMA_CUSTOM = ["fp8:plain", "fp8:x32", "fp8:center512", "block:a2", "block:a2:x32", "block:fm", "block:fp8"]
 
+_F = "b:ffn:D=2048,H=8192,L=4096,B=1"
+_FR = "b:front:D=2048,L=4096,B=1"
+_C = "b:cross:D=2048,N=512,L=4096,B=1"
+KNOBS = [
+    _F + ",ln_keep_d=0", _F + ",ln_presum=0", _F + ",ln_first_fp32=0", _F + ",x_dma_split=1",
+    _F + ",res=fp32,out=fp32,ln_keep_d=0", _F + ",res=fp32,out=fp32,ln_first_fp32=0", _F + ",bias=1,act=silu",
+    "b:ffn:D=384,H=1024,L=4173,B=2", "b:ffn:D=384,H=1024,L=4173,B=2,ln_keep_d=0,res=fp32,out=fp32",
+    _FR + ",ln_keep_d=0", _FR + ",ln_presum=0", _FR + ",rsqrt_engine=gpsimd", _FR + ",res=fp32,ln_keep_d=0",
+    _FR + "+ln_sum_on_pe=True", _FR + "+ln_presum_engine='gpsimd'", _FR + "+psum_ring=True",
+    _FR + ",proj=q,first_block=256", "b:front:D=2048,F=256,L=4096,B=1,proj=v,ln_keep_d=0",
+    _C + ",keep_d=0", _C + ",ln1_pe=0", _C + ",ln_sum_pe=1", _C + "+ln_rstd='gpsimd'", _C + "+ln_rstd='gpsimd_s'",
+    _C + "+ln0_affine='alt'", _C + ",res=fp32,out=fp32+x32_load='norms'", _C + ",res=fp32,out=fp32,keep_d=0",
+    _C + "+rms_rstd='gpsimd'", "b:cross:D=2048,N=512,L=4096,B=2,n_hn=1",
+    "fp8:plain+ln_keep_d=False", "fp8:plain+ln_presum=False", "fp8:plain+ln_first_fp32=False",
+    "fp8:x32+ln_keep_d=False", "fp8:center512+x_dma_split=2",
+    "block:tail", "block:tail:last",
+]
+
 CHIP = [
     "b:ffn:D=2048,H=8192,L=4096,B=1",
     "b:ffn:D=2048,H=8192,L=4096,B=1,res=fp32,out=fp32",
@@ -86,15 +106,29 @@ def names(which, root):
         return ["b:" + s for s in ANIMA_BENCH] + ANIMA_CUSTOM
     if which == "chip":
         return list(CHIP)
+    if which == "knobs":
+        return list(KNOBS)
     if which.startswith("suite:"):
         return ["b:" + s for s in suite_problems(which.split(":", 1)[1], root)]
     return [which]
 
 
+def _split_kw(name):
+    """'<이름>+k=v+k=v' -> (이름, {k: v})."""
+    import ast
+    parts = name.split("+")
+    kw = {}
+    for p in parts[1:]:
+        k, v = p.split("=", 1)
+        kw[k] = ast.literal_eval(v)
+    return parts[0], kw
+
+
 def lnc_of(name):
-    if name.startswith("b:"):
+    base, _ = _split_kw(name)
+    if base.startswith("b:"):
         from nkidnn.bench.problem import parse
-        return parse(name[2:]).lnc
+        return parse(base[2:]).lnc
     return 2
 
 
@@ -161,6 +195,8 @@ def _block(cfg):
     parts = cfg.split(":")
     kind = parts[0]
     res = "fp32" if "x32" in parts[1:] else "bf16"
+    if kind == "tail":
+        return _block_tail("last" in parts[1:])
     D, H, B, L, N, dh = 2048, 8192, 1, 4096, 512, 128
     heads = B * D // dh
     rng = np.random.default_rng(7)
@@ -200,12 +236,54 @@ def _block(cfg):
     return dit_block_fused_fp8_fm, args, kw, 2
 
 
+def _block_tail(last):
+    """동결한 block_tail_fm(Anima 크기, B=1). K1이 고친 모듈(attn_proj, cross_half의 _rstd)을 가져다 쓰므로 IR을 본다."""
+    from nkidnn.bench.drivers._common import residual, unit_rows, weight
+    from nkidnn.bench.refs import bf, bf_vals, r16
+    from nkidnn.kernels.attn_proj import (attn_rope_table_fm, attn_tile_qk_weight, attn_tile_v_weight_tm,
+                                          attn_tile_weight)
+    from nkidnn.kernels.block_tail import block_tail_fm
+    from nkidnn.kernels.cross_half import cross_score_bias, cross_tile_weight
+    from nkidnn.kernels.ffn import ffn_tile_weight
+    D, H, B, L, N, dh = 2048, 8192, 1, 4096, 512, 128
+    rng = np.random.default_rng(5)
+    x = residual(rng, B, L, D, "bal", "bf16")
+    o_sa = bf(r16(rng.standard_normal((B * D, L))))
+    _, _, sa_gate = _anima_vectors(rng, B, D)
+    ca = _anima_vectors(rng, B, D)
+    ff = _anima_vectors(rng, B, D)
+    nx = _anima_vectors(rng, B, D)
+    w = {n: weight(rng, D, D) for n in ("sa_wo", "ca_wq", "ca_wo", "nx_wq", "nx_wk", "nx_wv")}
+    w1, w2 = weight(rng, H, D), weight(rng, D, H)
+    cqn, qn, kn = (bf_vals(1.0 + 0.2 * rng.standard_normal(dh)) for _ in range(3))
+    k = r16(unit_rows(rng, (B, D // dh, N, dh), 1.0))
+    v = r16(rng.standard_normal((B, D // dh, N, dh)))
+    k_T = bf(np.ascontiguousarray(k.transpose(0, 1, 3, 2).reshape(B * D, N)))
+    v_t = bf(np.ascontiguousarray(v.transpose(2, 0, 1, 3).reshape(N, B * D)))
+    c_cross = (1.0 / math.sqrt(dh)) * dh * float(np.abs(cqn).max()) * (1 + 2.0 ** -8) ** 2
+    args = [bf(np.ascontiguousarray(x.reshape(B * L, D).T)), o_sa, sa_gate, attn_tile_weight(bf(w["sa_wo"])),
+            *ca, cross_tile_weight(bf(w["ca_wq"])), cqn, cross_tile_weight(bf(w["ca_wo"])), k_T, v_t,
+            cross_score_bias(c_cross), *ff, ffn_tile_weight(bf(w1)), ffn_tile_weight(bf(w2))]
+    kw = dict(head_dim=dh)
+    if not last:
+        ang = rng.uniform(-math.pi, math.pi, size=(L, dh // 2))
+        kw.update(nx_s1p=nx[0], nx_shift=nx[1], nx_wq=attn_tile_qk_weight(bf(w["nx_wq"]), dh),
+                  nx_wk=attn_tile_qk_weight(bf(w["nx_wk"]), dh), nx_wv=attn_tile_v_weight_tm(bf(w["nx_wv"])),
+                  nx_qn=qn, nx_kn=kn,
+                  rope_T=attn_rope_table_fm(np.stack([np.cos(ang), np.sin(ang)]).astype(np.float32)))
+    return block_tail_fm, args, kw, 2
+
+
 def build(name):
     """-> (커널, 위치 인자 목록, 키워드 인자, LNC)."""
-    if name.startswith("b:"):
-        return _bench(name[2:])
-    if name.startswith("fp8:"):
-        return _fp8(name.split(":", 1)[1])
-    if name.startswith("block:"):
-        return _block(name.split(":", 1)[1])
-    raise ValueError(f"unknown case {name!r}")
+    base, extra = _split_kw(name)
+    if base.startswith("b:"):
+        r = _bench(base[2:])
+    elif base.startswith("fp8:"):
+        r = _fp8(base.split(":", 1)[1])
+    elif base.startswith("block:"):
+        r = _block(base.split(":", 1)[1])
+    else:
+        raise ValueError(f"unknown case {name!r}")
+    r[2].update(extra)
+    return r

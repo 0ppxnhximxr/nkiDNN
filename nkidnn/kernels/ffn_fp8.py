@@ -67,8 +67,9 @@ import nki.language as nl
 
 from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
 from nkidnn.kernels.ffn import ACTIVATIONS, F_MOV, LN_CHUNK, P, _cdiv, _dma_kw, _segments, _tok_tiles
+from nkidnn.kernels.norm import KINDS, STAGES, StageNorm
 
-LN_STAGES = ("load", "presum", "s1", "sq", "s2", "rstd", "norm")
+LN_STAGES = STAGES      # ("load", "presum", "s1", "sq", "s2", "rstd", "norm"): 정규화 조각 norm.StageNorm의 단계
 W_CHUNK = 32           # 가중치 DMA 한 번에 싣는 수축 타일 수(fp8에서 partition당 4 KiB). 짝수여야 한다
 FP8_MAX = {"e4m3": 240.0, "e5m2": 57344.0}   # nl.float8_e4m3은 inf/NaN이 있는 옛 형식이라 최대 240
 
@@ -257,8 +258,9 @@ def _gelu_np(z):
 
 
 def ffn_half_fp8_ref(x_T, w1_hi, w2_hi, vec, batch=1, a2_max=240.0, a2_min=None, act="gelu", eps=1e-6,
-                     fmt="e4m3", w1_lo=None, w2_lo=None, n_prot1=0, n_prot2=0, sums=False, prot_mode="both"):
-    """커널과 같은 식의 NumPy 기준 구현. FP8 변환은 ml_dtypes(가까운 짝수 반올림)다.
+                     fmt="e4m3", w1_lo=None, w2_lo=None, n_prot1=0, n_prot2=0, sums=False, prot_mode="both",
+                     x_norm="layer"):
+    """커널과 같은 식의 NumPy 기준 구현. FP8 변환은 ml_dtypes(가까운 짝수 반올림)다. x_norm: "layer" | "rms".
 
     x_T [D, T](bf16이나 fp32), w1_hi [H, D], w2_hi [D, H]: FP8 배열. vec: ffn_fp8_prepare의 "vec"(이름별 벡터).
     -> dict: upd(갱신항 out - x, fp32 [D, T]), out(fp32), 그리고 sums이면 h_sum [B, D], g_sum [B, H].
@@ -278,8 +280,7 @@ def ffn_half_fp8_ref(x_T, w1_hi, w2_hi, vec, batch=1, a2_max=240.0, a2_min=None,
         return v.astype(f8).astype(np.float32)
 
     x64 = x.astype(np.float64)
-    mu = x64.mean(axis=0, keepdims=True)
-    d = x64 - mu
+    d = x64 if x_norm == "rms" else x64 - x64.mean(axis=0, keepdims=True)
     var = (d * d).mean(axis=0, keepdims=True)
     xn = (d / np.sqrt(var + eps)).astype(np.float32)
     h = xn * per_tok(vec["a1_scale"]) + per_tok(vec["a1_bias"])
@@ -450,7 +451,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
                     has_a2_sub=False, has_o2_bias=False, act="gelu", eps=1e-6, fmt="e4m3", n_prot1=0, n_prot2=0,
                     tok_block=None, w_ring=8, w_chunk=W_CHUNK, out_dtype=None, x_dma_split=4, x_dma_spread=8,
                     ln_keep_d=None, ln_presum=True, ln_first_fp32=True, ln_sched=(2, 6, 7, 11), w_dma=None,
-                    lead=0, sums=False, x_dma=None, prot_mode="both", pin_plan=True):
+                    lead=0, sums=False, x_dma=None, prot_mode="both", pin_plan=True, x_norm="layer"):
     """DiT feed-forward 반쪽(FP8 행렬곱). 반환: 갱신된 residual [D, T], x_T와 같은 dtype(bf16).
 
     x_T:   [D, T] HBM bf16 또는 fp32. T = batch * (샘플당 토큰), 샘플마다 토큰이 연속 구간이다. fp32면 잔차를
@@ -481,6 +482,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     ln_sched: 다음 블록 LN 단계의 위치(둘째 행렬곱 출력 타일 16분의 몇): (s1 행렬곱, s2 행렬곱, rstd, 정규화 끝).
              presum은 0..s1, 제곱은 s1..s2, 정규화는 rstd..끝에 고르게 퍼진다.
     out_dtype: None이면 x_T와 같다. float32를 주면 out - x가 갱신항을 bf16 반올림 없이 드러낸다(검증용).
+    x_norm: 잔차 쪽 정규화 "layer" | "rms"(ffn_half_fm과 같다). 정규화 조각은 norm.StageNorm이다.
     pin_plan: 계획 고정(ffn_half_fm과 같다). True면 out_dtype을 줘도 SBUF 계획은 출력이 잔차 dtype일 때의 것이다.
 
     D, H는 128의 배수, T >= 1. LNC=1/2 모두 된다.
@@ -507,6 +509,9 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     assert T % B == 0, "T must be a multiple of the batch size"
     assert tok_block is None or tok_block % P == 0, "tok_block must be a multiple of 128"
     assert act in ACTIVATIONS, f"unsupported activation {act}"
+    assert x_norm in KINDS, f"x_norm must be one of {KINDS}"
+    if x_norm == "rms":
+        ln_keep_d = False
     cols, nv = vec_columns(Dt, Ht, B, has_o1_bias, has_a2_sub, has_o2_bias)
     assert tuple(vecs.shape) == (P, nv), f"vecs must be [128, {nv}] (ffn_fp8_pack_vectors)"
     act_op = ACTIVATIONS[act]
@@ -592,11 +597,10 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
         nisa.memset(dst=h8buf[0:P, G1 + Dt, 0:TB], value=0.0)
     if Ht % 2:
         nisa.memset(dst=g8buf[0:P, G2 + Ht, 0:TB], value=0.0)
-    x_sb = nl.ndarray((P, Dt, TB), dtype=xdt, buffer=nl.sbuf)        # 블록 전체(다음 블록 것을 첫 행렬곱 중에 싣는다)
-    d_sb = nl.ndarray((P, Dt, ln_chunk), dtype=fp32, buffer=nl.sbuf) if ln_keep_d else None
+    # 정규화 조각(norm.StageNorm): x 버퍼는 블록 전체(다음 블록 것을 첫 행렬곱 중에 싣는다), 평균 뺀 값은 LN 덩어리 하나.
+    ln = StageNorm(x_T, D, T, eps, ln_chunk, ln_keep_d, TB, ones, ones32, kind=x_norm)
     w1_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=f8, buffer=nl.sbuf)
     w2_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=f8, buffer=nl.sbuf)
-    inv_d = 1.0 / D
 
     def mov_pair(buf, rows, g_prot, n_reg_pairs):
         """수축 쌍 q의 moving. 정규 쌍은 이웃한 두 행, 보호 쌍 g는 행 g(x_lo)와 행 g_prot+g(x_hi)."""
@@ -618,155 +622,29 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     xlo1 = dict(xlo_pair=xlo_pair(h8buf), n_xlo=G1 // 2) if x_only and G1 else {}
     xlo2 = dict(xlo_pair=xlo_pair(g8buf), n_xlo=G2 // 2) if x_only and G2 else {}
 
-    def col_sum_bcast(dst_psum, parts, csz):
-        """parts: [P, csz] 타일 목록(같은 토큰들의 특징 타일). dst_psum의 128개 행 모두에 열 합을 쓴다."""
-        for k, part in enumerate(parts):
-            nisa.nc_matmul(dst=dst_psum[0:P, 0:csz], stationary=ones[0:P, 0:P], moving=part,
-                           accumulate=(k > 0))
-
-    def fold_hi_lo(acc, csz):
-        """fp32 partition별 부분합을 bf16 hi + lo로 나눈다. 둘의 합은 fp32 값의 상위 약 16비트를 보존한다."""
-        hi = nl.ndarray((P, ln_chunk), dtype=bf16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=hi[0:P, 0:csz], src=acc[0:P, 0:csz])
-        lo = nl.ndarray((P, ln_chunk), dtype=bf16, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=lo[0:P, 0:csz], data1=acc[0:P, 0:csz], data2=hi[0:P, 0:csz], op=nl.subtract)
-        return [hi[0:P, 0:csz], lo[0:P, 0:csz]]
-
-    def mean_sub(k, s1, csz, c0):
-        """특징 타일 k에서 토큰 평균을 뺀 값(fp32)."""
-        if ln_keep_d:
-            d = d_sb[0:P, k, 0:ln_chunk]
-        else:
-            d = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-        nisa.scalar_tensor_tensor(dst=d[0:P, 0:csz], data=s1[0:P, 0:csz], op0=nl.multiply,
-                                  operand0=-inv_d, op1=nl.add, operand1=x_sb[0:P, k, c0:c0 + csz])
-        return d
+    def ln_emit(t0):
+        """정규화 값 xn(특징 타일 k, LN 덩어리 c0)에 변조를 걸어 FP8 h8buf에 쓴다(보호 타일은 hi/lo 둘, 토큰 합은 reduce)."""
+        def emit(k, xn, c0, csz):
+            for off, n, b in _segments(t0 + c0, csz, tok_per_sample):
+                sc, bi = vcol("a1_scale", b, k), vcol("a1_bias", b, k)
+                dst = h8buf[0:P, G1 + k, c0 + off:c0 + off + n]
+                if k < G1:
+                    # 보호 타일: 반올림 전 값 h를 fp32로 만들고 hi = fp8(h), lo = fp8(h - hi)
+                    hf = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
+                    nisa.activation(dst=hf[0:P, 0:n], op=nl.copy, data=xn[0:P, off:off + n], scale=sc,
+                                    bias=bi, **red_kw(h_part, k, h_ent, t0 + c0 + off))
+                    nisa.tensor_copy(dst=dst, src=hf[0:P, 0:n], engine=nisa.engine.vector)
+                    nisa.tensor_tensor(dst=h8buf[0:P, k, c0 + off:c0 + off + n], data1=hf[0:P, 0:n],
+                                       data2=dst, op=nl.subtract)
+                else:
+                    # 범위는 호스트가 보장한다(|xn| <= sqrt(D)). FP8 버퍼에 쓰면 가까운 짝수로 반올림된다.
+                    nisa.activation(dst=dst, op=nl.copy, data=xn[0:P, off:off + n], scale=sc, bias=bi,
+                                    **red_kw(h_part, k, h_ent, t0 + c0 + off))
+        return emit
 
     def ln_steps(t0, tb, fold=False, first=False, n_load=4, dma=None):
-        """블록 [t0, t0+tb)의 LayerNorm과 FP8 변환을 단계별 작은 일로 나눈다(통계는 ffn_half_fm과 같다).
-
-        -> LN 덩어리마다 {단계: [일, ...]}. 단계는 load(x DMA 조각), presum(VectorE 특징 타일 합),
-        s1(열 합 행렬곱), sq(평균 빼기와 제곱), s2(제곱합 행렬곱), rstd, norm(정규화와 FP8 쓰기, 특징 타일마다).
-        같은 단계 안의 일은 서로 독립이 아니어도 되고 프로그램 순서대로 낸다. 덩어리는 차례대로만 쓴다
-        (d_sb를 같이 쓰므로 덩어리 사이에 단계를 섞으면 안 된다).
-        """
-        chunks = []
-        for c0 in range(0, tb, ln_chunk):
-            csz = min(ln_chunk, tb - c0)
-            st = {}
-            S = {k: [] for k in LN_STAGES}
-            ns = max(1, min(n_load, Dt))
-            for g in range(ns):
-                k0, k1 = (Dt * g) // ns, (Dt * (g + 1)) // ns
-
-                def load(k0=k0, k1=k1, c0=c0, csz=csz):
-                    nisa.dma_copy(dst=x_sb[0:P, k0:k1, c0:c0 + csz],
-                                  src=x_T.ap(pattern=[[T, P], [P * T, k1 - k0], [1, csz]],
-                                             offset=k0 * P * T + t0 + c0), **_dma_kw(dma))
-                S["load"].append(load)
-
-            def xk(k, c0=c0, csz=csz):
-                return x_sb[0:P, k, c0:c0 + csz]
-
-            use_fold = fold and Dt > 1
-            if use_fold:
-                # VectorE가 특징 타일을 fp32로 먼저 더하고 bf16 hi + lo 두 조각만 행렬곱한다(통계당 행렬곱 2번).
-                for k in range(1, Dt):
-                    def presum(k=k, csz=csz, st=st, xk=xk):
-                        if k == 1:
-                            st["acc"] = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                            nisa.tensor_tensor(dst=st["acc"][0:P, 0:csz], data1=xk(0), data2=xk(1), op=nl.add)
-                        else:
-                            nisa.tensor_tensor(dst=st["acc"][0:P, 0:csz], data1=st["acc"][0:P, 0:csz],
-                                               data2=xk(k), op=nl.add)
-                        if k == Dt - 1:
-                            st["s1_parts"] = fold_hi_lo(st["acc"], csz)
-                    S["presum"].append(presum)
-
-            def s1_mm(csz=csz, st=st, xk=xk, use_fold=use_fold):
-                s1 = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.psum)
-                if use_fold or not x32:
-                    col_sum_bcast(s1, st["s1_parts"] if use_fold else [xk(k) for k in range(Dt)], csz)
-                else:
-                    # fp32 잔차를 접지 않고 바로 더한다(첫 블록): fp32 행렬곱, stationary는 1 행렬
-                    for k in range(Dt):
-                        nisa.nc_matmul(dst=s1[0:P, 0:csz], stationary=ones32[0:P, 0:P], moving=xk(k),
-                                       accumulate=(k > 0), is_stationary_onezero=True)
-                st["s1"] = s1
-            S["s1"].append(s1_mm)
-
-            for k in range(Dt):
-                def sq(k=k, csz=csz, st=st, c0=c0, use_fold=use_fold):
-                    d = mean_sub(k, st["s1"], csz, c0)
-                    if use_fold:
-                        if k == 0:
-                            st["acc2"] = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                            nisa.activation(dst=st["acc2"][0:P, 0:csz], op=nl.square, data=d[0:P, 0:csz])
-                        else:
-                            t = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                            nisa.activation(dst=t[0:P, 0:csz], op=nl.square, data=d[0:P, 0:csz])
-                            nisa.tensor_tensor(dst=st["acc2"][0:P, 0:csz], data1=st["acc2"][0:P, 0:csz],
-                                               data2=t[0:P, 0:csz], op=nl.add)
-                        if k == Dt - 1:
-                            st["sq_parts"] = fold_hi_lo(st["acc2"], csz)
-                    elif first:
-                        # 첫 블록은 Tensor Engine이 놀고 있으므로 fp32 제곱을 fp32 행렬곱으로 바로 더한다(ffn.py 참고).
-                        if k == 0:
-                            st["s2"] = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.psum)
-                        t = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                        nisa.activation(dst=t[0:P, 0:csz], op=nl.square, data=d[0:P, 0:csz])
-                        nisa.nc_matmul(dst=st["s2"][0:P, 0:csz], stationary=ones32[0:P, 0:P], moving=t[0:P, 0:csz],
-                                       accumulate=(k > 0), is_stationary_onezero=True)
-                    else:
-                        if k == 0:
-                            st["sq_all"] = nl.ndarray((P, Dt, ln_chunk), dtype=bf16, buffer=nl.sbuf)
-                        nisa.activation(dst=st["sq_all"][0:P, k, 0:csz], op=nl.square, data=d[0:P, 0:csz])
-                        if k == Dt - 1:
-                            st["sq_parts"] = [st["sq_all"][0:P, kk, 0:csz] for kk in range(Dt)]
-                S["sq"].append(sq)
-
-            def s2_mm(csz=csz, st=st):
-                if "s2" in st:
-                    return
-                st["s2"] = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.psum)
-                col_sum_bcast(st["s2"], st["sq_parts"], csz)
-            S["s2"].append(s2_mm)
-
-            def rstd_f(csz=csz, st=st):
-                var = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                nisa.tensor_scalar(dst=var[0:P, 0:csz], data=st["s2"][0:P, 0:csz], op0=nl.multiply, operand0=inv_d,
-                                   op1=nl.add, operand1=eps)
-                # ScalarE rsqrt는 오차가 4e4 ULP라 쓰지 않는다. GpSimd rsqrt는 1 ULP.
-                st["rstd"] = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                nisa.tensor_scalar(dst=st["rstd"][0:P, 0:csz], data=var[0:P, 0:csz], op0=nl.rsqrt, operand0=0.0,
-                                   engine=nisa.engine.gpsimd)
-            S["rstd"].append(rstd_f)
-
-            segs = _segments(t0 + c0, csz, tok_per_sample)
-            for k in range(Dt):
-                def norm(k=k, c0=c0, csz=csz, st=st, segs=segs):
-                    d = d_sb[0:P, k, 0:ln_chunk] if ln_keep_d else mean_sub(k, st["s1"], csz, c0)
-                    xn = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=xn[0:P, 0:csz], data1=d[0:P, 0:csz], data2=st["rstd"][0:P, 0:csz],
-                                       op=nl.multiply)
-                    for off, n, b in segs:
-                        sc, bi = vcol("a1_scale", b, k), vcol("a1_bias", b, k)
-                        dst = h8buf[0:P, G1 + k, c0 + off:c0 + off + n]
-                        if k < G1:
-                            # 보호 타일: 반올림 전 값 h를 fp32로 만들고 hi = fp8(h), lo = fp8(h - hi)
-                            hf = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                            nisa.activation(dst=hf[0:P, 0:n], op=nl.copy, data=xn[0:P, off:off + n], scale=sc,
-                                            bias=bi, **red_kw(h_part, k, h_ent, t0 + c0 + off))
-                            nisa.tensor_copy(dst=dst, src=hf[0:P, 0:n], engine=nisa.engine.vector)
-                            nisa.tensor_tensor(dst=h8buf[0:P, k, c0 + off:c0 + off + n], data1=hf[0:P, 0:n],
-                                               data2=dst, op=nl.subtract)
-                        else:
-                            # 범위는 호스트가 보장한다(|xn| <= sqrt(D)). FP8 버퍼에 쓰면 가까운 짝수로 반올림된다.
-                            nisa.activation(dst=dst, op=nl.copy, data=xn[0:P, off:off + n], scale=sc, bias=bi,
-                                            **red_kw(h_part, k, h_ent, t0 + c0 + off))
-                S["norm"].append(norm)
-            chunks.append(S)
-        return chunks
+        """블록 [t0, t0+tb)의 정규화와 FP8 변환을 단계별 작은 일로(norm.StageNorm.steps). LN 덩어리마다 {단계: [일]}."""
+        return ln.steps(t0, tb, ln_emit(t0), fold=fold, first=first, n_load=n_load, dma_kw=_dma_kw(dma))
 
     def run_all(fns):
         for f in fns:
