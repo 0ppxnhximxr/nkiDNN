@@ -345,9 +345,10 @@ class StageNorm:
         return [hi[0:P, 0:csz], lo[0:P, 0:csz]]
 
     def _d(self, k, s1, csz, c0):
-        """특징 타일 k에서 토큰 평균을 뺀 값(fp32). RMSNorm이면 x 타일 그대로."""
+        """특징 타일 k에서 토큰 평균을 뺀 값(fp32). RMSNorm이면 x 타일 그대로([P, csz]: 이 LN 덩어리의 토큰만. x 버퍼는
+        블록 전체라 덩어리 끝을 ln_chunk로 자르면 블록이 512의 배수가 아닐 때 버퍼 밖으로 나간다)."""
         if self.rms:
-            return self.x_sb[0:P, k, c0:c0 + self.c]
+            return self.x_sb[0:P, k, c0:c0 + csz]
         if self.keep_d:
             d = self.d_sb[0:P, k, 0:self.c]
         else:

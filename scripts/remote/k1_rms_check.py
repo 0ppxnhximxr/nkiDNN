@@ -44,6 +44,16 @@ CASES = [
     "cross:D=2048,N=512,L=4224,B=1,res=fp32,out=fp32",
     "fp8:D=3072,H=8192,L=4224",
     "fp8:D=3072,H=8192,L=4224,res=fp32",
+    # 토큰 블록이 512의 배수가 아닌 경우(LN 덩어리 512 + 나머지). 코어당 토큰 800(L=1600, LNC 2)이라 768 블록이 꽉 찬다
+    "fp8:D=512,H=1024,L=1600,tok_block=768",
+    "fp8:D=512,H=1024,L=1600,tok_block=768,res=fp32",
+    "fp8:D=512,H=1024,L=1600,tok_block=384",
+    "ffn:D=512,H=1024,L=1600,B=1,tok_block=384",
+    "ffn:D=512,H=1024,L=1600,B=1,tok_block=384,res=fp32,out=fp32",
+    "front:D=512,L=1600,B=1,tok_block=384",
+    "front:D=512,L=1600,B=1,tok_block=384,res=fp32",
+    "cross:D=512,N=512,L=1600,B=1,tok_block=384",
+    "cross:D=512,N=512,L=1600,B=1,first_block=320",
 ]
 VARIANTS = ("base", "mean", "eps100")
 FP8_TOL = 3e-3
@@ -105,7 +115,7 @@ def bench_case(prob, mode, variants):
 
 
 def fp8_case(spec, mode, variants):
-    """fp8:D=,H=,L=[,res=fp32]  -> ffn_half_fp8_fm(x_norm="rms") 대 ffn_half_fp8_ref(x_norm="rms")."""
+    """fp8:D=,H=,L=[,res=fp32][,tok_block=]  -> ffn_half_fp8_fm(x_norm="rms") 대 ffn_half_fp8_ref(x_norm="rms")."""
     from nkidnn.bench.drivers._common import kernel_residual, mods, residual, s1p, weight
     from nkidnn.bench.refs import bf, r16, r32
     from nkidnn.kernels.ffn_fp8 import ffn_fp8_prepare, ffn_half_fp8_fm, ffn_half_fp8_ref
@@ -125,6 +135,8 @@ def fp8_case(spec, mode, variants):
     recs = []
     for var in variants:
         kw = dict(prep["kw"])
+        if "tok_block" in kv:
+            kw["tok_block"] = int(kv["tok_block"])
         kw["x_norm"] = "layer" if var == "mean" else "rms"
         if var == "eps100":
             kw["eps"] = 100 * EPS
