@@ -16,8 +16,16 @@
    길이별로 추적해 둔 표(measured.ATTENTION2_SBUF: 경로와 key 길이 -> 들어가는 인자)로 고른다.
 3. 들어가는 후보가 없거나 커널이 없는 명세 값이면 그 절반은 컴파일러 경로(기준 구현의 절반을 torch.compile)로
    돌리고 이유를 기록한다(폴백). CPU로 넘기지 않는다. 그 블록은 구간 여럿으로 나뉜다.
-4. 한 커널로 컴파일되지 않는 것으로 알려진 구성(measured.KNOWN_SINGLE_KERNEL_FAILURES)은 블록을 생성기 호출 여럿으로
-   나눈다(폴백, 이유 기록).
+4. 사다리(RUNGS): 절반들을 한 프로그램에 넣으면 이웃 절반의 버퍼가 겹쳐 SBUF 할당이 실패할 수 있다(절반 계획은
+   SBUF를 혼자 쓴다고 보고 세운다). 그래서 칸을 차례로 내려간다:
+     default  기본 계획(블록 하나 = 생성기 호출 하나)
+     relaxed  단계 커널마다 등록한 SBUF를 덜 쓰는 인자(measured.RELAX_PARAMS, 예: cross_half_fm n_hn 1)를 붙인다.
+              블록에 등록된 커널이 없으면 split과 같다(그 칸을 건너뛴다)
+     split    블록을 생성기 호출 둘로(첫 절반, 나머지)
+     stages   단계 커널을 하나씩 따로 부른다(block_gen.run_stages)
+   칸은 rung 인자로 고르고, 없으면 rung_of(명세, PlanInput) 또는 이미 아는 구성의 표(measured.known_rungs: 명세 키와
+   형상으로 찾는다)를 본다. 표에 없으면 default. 컴파일이 SBUF 할당 실패로 멈추면 실행기가 next_rung으로 내려가고
+   기록한다(nkidnn/models/spec_runner.py). default가 아닌 칸은 폴백으로 기록한다(종류 = 칸 이름, 이유).
 5. 장벽: 기본은 분할이 바뀌거나 모르는 경계에만("split", block_gen.split_changes). "all"이면 모든 단계 경계(block.py와
    같다). 컴파일 시점 코어 장벽 검사기(block_gen.barrier_check)가 최종 안전망이다(실행기가 처음 만드는 커널마다).
 
@@ -40,6 +48,18 @@ WINDOW = 59.0                    # attention 빠른 경로 창(attention.choose_
 SELF_KERNEL = "attention2_fm"    # 생성기의 셀프 어텐션 커널
 BACK_DEFAULT_TOK_BLOCK = 1024    # attn_back_fm 기본값
 BACK_FIRST_BLOCK = 512
+RUNGS = ("default", "relaxed", "split", "stages")
+
+
+def next_rung(rung):
+    """사다리의 다음 칸. 마지막 칸이면 None."""
+    i = RUNGS.index(rung)
+    return RUNGS[i + 1] if i + 1 < len(RUNGS) else None
+
+
+def shape_key(spec, inp):
+    """칸 표를 찾는 키: (명세 키, 샘플당 토큰, 배치, lnc, context 길이)."""
+    return (spec.key(), int(inp.tokens), int(inp.batch), int(inp.lnc), int(inp.n_ctx))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,18 +76,20 @@ class PlanInput:
 
 @dataclasses.dataclass(frozen=True)
 class Segment:
-    kind: str                    # "kernel" | "compiler"
+    kind: str                    # "kernel"(생성기 호출 하나) | "stages"(단계 커널을 하나씩) | "compiler"
     halves: tuple                # 원래 명세의 절반 번호
-    spec: object = None          # kernel: 부분 명세(BlockSpec). halves 순서대로
-    plan: object = None          # kernel: BlockPlan
+    spec: object = None          # kernel/stages: 부분 명세(BlockSpec). halves 순서대로
+    plan: object = None          # kernel/stages: BlockPlan
     reason: str = ""             # compiler: 이유
 
 
 @dataclasses.dataclass(frozen=True)
 class BlockSchedule:
     segments: tuple
-    fallbacks: tuple             # ((종류, 절반 번호들, 이유), ...). 종류: "compiler" | "split"
+    fallbacks: tuple             # ((종류, 절반 번호들, 이유), ...). 종류: "compiler" | 칸 이름("relaxed", "split", "stages")
     notes: tuple                 # 폴백이 아닌 기록(크로스 세 커널 등)
+    rung: str = "default"        # 고른 칸(RUNGS)
+    key: tuple = ()              # shape_key(실제로 쓴 명세, 형상): 칸 표의 키
 
     @property
     def single_kernel(self):
@@ -76,12 +98,13 @@ class BlockSchedule:
     def describe(self):
         segs = []
         for s in self.segments:
-            if s.kind == "kernel":
+            if s.kind in ("kernel", "stages"):
                 st = [(st.kernel, dict(st.params)) for st in s.plan.stages]
-                segs.append({"kernel": list(s.halves), "stages": st, "barriers": list(s.plan.barriers)})
+                segs.append({s.kind: list(s.halves), "stages": st, "barriers": list(s.plan.barriers)})
             else:
                 segs.append({"compiler": list(s.halves), "reason": s.reason})
-        return {"segments": segs, "fallbacks": [list(f) for f in self.fallbacks], "notes": list(self.notes)}
+        return {"rung": self.rung, "segments": segs, "fallbacks": [list(f) for f in self.fallbacks],
+                "notes": list(self.notes)}
 
 
 # ---------------------------------------------------------------- 단계별 SBUF 미리 보기
@@ -138,9 +161,12 @@ def _ffn_fits(spec, h, inp, budget):
 # ---------------------------------------------------------------- 계획
 
 def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="split", budget=SBUF_BYTES_TRN2,
-               table=_measured):
+               table=_measured, rung=None, rung_of=None):
     """블록 하나의 일정. self_score_max / cross_score_max: 이 블록의 셀프 / 비융합 크로스 어텐션 상수(None이면 일반
-    경로). 같은 블록 안에 셀프 절반이 여럿이면 같은 상수를 쓴다."""
+    경로). 같은 블록 안에 셀프 절반이 여럿이면 같은 상수를 쓴다. rung: 사다리 칸(None이면 rung_of(명세, inp) ->
+    (칸, 이유) 또는 None, 그다음 table.known_rungs()의 표, 없으면 default)."""
+    if rung is not None and rung not in RUNGS:
+        raise ValueError(f"rung must be one of {RUNGS}, got {rung!r}")
     if type(spec) is not BlockSpec:
         raise TypeError("spec must be BlockSpec")
     if len(spec.halves) > MAX_HALVES:
@@ -192,7 +218,7 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
                 compiler[i] = f"SBUF: {msg} > {budget} B"
     # 측정으로 고른 일정 인자(table.STAGE_PARAMS)는 지금 비어 있다. 생기면 여기서 조건을 보고 params에 넣는다.
 
-    # 커널로 도는 절반의 묶음: 컴파일러 절반에서 끊고, 알려진 한-커널 실패면 그 표의 묶음으로 더 나눈다
+    # 커널로 도는 절반의 묶음: 컴파일러 절반에서 끊는다
     groups, cur = [], []
     for i in range(len(halves)):
         if i in compiler:
@@ -205,14 +231,37 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
     if cur:
         groups.append(tuple(cur))
     eff = dataclasses.replace(spec, halves=tuple(halves))
-    for entry in table.KNOWN_SINGLE_KERNEL_FAILURES:
-        if not compiler and entry["match"](eff, inp, SELF_KERNEL):
-            groups = list(entry["split"](eff))
-            fallbacks.append(("split", tuple(tuple(g) for g in groups),
-                              f"known single-kernel compile failure '{entry['name']}': {entry['error']}"))
-            break
+    key = shape_key(eff, inp)
     for i, why in sorted(compiler.items()):
         fallbacks.append(("compiler", (i,), why))
+
+    # 사다리 칸
+    why = None
+    if rung is None:
+        found = rung_of(eff, inp) if rung_of is not None else None
+        if found is None:
+            found = table.known_rungs().get(key)
+        rung, why = found if found is not None else ("default", None)
+    else:
+        why = "requested"
+    kernel_halves = tuple(i for g in groups if not (g and g[0] == "compiler") for i in g)
+    relax = {}
+    if rung == "relaxed":
+        relax = {k: dict(v) for k, v in table.RELAX_PARAMS.items()
+                 if any(k in half_stages(halves[i]) for i in kernel_halves)}
+        if not relax:
+            notes.append("relaxed: no relaxation registered for this block's stage kernels -> split")
+            rung = "split"
+    if rung == "split":
+        split_groups = []
+        for g in groups:
+            if g and g[0] != "compiler" and len(g) >= 2:
+                split_groups += [g[:1], g[1:]]
+            else:
+                split_groups.append(g)
+        groups = split_groups
+    if rung != "default":
+        fallbacks.append((rung, kernel_halves, why or ""))
 
     segments = []
     for g in groups:
@@ -236,10 +285,13 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
                     notes.append(f"half {i}: {note}")
             for kname, kw in params.get(i, {}).items():
                 pr[(j, kname)] = kw
+            for kname in half_stages(h):
+                if kname in relax:
+                    pr[(j, kname)] = {**pr.get((j, kname), {}), **relax[kname]}
         plan = simple_plan(sub, score_max=sm, barriers=barriers, params=pr, mask_tail=inp.mask_tail)
         check_plan(sub, plan)
-        segments.append(Segment(kind="kernel", halves=tuple(g), spec=sub, plan=plan))
-    return BlockSchedule(segments=tuple(segments), fallbacks=tuple(fallbacks), notes=tuple(notes))
+        segments.append(Segment(kind="stages" if rung == "stages" else "kernel", halves=tuple(g), spec=sub, plan=plan))
+    return BlockSchedule(segments=tuple(segments), fallbacks=tuple(fallbacks), notes=tuple(notes), rung=rung, key=key)
 
 
 def required_barriers(plan):

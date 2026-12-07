@@ -18,7 +18,11 @@
   barrier-check --shape --B --res --cross [--variants gen,gen_all,ref,plan,bar0,bar1,bar01]: 컴파일 시점 코어 장벽
            검사기(block_gen.barrier_check, 컴파일만 하고 코어를 쓰지 않는다. neuronx-cc가 있는 인스턴스). gen·gen_all·
            ref와 계획기 일정의 구간(plan)은 통과해야 하고, 장벽을 뺀 변이(bar<경계>)는 축이 바뀌는 경계를 뺐으면
-           NCC_IXLB034로 걸려야 한다. 변이는 block_gen.py의 장벽 내기 줄만 바꾼 소스 사본으로 하위 프로세스에서 돈다
+           NCC_IXLB034로 걸려야 한다. 변이는 block_gen.py의 장벽 내기 줄만 바꾼 소스 사본으로 하위 프로세스에서 돈다.
+           plan:<칸>은 사다리의 그 칸(예: plan:default --expect-fail default는 알려진 SBUF 할당 실패를 다시 확인한다)
+  compile  --rungs relaxed,split --neff-root <폴더>: (코어 없음) 칸마다 생성기 구간을 컴파일만 해 NEFF를 남긴다
+  rung-time --rungs relaxed,split --neff-root <폴더>: 칸마다 구간 NEFF 시간의 합을 번갈아 잰다(nrtpy device, --perf)
+sim-gate의 stages 변형은 사다리 마지막 칸(block_gen.run_stages: 단계 커널을 하나씩)이다.
 
 시뮬레이터는 코어 사이의 경쟁을 흉내 내지 않는다(장벽을 뺀 변형도 시뮬레이터에서는 같은 바이트가 나왔다). 칩 출력도
 경쟁을 늘 드러내지는 않는다(앞 호출이 HBM에 남긴 값이 가린다: 장벽 하나를 뺀 변이가 L=4096에서는 같은 바이트였고
@@ -246,6 +250,22 @@ def run_seq(inp, spec, mode):
                 dict(act=hf.act, eps=hf.norm_eps, x_norm=hf.norm))
 
 
+def stages_call(inp, spec, mode, plan=None, roles=ROLES):
+    """block_gen.run_stages(사다리의 stages 칸): 단계 커널을 하나씩 부른다(시뮬레이터면 커널마다 nki.simulate)."""
+    from nkidnn.kernels.block_gen import run_stages
+    a = gen_args(inp, spec, roles)
+    x = a.pop("x_T")
+    rope = a.pop("rope_T", None)
+    plan = plan or plan_for(spec, inp, "split", roles)
+    if mode == "sim":
+        return run_stages(x, spec, plan, rope_T=rope, call=lambda k, *p, **kw: nki.simulate(k)(*p, **kw), **a)
+    if mode == "eager":
+        import torch_neuronx  # noqa: F401
+        return _from_torch(run_stages(_to_neuron(x), spec, plan, rope_T=_to_neuron(rope),
+                                      **{k: _to_neuron(v) for k, v in a.items()}))
+    raise ValueError(f"stages_call mode {mode}")
+
+
 def build(args_ns):
     inp = make_inputs(args_ns.shape, args_ns.B, args_ns.res, args_ns.seed)
     spec = make_spec(args_ns.shape, args_ns.res, args_ns.cross, _roles(args_ns))
@@ -417,6 +437,7 @@ def cmd_sim_gate(a):
         for v in ("gen", "gen_all") + (("ref",) if cross == "fused" and lnc > 1 else ()):
             k, args, kw, _ = variant_call(v, inp, spec)
             ys[v] = _sim_out(k, args, kw)
+        ys["stages"] = np.asarray(stages_call(inp, spec, "sim"))     # 사다리 마지막 칸(block_gen.run_stages)
         for v, y in ys.items():
             rec(f"{tag}:{v}_finite", np.isfinite(y.astype(np.float32)).all())
         base = "ref" if "ref" in ys else "seq"
@@ -566,12 +587,14 @@ def _check_one(kern, kwargs):
                 "msg": msg[:500].replace("\n", " | ")}
 
 
-def plan_segments(inp, spec, lnc):
-    """계획기 일정의 커널 구간: [(이름, 커널, 인자, 키워드, 계획)]. 컴파일러 구간은 빠진다."""
+def plan_segments(inp, spec, lnc, rung=None):
+    """계획기 일정(rung: 사다리 칸, None이면 계획기가 고른 칸)의 생성기 구간: [(이름, 커널, 인자, 키워드, 계획)].
+    컴파일러 구간과 stages 구간(단계 커널을 따로 부르므로 생성기 호출이 아니다)은 빠진다."""
     from nkidnn.kernels.block_gen import block_gen_fm
     from nkidnn.spec.planner import PlanInput, plan_block
     D, F, dh, H, L, N = SHAPES[inp["shape"]]
-    sched = plan_block(spec, PlanInput(tokens=L, batch=inp["B"], lnc=lnc, n_ctx=N), inp["c_self"], inp["c_cross"])
+    sched = plan_block(spec, PlanInput(tokens=L, batch=inp["B"], lnc=lnc, n_ctx=N), inp["c_self"], inp["c_cross"],
+                       rung=rung)
     out = []
     for n, seg in enumerate(sched.segments):
         if seg.kind != "kernel":
@@ -599,7 +622,9 @@ def cmd_barrier_check(a):
 
     def emit(row):
         row = {**base, **row}
-        if "expect" in row:
+        if "as_expected_code" in row:
+            row["as_expected"] = row["result"] == "FAILED" and row.pop("as_expected_code")
+        elif "expect" in row:
             row["as_expected"] = (row["result"] == "OK") == (row["expect"] == "OK") and (
                 row["expect"] == "OK" or row.get("code") == "NCC_IXLB034")
         rows.append(row)
@@ -611,12 +636,18 @@ def cmd_barrier_check(a):
             r = _check_one(k, {**args, **kw})
             emit({"variant": v, "barriers": list(plan.barriers) if plan is not None else "all(block.py)",
                   "expect": "OK", **r})
-        elif v == "plan":
-            segs, sched = plan_segments(inp, spec, lnc)
+        elif v == "plan" or v.startswith("plan:"):
+            # plan: 계획기가 고른 칸. plan:<칸>: 그 칸(예: plan:default는 알려진 실패를 다시 확인한다: 기대 --expect-fail)
+            rung = v.split(":", 1)[1] if ":" in v else None
+            segs, sched = plan_segments(inp, spec, lnc, rung)
+            want = "FAILED" if (rung and rung in a.expect_fail.split(",")) else "OK"
             for name, k, args, kw, plan in segs:
                 r = _check_one(k, {**args, **kw})
-                emit({"variant": name, "barriers": list(plan.barriers),
-                      "fallbacks": [list(map(str, f)) for f in sched.fallbacks], "expect": "OK", **r})
+                row = {"variant": f"{v}/{name}", "rung": sched.rung, "barriers": list(plan.barriers),
+                       "fallbacks": [list(map(str, f)) for f in sched.fallbacks], "expect": want, **r}
+                if want == "FAILED":       # 알려진 SBUF 할당 실패: 코드까지 맞아야 한다
+                    row["as_expected_code"] = r.get("code") in ("NCC_EGCA111", "NCC_IBIR229")
+                emit(row)
         elif v.startswith("bar"):
             drop = tuple(int(c) for c in v[3:])
             plan = variant_call("gen", inp, spec)[3]
@@ -649,6 +680,83 @@ def cmd_barrier_check(a):
             for r in rows:
                 f.write(json.dumps(r) + "\n")
     return 0 if not bad else 1
+
+
+# ---------------------------------------------------------------- 사다리 칸끼리 블록 시간(relaxed 대 split 등)
+
+def _rung_segments(a, lnc, rung):
+    ns = argparse.Namespace(shape=a.shape, B=a.B, res=a.res, cross="fused", seed=a.seed)
+    inp, spec = build(ns)
+    inp["shape"] = a.shape
+    segs, sched = plan_segments(inp, spec, lnc, rung)
+    return segs, sched
+
+
+def cmd_compile(a):
+    """(코어 없음) 칸마다 계획기 일정의 생성기 구간을 검사기 없이 컴파일만 해 <neff-root>/<칸>_b<B>_<res>/seg<n>/
+    kernel.neff로 남긴다(rung-time이 nrtpy로 잰다)."""
+    from nkidnn.kernels.block_gen import barrier_check
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
+    ok = True
+    for rung in a.rungs.split(","):
+        segs, sched = _rung_segments(a, lnc, rung)
+        for n, (name, k, args, kw, plan) in enumerate(segs):
+            d = os.path.join(os.path.expanduser(a.neff_root), f"{rung}_b{a.B}_{a.res}", f"seg{n}")
+            t0 = time.time()
+            try:
+                barrier_check(k, {**args, **kw}, artifacts_dir=d, checker=False)
+                r = {"result": "OK"}
+            except RuntimeError as e:
+                r = {"result": "FAILED", "code": getattr(e, "code", None), "msg": str(e)[:300]}
+                ok = False
+            print(json.dumps({"rung": sched.rung, "segment": name, "dir": d, "seconds": round(time.time() - t0, 1),
+                              "plan": repr(plan)[:300], **r}), flush=True)
+    return 0 if ok else 1
+
+
+def cmd_rung_time(a):
+    """칸마다 구간 NEFF들을 같은 입력으로 잰다(nrtpy device). 칸의 블록 시간 = 구간 평균 시간의 합(구간 사이의 호출
+    전환 비용은 빠진다: 호출당 약 30 µs, CLAUDE.md "배치 1 통과의 시간 구성"). 라운드마다 칸 순서를 바꿔 번갈아 잰다."""
+    from nrtpy import NrtpyModel, NrtpyTensor
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
+    rungs = a.rungs.split(",")
+    models = {}
+    for rung in rungs:
+        segs, sched = _rung_segments(a, lnc, rung)
+        lst = []
+        for n, (name, k, args, kw, plan) in enumerate(segs):
+            path = os.path.join(os.path.expanduser(a.neff_root), f"{rung}_b{a.B}_{a.res}", f"seg{n}", "kernel.neff")
+            m = NrtpyModel.load_from_neff(path)
+            feed = {t: NrtpyTensor.from_numpy(np.ascontiguousarray(args[t]), name=t) for t in m.input_tensors_info}
+            lst.append((name, m, feed))
+        models[rung] = lst
+    rows = {r: [] for r in rungs}
+    summ = {"condition": {"shape": a.shape, "B": a.B, "res": a.res, "rounds": a.rounds, "iters": a.iters,
+                          "cores": os.environ.get("NEURON_RT_VISIBLE_CORES"), "thermal_before": _thermal()}}
+    for rd in range(a.rounds):
+        for rung in (rungs if rd % 2 == 0 else rungs[::-1]):
+            segs = []
+            for name, m, feed in models[rung]:
+                st = m.benchmark(inputs=feed, warmup_iter=a.warmup, benchmark_iter=a.iters, mode="device")
+                segs.append({"segment": name, "mean_ms": round(st.mean_ms, 4), "min_ms": round(st.min_ms, 4)})
+            tot = round(sum(s["mean_ms"] for s in segs), 4)
+            rows[rung].append({"round": rd, "block_ms": tot, "segments": segs})
+            print(json.dumps({"round": rd, "rung": rung, "block_ms": tot}), flush=True)
+    for rung in rungs:
+        v = sorted(x["block_ms"] for x in rows[rung])
+        summ[rung] = {"median_block_ms": v[len(v) // 2], "min_block_ms": v[0], "segments": len(models[rung]),
+                      "rounds": rows[rung]}
+    if len(rungs) == 2:
+        a0, b0 = summ[rungs[0]]["median_block_ms"], summ[rungs[1]]["median_block_ms"]
+        summ[f"diff_pct_{rungs[1]}_vs_{rungs[0]}"] = round(100 * (b0 - a0) / a0, 3)
+    summ["thermal_after"] = _thermal()
+    print(json.dumps({k: (v if not isinstance(v, dict) or "rounds" not in v else
+                          {kk: vv for kk, vv in v.items() if kk != "rounds"}) for k, v in summ.items()}, indent=1))
+    if a.out:
+        os.makedirs(os.path.dirname(os.path.abspath(os.path.expanduser(a.out))), exist_ok=True)
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(summ, f, indent=1)
+    return 0
 
 
 def _thermal():
@@ -706,6 +814,25 @@ def main():
     b.add_argument("--variants", default="gen,gen_all,ref,plan,bar0,bar1,bar01",
                    help="gen, gen_all, ref, plan(계획기 일정의 구간마다), bar<경계 번호들>(장벽을 뺀 변이, 예: bar0, bar01)")
     b.add_argument("--out", default=None, help="결과 JSON 줄을 덧붙일 파일")
+    b.add_argument("--expect-fail", default="", help="plan:<칸>에서 SBUF 할당 실패를 기대하는 칸들(예: default)")
+    cp = sub.add_parser("compile")
+    cp.add_argument("--shape", choices=sorted(SHAPES), default="anima")
+    cp.add_argument("--B", type=int, default=2)
+    cp.add_argument("--res", choices=["bf16", "fp32"], default="bf16")
+    cp.add_argument("--seed", type=int, default=0)
+    cp.add_argument("--rungs", default="relaxed,split")
+    cp.add_argument("--neff-root", required=True)
+    rt = sub.add_parser("rung-time")
+    rt.add_argument("--shape", choices=sorted(SHAPES), default="anima")
+    rt.add_argument("--B", type=int, default=2)
+    rt.add_argument("--res", choices=["bf16", "fp32"], default="bf16")
+    rt.add_argument("--seed", type=int, default=0)
+    rt.add_argument("--rungs", default="relaxed,split")
+    rt.add_argument("--neff-root", required=True)
+    rt.add_argument("--rounds", type=int, default=6)
+    rt.add_argument("--iters", type=int, default=20)
+    rt.add_argument("--warmup", type=int, default=5)
+    rt.add_argument("--out", default=None)
     a = p.parse_args()
     if a.cmd == "run":
         if not a.out:
@@ -717,6 +844,10 @@ def main():
         return cmd_sim_gate(a)
     if a.cmd == "barrier-check":
         return cmd_barrier_check(a)
+    if a.cmd == "compile":
+        return cmd_compile(a)
+    if a.cmd == "rung-time":
+        return cmd_rung_time(a)
     return cmd_time(a)
 
 

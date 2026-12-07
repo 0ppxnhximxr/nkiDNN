@@ -3,40 +3,51 @@
 로컬 결과 파일에 기대지 않는다. 측정이 바뀌면 이 파일을 고친다(출처와 날짜를 같이).
 """
 
-# ---------------------------------------------------------------- 한 커널로 컴파일되지 않는 것으로 알려진 구성
+# ---------------------------------------------------------------- 계획 사다리(planner.RUNGS)
 #
-# 계획기는 여기에 맞는 블록을 생성기 호출 여럿으로 나누고(split) 폴백으로 기록한다. 원인이 고쳐지면 지운다.
-# 항목: name, match(spec, inp, self_kernel) -> bool, split(spec) -> 절반 번호 묶음들, error, source
+# 계획기는 블록마다 사다리의 칸을 고른다: default(기본 계획) -> relaxed(절반 단계마다 등록한 "SBUF를 덜 쓰는 계획"
+# 인자) -> split(블록을 생성기 호출 둘로) -> stages(단계 커널을 하나씩 따로). 컴파일이 SBUF 할당 실패(NCC_EGCA111,
+# NCC_IBIR229)로 멈추면 실행기가 다음 칸으로 내려가고 고른 칸과 이유를 기록한다. 아래 표는 이미 아는 구성이라
+# 실패하는 컴파일을 다시 하지 않고 바로 그 칸으로 간다.
+
+# relaxed 칸: 단계 커널마다 SBUF를 덜 쓰는 일정 인자. 블록에 그 커널이 있으면 붙인다. 커널 종류마다 등록한다
+# (ffn_glu_fm은 K3가 main에 오른 뒤). 출처는 RELAX_SOURCE.
+RELAX_PARAMS = {
+    "cross_half_fm": {"n_hn": 1},
+}
+RELAX_SOURCE = {
+    "cross_half_fm": (
+        "2026-12-08 K2(a2 블록 NCC_EGCA111 원인): cross_half_fm은 SBUF를 혼자 쓴다고 보고 예산의 97~99%까지 계획한다"
+        "(호스트 계획 210,192 B / 212,984 B). 절반 여럿을 한 프로그램에 넣으면 스케줄러가 옮긴 이웃 절반의 버퍼가 겹쳐 "
+        "할당이 실패한다. n_hn 1이면 Anima a2 블록이 배치 2 bf16과 토큰 4160 배치 1 bf16에서 컴파일되고 칩 출력이 "
+        "fm 블록과 상대 L2 1.4e-5~1.7e-5(scripts/remote/a2_block_compile.py, K2 워크트리)"),
+}
 
 
-def _anima_width_a2_bf16(spec, inp, self_kernel):
-    """Anima 폭(D 2048, 셀프 head 16·dh 128), attention2_fm, bf16 잔차, 그리고 배치 2 이상이거나 샘플 토큰 수가
-    두 코어에 고르게 나뉘지 않는(B*L이 128의 배수가 아닌) 경우."""
-    if spec.dim != 2048 or spec.residual != "bf16" or self_kernel != "attention2_fm":
-        return False
-    if len(spec.halves) < 3:
-        return False                     # 절반 둘씩은 모두 컴파일됐다(아래 source)
-    uneven = (inp.batch * inp.tokens) % 128 != 0
-    return inp.batch >= 2 or uneven
+def _anima_key(residual):
+    from nkidnn.models.specs.anima import anima_block   # torch 없이 import된다
+    return anima_block(residual).key()
 
 
-def _split_first_half(spec):
-    """첫 절반(셀프 어텐션)만 따로, 나머지를 함께."""
-    return ((0,), tuple(range(1, len(spec.halves))))
+def known_rungs():
+    """이미 아는 구성의 칸: {(명세 키, 샘플당 토큰, 배치, lnc, context 길이): (칸, 이유)}. 명세 키는 계획기가 실제로
+    쓰는 명세(크로스 융합 여부를 정한 뒤)의 BlockSpec.key()다."""
+    a16 = _anima_key("bf16")
+    fail = ("default fails: NCC_EGCA111 (2026-12-07 L-T2 nki.execute; 2026-12-08 K2 원인 규명: cross_half_fm이 "
+            "SBUF 97~99%를 계획해 이웃 절반 버퍼와 겹친다)")
+    return {
+        (a16, 4096, 2, 2, 512): (KNOWN_B2_RUNG, fail + "; " + KNOWN_B2_WHY),
+        (a16, 4160, 1, 2, 512): ("relaxed", fail + "; relaxed(n_hn 1) compiles (K2). split 대비 시간은 재지 않았다"),
+    }
 
 
-KNOWN_SINGLE_KERNEL_FAILURES = (
-    dict(
-        name="a2_bf16_anima_width",
-        match=_anima_width_a2_bf16,
-        split=_split_first_half,
-        error="neuronx-cc NCC_EGCA111 (SBUF allocation failed, 'Spilling is disabled for kernels')",
-        source=("2026-12-07 L-T2, Trn2 nki.execute, LNC 2: dit_block_fused_fm(attn='a2')와 block_gen_fm 둘 다 "
-                "Anima 배치 2 bf16(L 4096)과 배치 1 bf16(L 4160)에서 실패. K1 이전 main 소스에서도 같은 memloc. "
-                "attn='fm'은 배치 2 bf16에서 컴파일된다. 생성기로 절반 둘씩(셀프, 크로스+FFN, 셀프+크로스, 셀프+FFN)은 "
-                "배치 2 bf16에서 모두 컴파일된다. fp32 잔차는 배치 2·L 4160에서 컴파일된다. 원인 규명은 K2 트랙(attention2)"),
-    ),
-)
+# 배치 2 bf16 Anima a2 블록의 칸: relaxed(n_hn 1, 커널 하나)와 split(호출 둘)의 블록 시간을 --perf 한 번에 번갈아 재서
+# 빠른 쪽(scripts/remote/spec_block_check.py compile + rung-time).
+KNOWN_B2_RUNG = "split"
+KNOWN_B2_WHY = (
+    "2026-12-08 L, Trn2 논리 코어 2, nrtpy device, --perf, 8라운드 x 20회 번갈아: relaxed 8.802 ms(커널 하나), "
+    "split 8.725 ms(셀프 절반 3.900 + 크로스·FFN 4.825). split이 0.87% 빠르다. split의 값은 두 NEFF 시간의 합이라 "
+    "호출 전환 비용(호출당 약 0.03 ms, 블록의 0.3%)이 빠져 있다. 그것을 더해도 split이 빠르다")
 
 
 # ---------------------------------------------------------------- attention2_fm의 SBUF(호스트 미리 보기가 없다)

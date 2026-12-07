@@ -352,69 +352,132 @@ def block_gen_fm(x_T, spec, plan, rope_T=None,
             raise ValueError(f"block_gen_fm: no core barrier after stages {missing}, where the split changes "
                              f"(T={T}, {n_cores} cores)")
     barriers = plan.barriers if n_cores > 1 else ()
-    x = x_T
-    q = k = v = o = None
+    st_ = {"x": x_T, "q": None, "k": None, "v": None, "o": None}
     for si, st in enumerate(plan.stages):
-        h = spec.halves[st.half]
-        s = slots[st.half]
-        kw = dict(st.params)
-        if st.kernel == "attn_front_fm":
-            qn = s["qn"] if h.qk_norm == "rms" else None
-            kn = s["kn"] if h.qk_norm == "rms" else None
-            if h.kind == "self":
-                rope = rope_T if h.rope == "split_half" else None
-                q, k, v = attn_front_fm(x, s["s1p"], s["shift"], s["wq"], s["wk"], s["wv"], qn, kn, rope,
-                                        head_dim=h.head_dim, eps=h.norm_eps, norm_eps=h.qk_norm_eps,
-                                        x_norm=h.norm, **kw)
-                outs = (q, k, v)
-            else:
-                assert h.rope == "none", "cross attention with RoPE is not supported"
-                q = _one(attn_front_fm(x, s["s1p"], s["shift"], wq_t=s["wq"], q_norm_w=qn, head_dim=h.head_dim,
-                                       eps=h.norm_eps, norm_eps=h.qk_norm_eps, x_norm=h.norm, **kw))
-                k, v = s["kT"], s["v"]
-                outs = (q,)
-        elif st.kernel == "attention2_fm":
-            if h.softmax_scale is not None:
-                kw["softmax_scale"] = h.softmax_scale
-            B = s["s1p"].shape[0]
-            o = attention2_fm(q, k, v, B * h.heads, **kw)
-            outs = (o,)
-        elif st.kernel == "attn_back_fm":
-            x = attn_back_fm(x, o, s["gate"], s["wo"], **kw)
-            outs = (x,)
-        elif st.kernel == "cross_half_fm":
-            qn = s["qn"] if h.qk_norm == "rms" else None
-            assert qn is not None, "cross_half_fm needs the q RMSNorm weight (qk_norm='rms')"
-            if h.softmax_scale is not None:
-                kw["softmax_scale"] = h.softmax_scale
-            x = cross_half_fm(x, s["s1p"], s["shift"], s["gate"], s["wq"], qn, s["wo"], s["kT"], s["v"], s["cb"],
-                              head_dim=h.head_dim, eps=h.norm_eps, norm_eps=h.qk_norm_eps, x_norm=h.norm, **kw)
-            outs = (x,)
-        elif st.kernel == "ffn_half_fm":
-            x = ffn_half_fm(x, s["s1p"], s["shift"], s["gate"], s["w1"], s["w2"], act=h.act, eps=h.norm_eps,
-                            x_norm=h.norm, **kw)
-            outs = (x,)
-        else:
-            raise NotImplementedError(f"block_gen_fm: stage kernel {st.kernel}")
+        outs = _stage(st, spec.halves[st.half], slots[st.half], rope_T, st_, None)
         if si in barriers:
             for t in outs:
                 lnc.core_barrier(t, (0, 1))
+    x = st_["x"]
     assert x.dtype == want, f"block output dtype {x.dtype} does not match spec.residual={spec.residual!r}"
+    return x
+
+
+def _stage(st, h, s, rope_T, cur, call):
+    """단계 하나를 부른다(생성기 안에서는 인라인, run_stages에서는 커널 호출 하나). cur: 단계 사이 값 x, q, k, v, o
+    (고쳐 쓴다). call: None이면 커널을 바로 부르고, 아니면 call(커널, *인자, **키워드)(시뮬레이터 등). -> 출력 텐서들."""
+    def k_(kern, *a, **kw):
+        return kern(*a, **kw) if call is None else call(kern, *a, **kw)
+
+    kw = dict(st.params)
+    x = cur["x"]
+    if st.kernel == "attn_front_fm":
+        qn = s["qn"] if h.qk_norm == "rms" else None
+        kn = s["kn"] if h.qk_norm == "rms" else None
+        if h.kind == "self":
+            rope = rope_T if h.rope == "split_half" else None
+            q, k, v = k_(attn_front_fm, x, s["s1p"], s["shift"], s["wq"], s["wk"], s["wv"], qn, kn, rope,
+                         head_dim=h.head_dim, eps=h.norm_eps, norm_eps=h.qk_norm_eps, x_norm=h.norm, **kw)
+            cur.update(q=q, k=k, v=v)
+            return (q, k, v)
+        assert h.rope == "none", "cross attention with RoPE is not supported"
+        q = _one(k_(attn_front_fm, x, s["s1p"], s["shift"], wq_t=s["wq"], q_norm_w=qn, head_dim=h.head_dim,
+                    eps=h.norm_eps, norm_eps=h.qk_norm_eps, x_norm=h.norm, **kw))
+        cur.update(q=q, k=s["kT"], v=s["v"])
+        return (q,)
+    if st.kernel == "attention2_fm":
+        if h.softmax_scale is not None:
+            kw["softmax_scale"] = h.softmax_scale
+        B = s["s1p"].shape[0]
+        o = k_(attention2_fm, cur["q"], cur["k"], cur["v"], B * h.heads, **kw)
+        cur["o"] = o
+        return (o,)
+    if st.kernel == "attn_back_fm":
+        x = k_(attn_back_fm, x, cur["o"], s["gate"], s["wo"], **kw)
+    elif st.kernel == "cross_half_fm":
+        qn = s["qn"] if h.qk_norm == "rms" else None
+        assert qn is not None, "cross_half_fm needs the q RMSNorm weight (qk_norm='rms')"
+        if h.softmax_scale is not None:
+            kw["softmax_scale"] = h.softmax_scale
+        x = k_(cross_half_fm, x, s["s1p"], s["shift"], s["gate"], s["wq"], qn, s["wo"], s["kT"], s["v"], s["cb"],
+               head_dim=h.head_dim, eps=h.norm_eps, norm_eps=h.qk_norm_eps, x_norm=h.norm, **kw)
+    elif st.kernel == "ffn_half_fm":
+        x = k_(ffn_half_fm, x, s["s1p"], s["shift"], s["gate"], s["w1"], s["w2"], act=h.act, eps=h.norm_eps,
+               x_norm=h.norm, **kw)
+    else:
+        raise NotImplementedError(f"block_gen_fm: stage kernel {st.kernel}")
+    cur["x"] = x
+    return (x,)
+
+
+def run_stages(x_T, spec, plan, rope_T=None, call=None, **slots_kw):
+    """계획 사다리의 마지막 칸: 블록의 단계 커널을 하나씩 따로 부른다(커널마다 NEFF 하나, 장벽 없음: 호출 사이에서
+    실행이 끝난다). 인자는 block_gen_fm과 같다(h<i>_<자리>). 호스트에서 부르는 보통 파이썬 함수다(torch 텐서면
+    TorchNeuron 경로, call=lambda k, *a, **kw: nki.simulate(k)(*a, **kw)면 시뮬레이터)."""
+    check_plan(spec, plan)
+    for h in spec.halves:
+        why = _unsupported(h)
+        if why is not None:
+            raise NotImplementedError(f"run_stages: {why} is not supported yet")
+    if int(x_T.shape[0]) != spec.dim:
+        raise ValueError(f"x_T has {x_T.shape[0]} features, spec.dim = {spec.dim}")
+    want = "float32" if spec.residual == "fp32" else "bfloat16"
+    if not str(x_T.dtype).endswith(want):
+        raise ValueError(f"x_T dtype {x_T.dtype} does not match spec.residual={spec.residual!r}")
+    bad = [k for k in slots_kw if not (k[:1] == "h" and k[1:2].isdigit() and k[2:3] == "_" and k[3:] in SLOT_NAMES)]
+    if bad:
+        raise TypeError(f"run_stages: unknown arguments {bad}")
+    slots = [{n: slots_kw.get(f"h{i}_{n}") for n in SLOT_NAMES} for i in range(MAX_HALVES)]
+    check_slots(spec, {(i, n) for i in range(MAX_HALVES) for n in SLOT_NAMES if slots[i][n] is not None},
+                rope_T is not None)
+    check_shapes(spec, tuple(int(n) for n in x_T.shape),
+                 {i: {n: tuple(int(m) for m in slots[i][n].shape) for n in half_slots(h)}
+                  for i, h in enumerate(spec.halves)},
+                 tuple(int(n) for n in rope_T.shape) if rope_T is not None else None)
+    cur = {"x": x_T, "q": None, "k": None, "v": None, "o": None}
+    for st in plan.stages:
+        _stage(st, spec.halves[st.half], slots[st.half], rope_T, cur, call)
+    x = cur["x"]
+    if not str(x.dtype).endswith(want):
+        raise RuntimeError(f"block output dtype {x.dtype} does not match spec.residual={spec.residual!r}")
     return x
 
 
 # ---------------------------------------------------------------- 컴파일 시점 코어 장벽 검사(neuronx-cc가 있는 곳)
 
-def barrier_check(kernel, kwargs, artifacts_dir=None):
+class KernelCompileError(RuntimeError):
+    """커널 컴파일 실패. code: 컴파일러 오류 코드(NCC_...) 또는 None."""
+
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
+BARRIER_RACE_CODE = "NCC_IXLB034"                  # 코어 장벽 검사기가 찾은 경쟁
+SBUF_FAILURE_CODES = ("NCC_EGCA111", "NCC_IBIR229")   # SBUF 할당 실패(계획 사다리가 다음 칸으로 내려가는 실패)
+
+
+def compile_code(msg):
+    """컴파일러 메시지에서 오류 코드(NCC_xxxx000)를 찾는다. 없으면 None."""
+    import re
+    m = re.search(r"NCC_[A-Z]{4}\d{3}", str(msg))
+    return m.group(0) if m else None
+
+
+def barrier_check(kernel, kwargs, artifacts_dir=None, checker=True):
     """kernel(**kwargs)를 LNC 코어 장벽 검사기(kernel.enable_core_barrier_checker())를 켜고 컴파일만 한다. 코어를
     쓰지 않는다(neuronx-cc가 있어야 한다: 인스턴스). 검사기는 두 물리 코어의 메모리 접근 쌍을 모두 비교해, 한 코어가
-    쓴 곳을 다른 코어가 장벽 없이 읽거나 쓰면 NCC_IXLB034로 컴파일을 멈춘다. 그때 RuntimeError(컴파일러 메시지 포함).
+    쓴 곳을 다른 코어가 장벽 없이 읽거나 쓰면 NCC_IXLB034로 컴파일을 멈춘다. 컴파일이 실패하면(검사기든 SBUF 할당
+    NCC_EGCA111 등이든) KernelCompileError(code, 컴파일러 메시지 포함). 이 컴파일은 실제 컴파일과 같은 단계를 거치므로
+    SBUF가 넘치는 구성도 여기서 드러난다(계획 사다리가 코어 없이 다음 칸을 고르는 데 쓴다).
 
     kwargs의 텐서(torch 또는 numpy)는 모양과 dtype만 쓴다(0으로 채운 numpy 배열로 바꾼다). 출력 대조와 달리 경쟁이
     실제로 일어났는지와 무관하게 잡는다(칩 출력으로는 앞 호출이 HBM에 남긴 값이 경쟁을 가렸다).
+    checker=False면 검사기 없이 컴파일만 한다(artifacts_dir에 kernel.neff를 남겨 시간을 잴 때).
     nki 0.8.0의 내부 함수를 쓴다(공개 API에 "검사기를 켜고 컴파일만"이 없다). 버전을 올리면 다시 확인한다.
     """
     import dataclasses
+    import os
     import shutil
     import sys
     import tempfile
@@ -435,8 +498,11 @@ def barrier_check(kernel, kwargs, artifacts_dir=None):
 
     allkw = {k: zeros(v) for k, v in kwargs.items()}
     kern, frontend = _resolve_framework_and_get_kernel_frontend(kernel, sys._getframe(0), **allkw)
-    kern = kern.enable_core_barrier_checker()
+    if checker:
+        kern = kern.enable_core_barrier_checker()
     inputs = kern._bind_args((), allkw)
+    if artifacts_dir:
+        os.makedirs(artifacts_dir, exist_ok=True)
     tmp = artifacts_dir or tempfile.mkdtemp(prefix="nkidnn_barrier_check_")
     try:
         opts = kern._compile_opts()
@@ -446,9 +512,11 @@ def barrier_check(kernel, kwargs, artifacts_dir=None):
             _compile_bir_to_neff(nir, opts, _tensor_inputs(inputs))
         except Exception as e:  # noqa: BLE001
             msg = str(e)
-            i = msg.find("NCC_")
-            raise RuntimeError("core barrier check failed: " + (msg[max(0, i - 20):i + 600] if i >= 0 else msg[-800:])) \
-                from e
+            code = compile_code(msg)
+            i = msg.find(code) if code else -1
+            what = "core barrier check failed" if code == BARRIER_RACE_CODE else "kernel compile failed"
+            raise KernelCompileError(f"{what} ({code}): " + (msg[max(0, i - 20):i + 600] if i >= 0 else msg[-800:]),
+                                     code) from e
     finally:
         if artifacts_dir is None:
             shutil.rmtree(tmp, ignore_errors=True)

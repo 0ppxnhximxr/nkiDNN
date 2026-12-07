@@ -105,16 +105,38 @@ def cmd_rules(a):
             out[tag] = s.describe()
         s_all = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 27.7, 16.6, barriers="all")
         ck(f"anima_{res}:barriers_all", s_all.segments[0].plan.barriers == (0, 1, 2, 3))
-    # ---- 알려진 한-커널 실패: bf16 배치 2, 고르게 안 나뉘는 토큰 수 -> 나눔(폴백 기록). fp32는 나누지 않는다
-    for res, B, L, want_split in (("bf16", 2, 4096, True), ("bf16", 1, 4160, True), ("bf16", 1, 3952, True),
-                                  ("fp32", 2, 4096, False), ("fp32", 1, 4160, False), ("bf16", 1, 9216, False)):
+    # ---- 사다리: 이미 아는 구성은 표의 칸으로 바로(폴백 기록), 모르는 구성은 default
+    from nkidnn.spec import measured
+    from nkidnn.spec.planner import RUNGS, next_rung, shape_key
+    for res, B, L, want in (("bf16", 2, 4096, measured.KNOWN_B2_RUNG), ("bf16", 1, 4160, "relaxed"),
+                            ("bf16", 1, 3952, "default"), ("fp32", 2, 4096, "default"), ("fp32", 1, 4160, "default"),
+                            ("bf16", 1, 9216, "default"), ("bf16", 1, 4096, "default")):
         s = plan_block(anima_block(res), PlanInput(tokens=L, batch=B, n_ctx=512), 27.7, 16.6)
-        split = any(f[0] == "split" for f in s.fallbacks)
-        ck(f"anima_{res}_B{B}_L{L}:split=={want_split}", split == want_split and
-           (len(s.segments) == (2 if want_split else 1)), json.dumps(s.describe()["fallbacks"])[:300])
-        if want_split:
-            ck(f"anima_{res}_B{B}_L{L}:segments", [seg.halves for seg in s.segments] == [(0,), (1, 2)] and
-               all(seg.kind == "kernel" for seg in s.segments))
+        ck(f"anima_{res}_B{B}_L{L}:rung=={want}", s.rung == want and (s.rung == "default") == (not s.fallbacks),
+           json.dumps(s.describe())[:300])
+    # 칸마다 모양: relaxed는 커널 하나에 크로스 n_hn 1, split은 (0,), (1, 2), stages는 단계 커널 따로
+    spec = anima_block("bf16")
+    inp = PlanInput(tokens=4096, batch=2, n_ctx=512)
+    by = {r: plan_block(spec, inp, 27.7, 16.6, rung=r) for r in RUNGS}
+    st = {x.kernel: dict(x.params) for x in by["relaxed"].segments[0].plan.stages}
+    ck("ladder:relaxed", by["relaxed"].single_kernel and st["cross_half_fm"] == measured.RELAX_PARAMS["cross_half_fm"]
+       and all(dict(p) == ({"score_max": 27.7} if k == "attention2_fm" else {}) for k, p in st.items()
+               if k != "cross_half_fm"), str(st))
+    ck("ladder:split", [(g.kind, g.halves) for g in by["split"].segments] == [("kernel", (0,)), ("kernel", (1, 2))]
+       and not any("n_hn" in dict(x.params) for g in by["split"].segments for x in g.plan.stages))
+    ck("ladder:stages", [(g.kind, g.halves) for g in by["stages"].segments] == [("stages", (0, 1, 2))])
+    ck("ladder:default", by["default"].single_kernel and not by["default"].fallbacks)
+    ck("ladder:order", [next_rung(r) for r in RUNGS] == ["relaxed", "split", "stages", None])
+    ck("ladder:fallback_records", all(by[r].fallbacks and by[r].fallbacks[0][0] == r for r in RUNGS[1:]))
+    # 등록된 완화 인자가 없는 블록(크로스 절반 없음)의 relaxed는 split으로 건너뛴다
+    sa_ff = dataclasses.replace(spec, halves=(spec.halves[0], spec.halves[2]))
+    s = plan_block(sa_ff, PlanInput(tokens=4096, batch=1), 27.7, None, rung="relaxed")
+    ck("ladder:relaxed_without_registration_is_split", s.rung == "split" and len(s.segments) == 2, str(s.notes))
+    # rung_of(실행기가 내려간 칸)가 표보다 먼저다
+    s = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 27.7, 16.6,
+                   rung_of=lambda sp, ip: ("split", "test") if shape_key(sp, ip) else None)
+    ck("ladder:rung_of_first", s.rung == "split" and s.fallbacks[0][2] == "test")
+    ck("ladder:table_key_is_spec_and_shape", by["default"].key == (spec.key(), 4096, 2, 2, 512))
     # ---- 긴 context: 크로스 세 커널(폴백 아님), KernelDiT의 규칙과 같다
     inp = PlanInput(tokens=4096, batch=4, n_ctx=640)
     s = plan_block(anima_block("fp32"), inp, 27.7, 16.6)
