@@ -7,6 +7,7 @@
   stats/hardware/power/utilization_raw   die별 util_bips
   neuron_core<n>/stats/hardware/ham_throttle/throttle      물리 코어별 스로틀 값(x/255)
   neuron_core<n>/stats/hardware/tensor_engine/pe_cntrs     물리 코어별 행렬곱 활동 카운터
+  stats/hardware/temperature             온도 센서 값 두 개
 torch나 Neuron 런타임을 쓰지 않으므로 코어를 잡지 않는다.
 """
 
@@ -51,6 +52,8 @@ def main():
                 vals = [[int(v) for v in line.split(",")] for line in lines if line.count(",") == 3]
                 mm.append(sum(v[1] for v in vals))
                 idle.append(sum(v[3] for v in vals))
+            temp = read(f"{BASE}/stats/hardware/temperature").split()
+            row["temp_c"] = [int(v) for v in temp if v.lstrip("-").isdigit()]   # 칩의 온도 센서 값(섭씨로 읽힌다)
             row["throttle"] = thr      # 코어별 [entries, mean, max, min]
             row["mm_active"] = mm      # 코어별 누적 카운터(행 그룹 합)
             row["idle"] = idle

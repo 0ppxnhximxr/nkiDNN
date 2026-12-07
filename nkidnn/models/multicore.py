@@ -11,11 +11,51 @@ neuron:0, neuron:1 을 쓴다.
 
 장치마다 스레드를 하나씩 둔다. 호출을 한 스레드에서 차례로 내면 앞 호출이 일부 구간에서
 막혀 겹치지 않는다(측정: 차례로 164.5 ms, 스레드별 142.7 ms, 통과 하나 141.6 ms).
+
+처음 보는 shape의 호출은 장치별로 차례대로 돌린다. TorchNeuron은 NKI 커널과 연산을 프로세스에서
+처음 부를 때 torch.fx 추적을 하는데, 그 추적이 전역 상태를 써서 두 스레드가 동시에 하면
+"CURRENT_PATCHER is None in finally block"으로 죽는다(재부팅 뒤 첫 실행에서 실제로 났다).
+한 번 돈 shape은 추적이 끝났으므로 그다음부터 동시에 돌린다.
+
+코어마다 지속 속도가 다르다(Trn2에서 측정). 스로틀은 die 전력 한도 말고 온도로도 걸린다. 드라이버의
+온도 값이 약 100에 닿으면 혼자 도는 코어도 깎이고, 어느 코어가 닿는지는 호스트와 코어 위치에
+따라 다르다(한 호스트에서 통과 141 ms 기준 코어 2는 141, 코어 0은 143~148, 코어 3은 146~151,
+코어 1은 150~154 ms). 인스턴스를 껐다 켜면 호스트가 바뀌어 이 값도 바뀐다. 그래서 calibrate()로
+장치마다 몇 초씩 돌려 지속 속도를 재고, select()로 die가 다른 가장 빠른 조합만 남길 수 있다.
 """
 
+import glob
+import re
+import statistics
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
+
+_SYSFS = "/sys/devices/virtual/neuron_device/neuron0"
+
+
+def _mm_counters():
+    """물리 코어별 행렬곱 활동 카운터(누적). 드라이버 sysfs가 없으면 빈 dict."""
+    out = {}
+    for path in glob.glob(f"{_SYSFS}/neuron_core*/stats/hardware/tensor_engine/pe_cntrs"):
+        core = int(re.search(r"neuron_core(\d+)", path).group(1))
+        try:
+            with open(path) as f:
+                rows = [line.split(",") for line in f.read().strip().splitlines()[1:]]
+            out[core] = sum(int(r[1]) for r in rows if len(r) == 4)
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def _chip_temps():
+    try:
+        with open(f"{_SYSFS}/stats/hardware/temperature") as f:
+            return [int(v) for v in f.read().split() if v.lstrip("-").isdigit()]
+    except OSError:
+        return []
 
 
 class MultiCoreDiT:
@@ -24,16 +64,22 @@ class MultiCoreDiT:
     make_runner()는 CPU에 있는 실행기를 새로 만들어 돌려준다(장치마다 한 번 부른다). 실행기는
     prepare_context(context)와 __call__(x, timesteps, context_kv=...)를 가져야 한다(예: KernelDiT).
     입력은 CPU 텐서로 받고 출력도 CPU float32로 돌려준다.
+
+    check_finite: 출력에 NaN이나 Inf가 있으면 조용히 넘기지 않고 RuntimeError를 낸다. 검사는 CPU에서
+        출력 텐서 하나를 훑는 것이라 통과 시간에 비해 무시할 만하다.
     """
 
-    def __init__(self, make_runner, devices, dtype=torch.bfloat16):
+    def __init__(self, make_runner, devices, dtype=torch.bfloat16, check_finite=True):
         self.devices = list(devices)
         if not self.devices:
             raise ValueError("at least one device is required")
         self.dtype = dtype
+        self.check_finite = check_finite
         self.runners = [make_runner().to(dev) for dev in self.devices]
         self.pools = [ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"nkidnn-{i}")
                       for i in range(len(self.devices))]
+        self._warm = set()                 # 이미 한 번 돈 호출의 (종류, shape)
+        self._cold_lock = threading.Lock()
 
     def _bounds(self, batch):
         """배치를 장치 수로 고르게 나눈 구간 [(장치 번호, 시작, 끝)]. 빈 구간은 뺀다."""
@@ -52,6 +98,16 @@ class MultiCoreDiT:
                 return fn(*args)
         return self.pools[i].submit(work)
 
+    def _dispatch(self, key, jobs):
+        """jobs [(장치 번호, 함수, 인자들)]를 실행한다. 처음 보는 key면 차례대로, 아니면 동시에."""
+        if key in self._warm:
+            futures = [self._on(i, fn, *a) for i, fn, a in jobs]
+            return [f.result() for f in futures]
+        with self._cold_lock:
+            results = [self._on(i, fn, *a).result() for i, fn, a in jobs]
+            self._warm.add(key)
+        return results
+
     def prepare_context(self, context):
         """context [B, N, Dc] -> 장치별 context_kv. 프롬프트가 바뀔 때만 다시 부른다."""
         def one(i, a, b):
@@ -59,8 +115,8 @@ class MultiCoreDiT:
             kv = self.runners[i].prepare_context(context[a:b].to(dev, self.dtype).contiguous())
             torch.neuron.synchronize(dev)
             return kv
-        jobs = [self._on(i, one, i, a, b) for i, a, b in self._bounds(context.shape[0])]
-        return [job.result() for job in jobs]
+        jobs = [(i, one, (i, a, b)) for i, a, b in self._bounds(context.shape[0])]
+        return self._dispatch(("context", tuple(context.shape)), jobs)
 
     def __call__(self, x, timesteps, context_kv):
         def one(i, a, b, kv):
@@ -71,8 +127,86 @@ class MultiCoreDiT:
         bounds = self._bounds(x.shape[0])
         if len(bounds) != len(context_kv):
             raise ValueError("context_kv was prepared for a different batch size")
-        jobs = [self._on(i, one, i, a, b, kv) for (i, a, b), kv in zip(bounds, context_kv)]
-        return torch.cat([job.result() for job in jobs], dim=0)
+        n_ctx = tuple(context_kv[0][0][0].shape)
+        jobs = [(i, one, (i, a, b, kv)) for (i, a, b), kv in zip(bounds, context_kv)]
+        out = torch.cat(self._dispatch(("forward", tuple(x.shape), n_ctx), jobs), dim=0)
+        if self.check_finite and not bool(torch.isfinite(out).all()):
+            bad = [j for j in range(out.shape[0]) if not bool(torch.isfinite(out[j]).all())]
+            raise RuntimeError(f"non-finite DiT output for batch rows {bad} (timesteps {timesteps.tolist()})")
+        return out
+
+    # ---- 코어 고르기
+
+    def calibrate(self, x, timesteps, context, seconds=10.0, rest=4.0):
+        """장치마다 혼자 seconds 동안 통과를 반복해 지속 속도를 잰다. 장치별 dict 목록을 돌려준다.
+
+        x [1, C, T, H, W], timesteps [1], context [1, N, Dc] (CPU 텐서, 실제 쓸 크기와 같게). 값은 전력에
+        영향을 주므로 0이 아닌 실제 같은 입력을 넣는다. 스로틀은 몇 초 뒤에 자리 잡으므로 뒤쪽 절반의
+        중앙값을 지속 속도로 본다. 장치 사이에는 rest 초를 쉬어 앞 장치의 열이 빠지게 한다.
+          sustained_ms  뒤쪽 절반의 중앙값      first_ms  가장 빨랐던 통과(스로틀 전)
+          phys_cores    이 장치가 쓴 물리 코어   die       그 물리 코어가 속한 die(모르면 None)
+          temp          끝날 때의 온도 센서 값
+        """
+        results = []
+        n_phys = len(_mm_counters())
+        for i, dev in enumerate(self.devices):
+            def run(i=i, dev=dev):
+                r = self.runners[i]
+                xd = x.to(dev, self.dtype).contiguous()
+                td = timesteps.to(dev, torch.float32).contiguous()
+                kv = r.prepare_context(context.to(dev, self.dtype).contiguous())
+                r(xd, td, context_kv=kv)                      # 첫 호출: 커널 적재
+                torch.neuron.synchronize(dev)
+                before = _mm_counters()
+                times = []
+                t_end = time.time() + seconds
+                while time.time() < t_end:
+                    t0 = time.perf_counter()
+                    r(xd, td, context_kv=kv)
+                    torch.neuron.synchronize(dev)
+                    times.append((time.perf_counter() - t0) * 1000)
+                after = _mm_counters()
+                return times, before, after, _chip_temps()
+            with self._cold_lock:
+                times, before, after, temps = self._on(i, run).result()
+            delta = {c: after[c] - before.get(c, 0) for c in after}
+            top = max(delta.values(), default=0)
+            phys = sorted(c for c, d in delta.items() if top and d > 0.5 * top)
+            dies = {c * 2 // n_phys for c in phys} if n_phys else set()
+            tail = times[len(times) // 2:]
+            results.append({"device": dev, "sustained_ms": round(statistics.median(tail), 1),
+                            "first_ms": round(min(times), 1), "passes": len(times), "phys_cores": phys,
+                            "die": dies.pop() if len(dies) == 1 else None, "temp": temps})
+            time.sleep(rest)
+        self.calibration = results
+        return results
+
+    def select(self, count):
+        """calibrate() 결과로 가장 빠른 count개 장치만 남긴다. die가 서로 다른 조합을 먼저 찾는다.
+
+        한 스텝의 시간은 가장 느린 장치가 정하므로, 조합의 "가장 느린 장치"가 가장 빠른 것을 고른다.
+        같은 die의 두 장치는 전력 한도에 걸리므로 die를 아는 한 피한다.
+        """
+        import itertools
+        cal = self.calibration
+        if count >= len(self.devices):
+            return list(self.devices)
+        best = None
+        for combo in itertools.combinations(range(len(self.devices)), count):
+            dies = [cal[i]["die"] for i in combo]
+            clash = len([d for d in dies if d is not None]) - len({d for d in dies if d is not None})
+            score = (clash, max(cal[i]["sustained_ms"] for i in combo), sum(cal[i]["sustained_ms"] for i in combo))
+            if best is None or score < best[0]:
+                best = (score, combo)
+        keep = list(best[1])
+        for i in range(len(self.devices)):
+            if i not in keep:
+                self.pools[i].shutdown(wait=True)
+        self.devices = [self.devices[i] for i in keep]
+        self.runners = [self.runners[i] for i in keep]      # 나머지 실행기는 참조가 사라져 장치 메모리가 풀린다
+        self.pools = [self.pools[i] for i in keep]
+        self._warm.clear()
+        return list(self.devices)
 
     def close(self):
         for pool in self.pools:
