@@ -9,7 +9,14 @@ attn_front_fm(q만) -> attention_fm -> attn_back_fm 세 커널과 같은 계산�
 내려가지 않는다. HBM 트래픽은 x 두 번 읽기, out 한 번 쓰기, 가중치를 토큰 블록마다 한 번씩 읽기, K/V 한 번 읽기뿐이다.
 
 배치
-    x_T [D, T] bf16 (T = B*L, 샘플마다 토큰이 연속)          scale1p, shift, gate [B, D] fp32
+    x_T [D, T] bf16 또는 fp32 (T = B*L, 샘플마다 토큰이 연속) scale1p, shift, gate [B, D] fp32
+        fp32면 LayerNorm 통계와 residual 덧셈을 반올림하지 않은 잔차로 하고 fp32로 쓴다. 평균 뺀 값은 x 버퍼에
+        제자리로 쓰고(_LN.inplace), 결과는 residual 재적재 칸에 제자리로 쓴다(SBUF는 bf16 판보다 적다). 블록당 HBM
+        트래픽이 22 -> 28 MiB로 늘어(x 두 번 읽기와 저장이 두 배) O 구간(가중치·재적재·저장이 몰리는 곳)이 DMA에
+        묶이므로 fp32 기본값(X32_CROSS)은 DMA를 A 구간으로 옮긴다: LN x는 그 LN을 하는 주기의 A 구간 앞쪽에 8조각으로
+        (앞 LN의 정규화가 끝난 뒤라 제자리 쓰기와 겹치지 않는다), residual 재적재는 6칸·4타일 앞으로 늘리고 O 블록
+        첫 재적재 넷은 A 구간에 미리, 재적재를 같은 Sync 명령 줄의 저장보다 먼저 낸다(저장은 비우기를 기다리므로 그
+        뒤에 선 재적재가 다음 비우기를 늦췄다). bf16 잔차의 명령과 출력은 fp32 경로를 넣기 전과 같다.
     wq_t = cross_tile_weight(q_proj.weight)  [F/128, 128, D/128, 128]  행 순서 그대로(RoPE가 없어 짝 배치가 필요 없다)
     wo_t = cross_tile_weight(output_proj.weight) [D/128, 128, F/128, 128]
     k_T [B*F, N] bf16 (샘플 우선, attention_fm과 같다)       v [N, B*F] bf16 (토큰 우선)
@@ -97,6 +104,13 @@ from nkidnn.kernels.attn_proj import F_MOV, P, W_CHUNK_TILES, _cdiv, _dma_kw, _s
 LN2 = math.log(2.0)
 SBUF_BYTES_TRN2 = 212984   # nl.tile_size.sbuf_fmax_bytes (Trn2, NKI 0.8.0). 호스트에서 계획을 미리 볼 때만 쓴다
 QU = 128                   # 어텐션 unit 하나의 query 수(O_aug 누산 그룹 하나 = bank 하나)
+# fp32 잔차에서 x_dma, x0_dma="auto"의 값(LN x 적재, 첫 블록 x 적재의 DMA 경로)
+X32_X_DMA = None
+X32_X0_DMA = None
+X32_OUT_DMA = "same"       # fp32 잔차의 출력 저장 경로(out_dma="auto"). "same"은 io_dma와 같은 큐
+# fp32 잔차에서 x_dma_split, io_dma, x32_load, x32_a_shift의 "auto" 값(칩 측정으로 정했다. res32 보고 참고)
+X32_CROSS = {"x_dma_split": 8, "io_dma": "static", "x32_load": "a", "x32_a_shift": 0.15, "io_slots": 6,
+             "xr_ahead": 4, "xr_early": True, "xr_first": True}
 
 
 # ---------------------------------------------------------------------------
@@ -130,8 +144,15 @@ def _score_shape(n_ctx):
     return QU, min(_cdiv(n_ctx, P), F_MOV // QU)
 
 
-def cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, keep_d, n_hn, w_ring, out_bytes=2):
-    """partition당 SBUF 사용량 추정(바이트). 커널이 잡는 버퍼를 그대로 센다(임시값은 넉넉히)."""
+def cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, keep_d, n_hn, w_ring, out_bytes=2,
+                          x_bytes=2, n_io=3):
+    """partition당 SBUF 사용량 추정(바이트). 커널이 잡는 버퍼를 그대로 센다(임시값은 넉넉히).
+
+    x_bytes: 잔차 원소 크기(bf16 2, fp32 4). fp32 잔차의 평균 뺀 값은 x 버퍼에 제자리로 쓴다(_LN.inplace).
+    잔차와 출력이 둘 다 fp32면 residual 재적재 칸에 결과를 제자리로 쓴다(출력 스테이징을 따로 잡지 않는다).
+    n_io: residual 재적재(와 출력 스테이징) 칸 수.
+    """
+    io_alias = x_bytes == 4 and out_bytes == 4
     Dt, Ft = D // P, F // P
     hpt = P // head_dim
     H = Ft * hpt
@@ -139,10 +160,11 @@ def cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, keep_d, n
     vrow = _cdiv(head_dim + 1, 16) * 16
     qu, s_kt = _score_shape(n_ctx)
     tb = tok_block
+    keep_sep = keep_d and x_bytes != 4
     return (n_samples * H * n_ctx * 2                 # K (head마다 128행 타일)
             + n_samples * nkt * H * vrow * 2          # [V | 1]
-            + 2 * Dt * tb                             # x (LN 입력)
-            + (4 * Dt * tb if keep_d else 0)          # 평균 뺀 값 fp32
+            + x_bytes * Dt * tb                       # x (LN 입력, 잔차 dtype)
+            + (4 * Dt * tb if keep_sep else 0)        # 평균 뺀 값 fp32
             + 4 * 4 * tb + 2 * 4 * tb                 # -mean, 합, 제곱합, rstd (fp32), hi/lo (bf16)
             + 4 * tb * 4                              # LN 임시값(제곱, 정규화 값, 분산) fp32
             + n_hn * 2 * Dt * tb                      # hn
@@ -151,35 +173,40 @@ def cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, keep_d, n
             + 2 * (2 * tb + 4 * tb + 4 * tb)          # RMS 제곱(bf16), rstd, 분산(fp32) 두 벌
             + 2 * 2 * s_kt * qu * 2                   # P^T (unit 둘) 두 벌
             + 4 * 2 * head_dim * 2 + 64               # 정규화한 o 타일(전치 대기), 역수
-            + 3 * (2 + out_bytes) * tb                # residual 재적재, 출력 스테이징
+            + n_io * (x_bytes + (0 if io_alias else out_bytes)) * tb   # residual 재적재, 출력 스테이징
             + 2 * P * 2 + P * 4                       # 1 행렬(bf16, 블록 대각 포함), fp32 1 행렬
             + 4 * (3 * n_samples * Dt + 4))           # 변조 벡터 등
 
 
 def cross_half_plan(D, F, head_dim, n_ctx, n_samples, tok_block=512, keep_d=None, n_hn=None, w_ring=4,
-                    budget=SBUF_BYTES_TRN2, out_bytes=2):
+                    budget=SBUF_BYTES_TRN2, out_bytes=2, x_bytes=2, n_io=3):
     """(keep_d, n_hn, bytes). 지정하지 않은 값은 SBUF에 들어가는 빠른 쪽부터 고른다."""
     opts = [(kd, nh) for kd in ([keep_d] if keep_d is not None else [True, False])
             for nh in ([n_hn] if n_hn is not None else [2, 1])]
     opts.sort(key=lambda o: (not o[0]) * 1 + (o[1] == 1) * 2)    # keep_d를 먼저 포기하고 hn 두 벌을 지킨다
     for kd, nh in opts:
-        need = cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, kd, nh, w_ring, out_bytes)
+        need = cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, kd, nh, w_ring, out_bytes, x_bytes,
+                                     n_io)
         if need <= budget:
             return kd, nh, need
     kd, nh = opts[-1]
-    return kd, nh, cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, kd, nh, w_ring, out_bytes)
+    return kd, nh, cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, kd, nh, w_ring, out_bytes,
+                                         x_bytes, n_io)
 
 
-def cross_half_fits(D, F, head_dim, n_ctx, batch, tok_block=512, w_ring=4, cores=2, budget=SBUF_BYTES_TRN2):
+def cross_half_fits(D, F, head_dim, n_ctx, batch, tok_block=512, w_ring=4, cores=2, budget=SBUF_BYTES_TRN2,
+                    x_bytes=2):
     """호스트에서 미리 본다: 이 크기를 cross_half_fm이 SBUF에 담을 수 있는가.
 
     프롬프트 K/V를 커널 내내 SBUF에 두므로 context가 길면 넘친다(Anima 크기에서 512토큰은 들어가고
     600토큰은 넘는다). 넘치면 커널이 assert로 멈추므로, 호출 쪽이 이 함수로 먼저 보고 세 커널 경로
     (attn_front_fm -> attention_fm -> attn_back_fm)로 돌린다. cores는 통과를 나눠 맡는 물리 코어 수
-    (LNC)이고, 코어 하나가 맡는 샘플 수는 batch / cores를 올림한 값이다.
+    (LNC)이고, 코어 하나가 맡는 샘플 수는 batch / cores를 올림한 값이다. x_bytes: 잔차 원소 크기(fp32 잔차면 4).
     """
     n_samples = max(1, -(-batch // cores))
-    return cross_half_plan(D, F, head_dim, n_ctx, n_samples, tok_block, w_ring=w_ring, budget=budget)[2] <= budget
+    ob = 4 if x_bytes == 4 else 2
+    return cross_half_plan(D, F, head_dim, n_ctx, n_samples, tok_block, w_ring=w_ring, budget=budget, out_bytes=ob,
+                           x_bytes=x_bytes)[2] <= budget
 
 
 def _cross_blocks(T, tok_block, first_block):
@@ -388,10 +415,22 @@ class _LN:
         self.ones, self.ones32, self.ps = ones, ones32, ln_ps
         self.rstd_mode, self.sum_pe = rstd_mode, sum_pe
         self.dma = _dma_kw(x_dma)
-        bf16, fp32 = x_T.dtype, nl.float32
+        # 잔차 x는 bf16 또는 fp32. 통계 조각(hi/lo)과 1 행렬은 bf16이다. fp32 x를 바로 행렬곱하는 합(mode "pe",
+        # sum_pe)은 fp32 1 행렬로 한다(통계 행렬곱의 두 피연산자 dtype을 섞지 않는다).
+        bf16, fp32 = nl.bfloat16, nl.float32
+        self.xdt = x_T.dtype
+        assert self.xdt in (bf16, fp32), "x_T must be bf16 or fp32"
+        self.x32 = self.xdt == fp32
         self.bf16, self.fp32, self.tbm = bf16, fp32, tbm
-        self.x_sb = nl.ndarray((P, self.Dt, tbm), dtype=bf16, buffer=nl.sbuf)
-        self.d_sb = nl.ndarray((P, self.Dt, tbm), dtype=fp32, buffer=nl.sbuf) if keep_d else None
+        self.x_sb = nl.ndarray((P, self.Dt, tbm), dtype=self.xdt, buffer=nl.sbuf)
+        # fp32 x면 평균 뺀 값(fp32)을 x 버퍼에 제자리로 쓴다(inplace). x는 합과 평균 빼기에서 타일마다 한 번만
+        # 읽히므로 값은 같고 SBUF는 bf16 x + fp32 d보다 16 KiB 적다. 대신 다음 블록의 x는 이 블록의 정규화가
+        # 그 타일을 읽은 뒤에야 실을 수 있다(커널의 일정이 맞춘다).
+        self.inplace = keep_d and self.x32
+        if self.inplace:
+            self.d_sb = self.x_sb
+        else:
+            self.d_sb = nl.ndarray((P, self.Dt, tbm), dtype=fp32, buffer=nl.sbuf) if keep_d else None
         self.negmu = nl.ndarray((P, tbm), dtype=fp32, buffer=nl.sbuf)
         self.acc = nl.ndarray((P, tbm), dtype=fp32, buffer=nl.sbuf)
         self.acc2 = nl.ndarray((P, tbm), dtype=fp32, buffer=nl.sbuf)
@@ -410,6 +449,14 @@ class _LN:
         for k, part in enumerate(parts):
             nisa.nc_matmul(dst=ps, stationary=ones[0:P, 0:P], moving=part, accumulate=(k > 0),
                            is_stationary_onezero=onezero)
+
+    def _x_sum(self, ps, tb):
+        """x 타일 D/128개의 열 합을 1 행렬 행렬곱으로(bf16 x: bf16 행렬곱, fp32 x: fp32 행렬곱, bf16의 1/4 속도)."""
+        parts = [self.x_sb[0:P, k, 0:tb] for k in range(self.Dt)]
+        if self.x32:
+            self._col_sum(ps, parts, tb, self.ones32, onezero=True)
+        else:
+            self._col_sum(ps, parts, tb, self.ones)
 
     def _d(self, k, tb, keep):
         """d_k = x_k - mean (fp32). keep이면 d_sb에 남긴다."""
@@ -459,7 +506,7 @@ class _LN:
 
         if mode == "pe":
             def s1():
-                self._col_sum(ps, [self.x_sb[0:P, k, 0:tb] for k in range(Dt)], tb, self.ones)
+                self._x_sum(ps, tb)
                 mu()
             out.append(("a", s1))
 
@@ -497,7 +544,7 @@ class _LN:
         else:
             if self.sum_pe:
                 def s1():
-                    self._col_sum(ps, [self.x_sb[0:P, k, 0:tb] for k in range(Dt)], tb, self.ones)
+                    self._x_sum(ps, tb)
                     mu()
                 out.append(("a", s1))
             else:
@@ -719,14 +766,16 @@ class _Attn:
 @nki.jit
 def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score_bias, head_dim=128, eps=1e-6,
                   norm_eps=1e-6, softmax_scale=None, tok_block=512, first_block=None, w_ring=4, keep_d=None,
-                  n_hn=None, x_dma_split=4, out_dtype=None, no_reorder=True, epi_engine="vector", io_dma="sync",
-                  w_dma=None, x_dma=None, x0_dma=None, kv_dma="sync",
+                  n_hn=None, x_dma_split="auto", out_dtype=None, no_reorder=True, epi_engine="vector", io_dma="auto",
+                  w_dma=None, x_dma="auto", x0_dma="auto", kv_dma="sync", out_dma="auto", x32_load="auto", x32_load_frac=0.25,
+                  x32_a_shift="auto",
                   v_dma=("sync", "act"), vec_dma="sync", ln0_affine="scalar", v_stage=True,
                   rms_rstd="lnexp", ln_rstd="lnexp", ln_sum_pe=False, ln1_pe=True, defer_last_o=True,
-                  rms_lag=2, apply_lag=7, epi_lag=1, evac_lag=1, xr_ahead=2, ln_a_frac=0.9, ln_b_frac=0.8):
+                  rms_lag=2, apply_lag=7, epi_lag=1, evac_lag=1, xr_ahead="auto", ln_a_frac=0.9, ln_b_frac=0.8,
+                  io_slots="auto", xr_early="auto", xr_first="auto"):
     """크로스 어텐션 절반. 반환: 갱신된 residual [D, T](x_T와 같은 dtype, out_dtype으로 바꿀 수 있다, 검증용).
 
-    인자 배치는 모듈 설명 참고. q_norm_w는 [head_dim] (fp32 권장).
+    인자 배치는 모듈 설명 참고. x_T는 bf16 또는 fp32(잔차를 fp32로 둘 때). q_norm_w는 [head_dim] (fp32 권장).
     softmax_scale: 기본 1/sqrt(head_dim). score_bias: cross_score_bias(C) ([1] fp32, -C').
         빠른 경로 조건은 attention_fm과 같다: 모든 query의 최대 점수 m_q가 C' - 60 이상(C' - 87 아래면 NaN).
     tok_block: 코어 안 토큰 블록(<= 512, PSUM bank 하나). 가중치를 블록마다 다시 읽으므로 512보다 작으면 가중치
@@ -743,7 +792,9 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
         kv = 프롬프트 K, vec = 변조 벡터 등. v_dma, x0_dma: V 적재, 첫 블록 x 적재 DMA들이 돌아가며 쓸 경로들(튜플).
         LN x 적재는 가중치와 같은 software DGE 큐에 두되 한 주기 앞의 O 구간에 조각내어 펼친다(모듈 설명).
         "act"로 옮기면 그 DMA가 x 버퍼를 기다리는 동안 ScalarE 큐가 막혀 더 느렸고, 첫 x를 세 큐에 나누면 오히려
-        느렸다(칩에서 0.643 -> 0.653 ms).
+        느렸다(칩에서 0.643 -> 0.653 ms). x_dma, x0_dma의 "auto"는 bf16 잔차면 None(위 설명), fp32 잔차면
+        X32_X_DMA, X32_X0_DMA다. out_dma: 출력 저장의 경로. "auto"는 bf16 잔차면 io_dma와 같고(residual 재적재와
+        한 큐), fp32 잔차면 X32_OUT_DMA("same"이면 io_dma와 같다)다.
     ln0_affine: 첫 블록 LN의 변조를 할 엔진("scalar" 또는 "alt" = 타일마다 ScalarE/VectorE 번갈아).
     v_stage: V를 빈 버퍼에 촘촘히 싣고 칩 안에서 [V | 1] 칸으로 옮긴다(프롤로그의 첫 x 적재가 빨라진다).
     ln1_pe: 주기 -1(Q(0)만 하는 구간)의 LN(1) 통계를 행렬곱으로(비어 있는 점수 bank에서).
@@ -755,6 +806,15 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
         늦게 둔 읽기는 그 PSUM bank를 다음 타일이 받기 전에 반드시 나간다(_Prog.force).
     ln_a_frac, ln_b_frac: 다음다음 블록 LN의 "a" 단계를 A 구간 앞쪽 몇 비율에, "b" 단계를 O 구간 앞쪽 몇
         비율에 펼칠지.
+    x_dma_split, io_dma의 "auto"는 bf16 잔차면 4, "sync"이고 fp32 잔차면 X32_CROSS의 값이다.
+    io_slots, xr_ahead, xr_early, xr_first: residual 재적재 칸 수, 재적재를 몇 출력 타일 앞서 낼지, O 블록 첫 재적재들을
+        그 주기의 A 구간에 미리 낼지, 재적재를 비우기·저장보다 먼저 낼지. "auto"는 bf16 잔차면 3, 2, False, False(예전
+        그대로)이고 fp32 잔차면 X32_CROSS의 값이다(SBUF가
+        모자라면 3, 2). fp32 경로는 재적재를 같은 슬롯의 비우기·저장보다 먼저 낸다: 재적재와 저장은 같은 Sync 엔진
+        명령 줄에서 나가므로, 비우기를 기다리는 저장 뒤에 재적재가 서면 다음 타일의 비우기가 늦는다(칩 프로파일).
+    x32_load, x32_load_frac, x32_a_shift: fp32 잔차(평균 뺀 값을 x 버퍼에 제자리로 쓴다)에서 LN x를 언제 싣는지.
+        "norms"는 앞 LN의 정규화 사이(O 구간), "a"는 그 LN을 하는 주기의 A 구간 앞쪽 x32_load_frac 비율에 펼친다
+        (O 구간은 가중치·재적재·저장 DMA가 몰린다). "a"면 "a" 단계를 A 구간의 x32_a_shift 비율 뒤부터 펼친다.
     LNC=1/2 모두 된다(코어마다 토큰을 연속 구간으로 나눈다).
     """
     D, T = x_T.shape
@@ -784,13 +844,39 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
         assert first_block is None or 0 < first_block <= F_MOV
     assert epi_engine in ("vector", "scalar", "split")
     scale = 1.0 / math.sqrt(dh) if softmax_scale is None else float(softmax_scale)
+    x32_in = x_T.dtype == nl.float32
+    # "auto": bf16 잔차면 예전 값 그대로(x_dma_split 4, io_dma "sync"), fp32 잔차면 X32_CROSS의 값
+    if x_dma_split == "auto":
+        x_dma_split = X32_CROSS["x_dma_split"] if x32_in else 4
+    if io_dma == "auto":
+        io_dma = X32_CROSS["io_dma"] if x32_in else "sync"
+    if x32_load == "auto":
+        x32_load = X32_CROSS["x32_load"]
+    if x32_a_shift == "auto":
+        x32_a_shift = X32_CROSS["x32_a_shift"]
+    if xr_first == "auto":
+        xr_first = X32_CROSS["xr_first"] if x32_in else False
+    io_fast = bool(xr_first)              # 재적재를 같은 슬롯의 비우기·저장보다 먼저
+    if io_slots == "auto":
+        io_slots = X32_CROSS["io_slots"] if x32_in else 3
+    if xr_ahead == "auto":
+        xr_ahead = X32_CROSS["xr_ahead"] if x32_in else 2
+    if xr_early == "auto":
+        xr_early = X32_CROSS["xr_early"] if x32_in else False
+    if x_dma == "auto":
+        x_dma = X32_X_DMA if x_T.dtype == nl.float32 else None
+    if x0_dma == "auto":
+        x0_dma = X32_X0_DMA if x_T.dtype == nl.float32 else None
     # 경로 목록 인자는 문자열이나 None 하나도 받는다
     v_dma = (v_dma,) if (v_dma is None or isinstance(v_dma, str)) else tuple(v_dma)
     x0_dma = (x0_dma,) if (x0_dma is None or isinstance(x0_dma, str)) else tuple(x0_dma)
     nkt = _cdiv(N, P)
     kr_last = N - (nkt - 1) * P
     qu, s_kt = _score_shape(N)
-    bf16, fp32 = x_T.dtype, nl.float32
+    bf16, fp32 = nl.bfloat16, nl.float32       # bf16: hn, q, o, 통계 조각. 잔차 x_T는 bf16 또는 fp32
+    xdt = x_T.dtype
+    assert xdt in (bf16, fp32), "x_T must be bf16 or fp32"
+    x32 = xdt == fp32
     o_dt = x_T.dtype if out_dtype is None else out_dtype
     out = nl.ndarray((D, T), dtype=o_dt, buffer=nl.shared_hbm)
 
@@ -807,8 +893,16 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
     tbm = max(n for _, n in blocks)
     tbm = _cdiv(tbm, 16) * 16       # 버퍼의 토큰 간격: DMA 전치 목적지(o 버퍼, 두 번째 o로 쓰는 hn)가 32 B 정렬이 되게
 
-    keep_d, n_hn, need = cross_half_plan(D, F, dh, N, nbc, tbm, keep_d, n_hn, w_ring, nl.tile_size.sbuf_fmax_bytes,
-                                         4 if out_dtype is not None else 2)
+    ob = (4 if o_dt == fp32 else 2) if x32 else (4 if out_dtype is not None else 2)
+    keep_d_arg, n_hn_arg = keep_d, n_hn
+    keep_d, n_hn, need = cross_half_plan(D, F, dh, N, nbc, tbm, keep_d_arg, n_hn_arg, w_ring,
+                                         nl.tile_size.sbuf_fmax_bytes, ob, 4 if x32 else 2, io_slots)
+    if need > nl.tile_size.sbuf_fmax_bytes and io_slots > 3:
+        # fp32의 추가 재적재 칸이 들어가지 않으면 예전 배치(3칸, 2타일 앞)로 돌아간다
+        io_slots, xr_ahead, io_fast = 3, min(xr_ahead, 2), False
+        keep_d, n_hn, need = cross_half_plan(D, F, dh, N, nbc, tbm, keep_d_arg, n_hn_arg, w_ring,
+                                             nl.tile_size.sbuf_fmax_bytes, ob, 4 if x32 else 2, io_slots)
+    assert 1 <= xr_ahead < io_slots, "xr_ahead must be in [1, io_slots)"
     assert need <= nl.tile_size.sbuf_fmax_bytes, (
         f"SBUF per partition: need ~{need} B > {nl.tile_size.sbuf_fmax_bytes} B; lower tok_block or the context length")
 
@@ -847,10 +941,18 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
     sq_q = nl.ndarray((P, 2, tbm), dtype=bf16, buffer=nl.sbuf)
     rq = nl.ndarray((P, 2, tbm), dtype=fp32, buffer=nl.sbuf)
     rq_tmp = nl.ndarray((P, 2, tbm), dtype=fp32, buffer=nl.sbuf)
-    n_io = 3
-    xr = nl.ndarray((P, n_io, tbm), dtype=bf16, buffer=nl.sbuf)
-    res = nl.ndarray((P, n_io, tbm), dtype=o_dt, buffer=nl.sbuf)
+    n_io = io_slots
+    xr = nl.ndarray((P, n_io, tbm), dtype=xdt, buffer=nl.sbuf)
+    if x32 and o_dt == fp32:
+        # fp32 잔차, fp32 출력: 결과를 residual 칸에 제자리로 쓴다(SBUF 6 KiB 절약. 그 칸의 다음 재적재는 저장 DMA
+        # 뒤에 프로그램 순서로 온다: 재적재는 xr_ahead 타일 앞, 비우기·저장은 evac_lag 슬롯 뒤라서 저장이 먼저다).
+        res = xr
+    else:
+        res = nl.ndarray((P, n_io, tbm), dtype=o_dt, buffer=nl.sbuf)
     io_kw = _dma_kw(io_dma)
+    if out_dma == "auto":
+        out_dma = X32_OUT_DMA if x32 else "same"
+    st_kw = io_kw if out_dma == "same" else _dma_kw(out_dma)
     kv_kw = _dma_kw(kv_dma)
     vec_kw = _dma_kw(vec_dma)
 
@@ -978,9 +1080,10 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
         t0, tb = blocks[bi]
         nisa.dma_copy(dst=xr[0:P, xslot, 0:tb], src=x_T[j * P:(j + 1) * P, t0:t0 + tb], **io_kw)
 
-    def o_fills(bi):
+    def o_fills(bi, early=None):
         """O(bi)의 출력 타일 Dt개. residual 재적재는 xr_ahead 타일 앞서 내고, 비우기(gate 곱 + residual 더하기,
-        저장)는 evac_lag 슬롯 뒤에 낸다(이 bank를 다음 사용자가 받기 전에 반드시 나간다)."""
+        저장)는 evac_lag 슬롯 뒤에 낸다(이 bank를 다음 사용자가 받기 전에 반드시 나간다).
+        early: 목록을 주면 첫 xr_ahead개 재적재를 첫 타일 시작에서 내지 않고 그 목록에 넣는다(호출자가 앞서 펼친다)."""
         t0, tb = blocks[bi]
         slots = []
         for j in range(Dt):
@@ -999,19 +1102,26 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
                         nisa.scalar_tensor_tensor(dst=res[0:P, xs, off:off + n], data=acc[0:P, off:off + n],
                                                   op0=nl.multiply, operand0=gate_sb[0:P, b, j:j + 1], op1=nl.add,
                                                   operand1=xr[0:P, xs, off:off + n])
-                    nisa.dma_copy(dst=out[j * P:(j + 1) * P, t0:t0 + tb], src=res[0:P, xs, 0:tb], **io_kw)
+                    nisa.dma_copy(dst=out[j * P:(j + 1) * P, t0:t0 + tb], src=res[0:P, xs, 0:tb], **st_kw)
 
                 def start():
-                    if j == 0:
+                    if j == 0 and early is None:
                         for jj in range(min(xr_ahead, Dt)):
                             prog.now(lambda jj=jj: xr_load(bi, jj, slots[jj]))
 
                 def end():
+                    nxt = j + xr_ahead
+                    if io_fast and nxt < Dt:
+                        # 재적재를 이 타일의 비우기·저장보다 먼저(같은 Sync 명령 줄에서 저장 뒤에 서지 않게).
+                        # 칸 slots[nxt]의 앞 사용자(타일 nxt - n_io <= j - 1)의 비우기·저장은 이미 나갔다.
+                        prog.later(lambda jj=nxt: xr_load(bi, jj, slots[jj]), evac_lag)
                     prog.later(evac, evac_lag, key)
-                    if j + xr_ahead < Dt:
-                        prog.later(lambda jj=j + xr_ahead: xr_load(bi, jj, slots[jj]), evac_lag + 1)
+                    if not io_fast and nxt < Dt:
+                        prog.later(lambda jj=nxt: xr_load(bi, jj, slots[jj]), evac_lag + 1)
                 return mms, start, end
             out_.append(make)
+        if early is not None:
+            early += [lambda jj=jj: xr_load(bi, jj, slots[jj]) for jj in range(min(xr_ahead, Dt))]
         return out_
 
     # ---- 프롤로그 LN(0): Tensor Engine이 놀 때라 바로 낸다
@@ -1028,6 +1138,8 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
         else:
             ln_lists[b] = ln.steps(hn_bufs[b % n_hn], *blocks[b], "fold")
     loaded = set()
+    assert x32_load in ("norms", "a"), "x32_load must be 'norms' or 'a'"
+    a_load = ln.inplace and x32_load == "a"
 
     def ln_load(b, slot=None, spread=None):
         """LN(b)의 x 적재를 슬롯 slot의 모든 일 뒤에(None이면 마지막 슬롯) 넣는다. spread=(lo, hi)면 DMA 조각을
@@ -1042,6 +1154,25 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
             else:
                 prog.slots[slot]["side"].append(fn)
 
+    def after_norms(b_steps, b):
+        """fp32 x(ln.inplace): x 버퍼가 곧 앞 LN의 평균 뺀 값이라 LN(b)의 x 조각은 앞 LN의 정규화가 그 조각의 타일을
+        다 읽은 뒤에 실어야 한다. b_steps(앞 LN의 "b" 단계, 마지막 Dt개가 타일 순 정규화) 사이에 조각을 끼운 목록을
+        돌려준다. 같이 펼치므로 프로그램 순서가 정규화 뒤로 보장되고, DMA는 정규화 구간에 고르게 나간다."""
+        if b not in ln_lists or b in loaded:
+            return b_steps
+        loaded.add(b)
+        parts = ln_lists[b][0][1].parts
+        assert len(b_steps) >= Dt, "LN b-steps must end with the per-tile normalisations"
+        ns = len(parts)
+        n0 = len(b_steps) - Dt
+        merged = list(b_steps[:n0])
+        for k in range(Dt):
+            merged.append(b_steps[n0 + k])
+            for g in range(ns):
+                if (Dt * (g + 1)) // ns - 1 == k:      # 조각 g = 타일 [Dt*g//ns, Dt*(g+1)//ns)
+                    merged.append(parts[g])
+        return merged
+
     # ---- 주기: -1(Q(0)만), i = 0..nb-1 (A(i)와 채움 타일, 그다음 O 구간)
     for i in range(-1, nb):
         qb = i + 1 if i + 1 < nb else None
@@ -1049,7 +1180,7 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
         ln_steps = ln_lists.get(lnb, []) if lnb is not None else []
         a_steps = [fn for kind, fn in ln_steps[1:] if kind == "a"]
         b_steps = [fn for kind, fn in ln_steps[1:] if kind == "b"]
-        if lnb is not None:
+        if lnb is not None and not (a_load and i >= 0):
             ln_load(lnb)                         # x 적재는 주기 맨 앞에(앞서 내지 않았으면)
         # A 구간의 채움 타일: 보통은 Q(i+1). defer면 주기 nb-1의 채움은 O(nb-2)이고 주기 nb-2에는 O 구간이 없다.
         fills = []
@@ -1091,22 +1222,40 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
             mid = a_lo + (a_hi - a_lo) // 2
             prog.spread(a_steps, a_lo, mid)
             if keep_d and lnb is not None:
-                # 평균 뺀 값을 남기면 x는 "a" 단계 뒤로 안 쓰인다: 다음 LN(주기 0의 것)의 x를 미리 싣는다.
-                ln_load(lnb + 1, mid - 1)
+                if ln.inplace:
+                    if not a_load:
+                        b_steps = after_norms(b_steps, lnb + 1)
+                else:
+                    # 평균 뺀 값을 남기면 x는 "a" 단계 뒤로 안 쓰인다: 다음 LN(주기 0의 것)의 x를 미리 싣는다.
+                    ln_load(lnb + 1, mid - 1)
             if n_hn > 1:
                 prog.spread(b_steps, mid, a_hi)
             else:
                 for fn in b_steps:
                     prog.tail(fn)
             continue
-        prog.spread(a_steps, a_lo, a_lo + max(1, int((a_hi - a_lo) * ln_a_frac)))
+        a_shift = 0
+        if a_load and lnb is not None and lnb not in loaded:
+            # fp32 제자리 모드 "a": 앞 LN의 정규화는 앞 주기에서 끝났다. x 조각을 A 구간 앞쪽에 펼치고 "a" 단계는 조금 뒤부터.
+            loaded.add(lnb)
+            n_a = a_hi - a_lo
+            prog.spread(ln_lists[lnb][0][1].parts, a_lo, a_lo + max(1, int(n_a * x32_load_frac)))
+            a_shift = min(n_a - 1, int(n_a * x32_a_shift))
+        prog.spread(a_steps, a_lo + a_shift, a_lo + max(a_shift + 1, int((a_hi - a_lo) * ln_a_frac)))
         if not o_phase:
             # O 구간이 없는 주기(defer의 nb-2): 남은 LN 단계는 A 구간 뒤쪽에. (이 주기의 LN 블록은 없다: lnb = nb.)
             prog.spread(b_steps, a_lo + int((a_hi - a_lo) * ln_a_frac), a_hi)
             continue
         # O 구간
+        # defer의 마지막 주기는 A 구간에 O(nb-2) 타일이 있어 그 칸들을 아직 쓴다: 미리 내지 않는다.
+        early = [] if (xr_early and not (defer and i == nb - 1)) else None
+        ofs = o_fills(i, early)
+        if early:
+            # O(i) 첫 재적재들을 A 구간 뒤쪽에(A 구간은 DMA가 한가하다). 앞 블록 마지막 타일들의 비우기·저장(그 칸의
+            # 앞 사용자)은 A 구간 첫 슬롯들까지 이미 나갔다.
+            prog.spread(early, a_lo + max(2, (a_hi - a_lo) // 2), a_hi)
         o_lo = len(prog.slots)
-        for mk in o_fills(i):
+        for mk in ofs:
             mms, start, end = mk()
             start()
             for ch in chunks(mms, 2):
@@ -1114,9 +1263,13 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
             end()
         o_hi = len(prog.slots)
         if keep_d and lnb is not None and lnb + 1 < nb:
-            # LN(lnb)의 x 읽기("a" 단계)는 A 구간에서 끝났다: 다음 주기 LN의 x를 O 구간 앞쪽에 조각내어 싣는다(그
-            # 주기 첫 행렬곱이 x 적재를 기다리지 않게, 그리고 가중치 DMA가 x 2 MiB 뒤에서 기다리지 않게).
-            ln_load(lnb + 1, spread=(o_lo, o_lo + max(1, (o_hi - o_lo) // 2)))
+            if ln.inplace:
+                if not a_load:
+                    b_steps = after_norms(b_steps, lnb + 1)
+            else:
+                # LN(lnb)의 x 읽기("a" 단계)는 A 구간에서 끝났다: 다음 주기 LN의 x를 O 구간 앞쪽에 조각내어 싣는다(그
+                # 주기 첫 행렬곱이 x 적재를 기다리지 않게, 그리고 가중치 DMA가 x 2 MiB 뒤에서 기다리지 않게).
+                ln_load(lnb + 1, spread=(o_lo, o_lo + max(1, (o_hi - o_lo) // 2)))
         prog.spread(b_steps, o_lo, o_lo + max(1, int((o_hi - o_lo) * ln_b_frac)))
     prog.flush()
 

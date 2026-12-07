@@ -262,14 +262,17 @@ def gemm_fm_block(x, n_tok, w, m_list, k_sizes, evac, ring, gm=4, gn=2, order="b
 
 def gemm_fm_kernel(x_T, w, bias=None, w_layout="plain", gm=2, gn=2, gm0=8, xkc=2, x_slots=0, ramp=(1, 1, 2),
             order="bank", strict=-1, warm=0, evac="alt", w_mode="auto", sb_tiles=0, depth=2, sbuf_slack=4096,
-            ld="hw", ld_eng="sync", w_eng="sync", st="hw", st_eng="scalar", st_bank=False, skip_k=-1):
+            ld="hw", ld_eng="sync", w_eng="sync", st="hw", st_eng="scalar", st_bank=False, skip_k=-1,
+            out_dtype=None):
     """out_T = W.T @ x_T (+ bias).
 
     x_T:  [d_in, T] HBM, 입력 활성값(특징 우선). bf16.
     w:    w_layout="plain"이면 [d_in, d_out] (nn.Linear weight의 전치),
           "tiles"면 arrange_weight(w_T)의 [d_out/128, 128, d_in/128, 128].
     bias: [d_out] HBM 또는 None.
-    반환: [d_out, T] HBM, x_T와 같은 dtype. 누산은 PSUM fp32.
+    out_dtype: 출력 dtype. None이면 x_T와 같다. nl.float32면 PSUM(fp32) 값을 반올림 없이 쓴다(패치 임베딩이
+          fp32 잔차의 첫 값을 만들 때).
+    반환: [d_out, T] HBM. 누산은 PSUM fp32.
 
     일정(가중치가 SBUF에 다 들어갈 때): 코어 몫 가중치를 상주시키고, 토큰 타일(512) gn개
     묶음마다 출력 타일 gm개씩 PSUM 그룹(gm*gn bank)을 돈다. 그룹 안은 order 순서로 돈다
@@ -287,6 +290,7 @@ def gemm_fm_kernel(x_T, w, bias=None, w_layout="plain", gm=2, gn=2, gm0=8, xkc=2
     strict: 0이면 스케줄러가 명령 순서를 바꿀 수 있다. 1이면 첫 그룹(적재와 계산)을,
             2면 전체를 nl.no_reorder()로 감싸 프로그램 순서대로 낸다. -1이면 일정에 맞춰 고른다.
     skip_k: 검증용. 0 이상이면 그 K 타일을 빼먹은 틀린 결과를 낸다.
+    st_eng: 출력 저장 DMA를 낼 엔진("scalar", "sync", "alt" = 두 하드웨어 DGE에 번갈아).
     """
     d_in, T = x_T.shape
     if w_layout == "tiles":
@@ -300,7 +304,9 @@ def gemm_fm_kernel(x_T, w, bias=None, w_layout="plain", gm=2, gn=2, gm0=8, xkc=2
     assert gm * gn <= N_BANKS, "a PSUM group has at most 8 banks"
     assert order == "bank" or gm * gn <= N_BANKS // 2, "a k-order group must leave half the banks free"
 
-    out_T = nl.ndarray((d_out, T), dtype=x_T.dtype, buffer=nl.shared_hbm)
+    o_dt = x_T.dtype if out_dtype is None else out_dtype
+    out_T = nl.ndarray((d_out, T), dtype=o_dt, buffer=nl.shared_hbm)
+    ob = 4 if o_dt == nl.float32 else 2          # 출력 스테이징 원소 크기
 
     k_sizes = [min(P, d_in - k * P) for k in range(_cdiv(d_in, P))]
     k_tiles = len(k_sizes)
@@ -330,7 +336,8 @@ def gemm_fm_kernel(x_T, w, bias=None, w_layout="plain", gm=2, gn=2, gm0=8, xkc=2
         "tok0": tok0, "ntok": ntok,
         "k_sizes": k_sizes, "k_tiles": k_tiles, "n_t": n_t, "m_lo": m_lo, "m_hi": m_hi, "mc": mc,
         "w_layout": w_layout, "ld": ld, "ld_e": _engine(ld_eng), "w_e": _engine(w_eng),
-        "st": st, "st_e": _engine(st_eng), "skip_k": skip_k, "evac": evac,
+        "st": st, "st_e": _engine(st_eng), "skip_k": skip_k, "evac": evac, "ob": ob,
+        "st_alt": st_eng == "alt", "st_n": 0,
     }
 
     bias_sb = None
@@ -354,7 +361,7 @@ def gemm_fm_kernel(x_T, w, bias=None, w_layout="plain", gm=2, gn=2, gm0=8, xkc=2
 
     def budget(g, n):
         # 스테이징 y: 첫 그룹 것과 보통 그룹 것 하나, 또는 보통 그룹 것 셋이 동시에 살아 있다고 본다.
-        return nl.tile_size.sbuf_fmax_bytes - max(first_m(g, n) + g, 3 * g) * n * NT * 2 - 4 * mc - sbuf_slack
+        return nl.tile_size.sbuf_fmax_bytes - max(first_m(g, n) + g, 3 * g) * n * NT * ob - 4 * mc - sbuf_slack
 
     w_all_b = k_tiles * mc * MT * 2
     nc = _cdiv(k_tiles, xkc)
@@ -479,6 +486,10 @@ def _store(ctx, y_sb, j0, ng, c0, i0, n_i, o, width):
     out_T = ctx["out_T"]
     T = ctx["T"]
     st, st_e = ctx["st"], ctx["st_e"]
+    if ctx.get("st_alt"):
+        # 저장을 두 하드웨어 DGE(ScalarE, Sync 큐)에 번갈아 낸다(fp32 출력은 저장 바이트가 두 배다)
+        st_e = (nisa.engine.scalar, nisa.engine.sync)[ctx["st_n"] % 2]
+        ctx["st_n"] += 1
     a = ctx["tok0"] + c0 + o
     r0 = (ctx["m_lo"] + j0 + i0) * MT
     n_full = 0
@@ -666,7 +677,7 @@ def _gemm_fm_wstream(ctx, gm, sb_tiles, depth):
     skip_k = ctx["skip_k"]
     n_mg = _cdiv(mc, gm)
 
-    budget = nl.tile_size.sbuf_fmax_bytes - 3 * gm * NT * 2 - 4 * mc - 8192
+    budget = nl.tile_size.sbuf_fmax_bytes - 3 * gm * NT * ctx["ob"] - 4 * mc - 8192
     x_tile_b = k_tiles * NT * 2
     w_b = 2 * k_tiles * gm * MT * 2
     S = sb_tiles if sb_tiles > 0 else max(1, (budget - w_b) // x_tile_b)

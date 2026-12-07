@@ -31,6 +31,12 @@ head h는 특징 행 [h*dh, (h+1)*dh)이다.
 - 출력 저장 DMA: q, k는 GpSimd software DGE, v는 Sync 엔진 하드웨어 DGE. 전부 하드웨어 DGE 한 큐에 넣으면
   큐가 초당 약 35 GB에서 막혀 VectorE/ScalarE가 저장 버퍼를 기다렸다.
 - LNC=2에서는 토큰을 반씩 나눈다. 행렬곱 루프는 _WeightStream 한 곳에 있다(공용 SBUF 행렬곱 블록으로 바꿀 자리).
+- 잔차 x_T는 bf16 또는 fp32다(입력 dtype으로 고른다). fp32면 앞 커널은 LayerNorm을 반올림하지 않은 잔차로
+  하고(q, k, v는 bf16 그대로), 뒤 커널은 residual 덧셈을 fp32로 하고 fp32로 쓴다. LayerNorm의 바뀌는 곳은
+  ffn.py와 같다(fp32 1 행렬로 첫 블록 x 합, 평균 뺀 값을 x 덩어리에 제자리로). bf16 잔차의 명령과 출력은
+  fp32 경로를 넣기 전과 같다(칩에서 비트 단위로 확인). fp32 잔차는 블록마다 실을 x가 두 배라 그 DMA가 몰리는 동안
+  가중치 링(4칸)이 비어 Tensor Engine이 섰다. DMA 큐를 바꿔도(sync, act, static) 나아지지 않았고, 링을 8칸으로
+  깊게 하고 x를 16조각으로 나누면(X32_FRONT) bf16 판과 같은 시간이 된다. 뒤 커널은 링 6칸(X32_BACK_W_RING).
 
 가중치 배치(attn_tile_weight / attn_tile_qk_weight / attn_tile_v_weight_tm으로 만든다)
     w_t[o, p, k, i] = W'[o*128 + i, k*128 + p]    # W'는 nn.Linear.weight [d_out, d_in] (q, k는 행 순서를 바꾼 것)
@@ -47,6 +53,13 @@ F_MOV = 512        # moving free 한도 = PSUM bank 하나의 fp32 원소 수
 LN_CHUNK = 512     # LayerNorm 통계를 한 번에 구하는 토큰 수(PSUM bank 하나)
 W_CHUNK_TILES = 16  # 가중치 DMA 한 번에 싣는 수축 타일 수(bf16에서 partition당 4 KiB)
 SBUF_BYTES_TRN2 = 212984  # nl.tile_size.sbuf_fmax_bytes (Trn2, NKI 0.8.0)
+# fp32 잔차의 x 적재 DMA 경로(attn_front_fm의 x_dma="auto"). bf16 잔차는 컴파일러 기본(None) 그대로다.
+X32_DMA_DEFAULT = None
+# fp32 잔차에서 attn_front_fm의 "auto" 값(칩 측정으로 정했다. res32 보고 참고)
+X32_FRONT = {"tok_block": 512, "tok_block_v_only": 1024, "w_ring": 8, "x_dma_split": 16}
+# fp32 잔차에서 attn_back_fm의 (residual 재적재, 출력 저장) DMA 경로("auto")
+X32_BACK_DMA = (None, None)
+X32_BACK_W_RING = 6
 
 
 def _cdiv(a, b):
@@ -292,19 +305,29 @@ class _LayerNormFM:
     normalize를 LN 덩어리마다). 다른 일 사이에 하나씩 끼워 넣을 수 있다.
     """
 
-    def __init__(self, x_T, D, T, tok_per_sample, eps, s1p_sb, shift_sb, ln_chunk, keep_d, x_dma_split, presum):
+    def __init__(self, x_T, D, T, tok_per_sample, eps, s1p_sb, shift_sb, ln_chunk, keep_d, x_dma_split, presum,
+                 x_dma=None):
         Dt = D // P
         self.x_T, self.D, self.T, self.Dt = x_T, D, T, Dt
+        self.dma = _dma_kw(x_dma)          # x 적재 DMA 경로(None = 컴파일러 기본, 가중치와 같은 software DGE)
         self.tps, self.eps = tok_per_sample, eps
         self.s1p_sb, self.shift_sb = s1p_sb, shift_sb
         self.c, self.keep_d, self.split = ln_chunk, keep_d, x_dma_split
-        self.bf16, self.fp32 = x_T.dtype, nl.float32
+        # 잔차는 bf16 또는 fp32. 통계 조각(hi/lo, bf16 제곱)과 1 행렬은 bf16이다. fp32 잔차를 바로 행렬곱할 때는
+        # fp32 1 행렬을 쓴다(통계 행렬곱의 두 피연산자 dtype을 섞지 않는다).
+        self.xdt, self.bf16, self.fp32 = x_T.dtype, nl.bfloat16, nl.float32
+        assert self.xdt in (self.bf16, self.fp32), "x_T must be bf16 or fp32"
+        self.x32 = self.xdt == self.fp32
         self.ones = nl.ndarray((P, P), dtype=self.bf16, buffer=nl.sbuf)
         nisa.memset(dst=self.ones, value=1.0)
         self.ones32 = nl.ndarray((P, P), dtype=self.fp32, buffer=nl.sbuf)
         nisa.memset(dst=self.ones32, value=1.0)
-        self.x_sb = nl.ndarray((P, Dt, ln_chunk), dtype=self.bf16, buffer=nl.sbuf)
-        self.d_sb = nl.ndarray((P, Dt, ln_chunk), dtype=self.fp32, buffer=nl.sbuf) if keep_d else None
+        self.x_sb = nl.ndarray((P, Dt, ln_chunk), dtype=self.xdt, buffer=nl.sbuf)
+        if keep_d and self.x32:
+            # fp32 잔차: 평균을 뺀 값을 x 덩어리에 제자리로 쓴다(x는 합을 낸 뒤 타일마다 한 번만 읽힌다)
+            self.d_sb = self.x_sb
+        else:
+            self.d_sb = nl.ndarray((P, Dt, ln_chunk), dtype=self.fp32, buffer=nl.sbuf) if keep_d else None
         self.presum = presum
         self.rsqrt_engine = "scalar"
         self.sum_on_pe = False        # True면 평균용 합은 미리 더하지 않고 1 행렬곱 D/128번(bf16 x라 정확하다)
@@ -312,10 +335,15 @@ class _LayerNormFM:
         self.psum = _PsumAlloc()
 
     @staticmethod
-    def sbuf_bytes(D, ln_chunk, keep_d, presum):
+    def sbuf_bytes(D, ln_chunk, keep_d, presum, x_bytes=2):
         Dt = D // P
-        return 2 * Dt * ln_chunk + (4 * Dt * ln_chunk if keep_d else 0) + (0 if presum else 2 * Dt * ln_chunk) \
-            + 8 * 4 * ln_chunk
+        keep_sep = keep_d and x_bytes != 4         # fp32 잔차는 평균 뺀 값을 x 덩어리에 제자리로 쓴다
+        return x_bytes * Dt * ln_chunk + (4 * Dt * ln_chunk if keep_sep else 0) \
+            + (0 if presum else 2 * Dt * ln_chunk) + 8 * 4 * ln_chunk
+
+    def _sum_ones(self):
+        """x 타일을 바로 행렬곱하는 열 합의 stationary: bf16 x면 bf16 1 행렬, fp32 x면 fp32 1 행렬."""
+        return self.ones32 if self.x32 else self.ones
 
     def _d(self, k, s1, csz):
         """평균을 뺀 값 d_k = x_k - sum/D (fp32)."""
@@ -350,7 +378,7 @@ class _LayerNormFM:
                     k0, k1 = (Dt * g) // ns, (Dt * (g + 1)) // ns
                     nisa.dma_copy(dst=self.x_sb[0:P, k0:k1, 0:csz],
                                   src=self.x_T.ap(pattern=[[self.T, P], [P * self.T, k1 - k0], [1, csz]],
-                                                  offset=k0 * P * self.T + t0 + c0))
+                                                  offset=k0 * P * self.T + t0 + c0), **self.dma)
 
             def stats1(c0=c0, csz=csz, st=st):
                 s1 = self.psum.take()
@@ -363,7 +391,7 @@ class _LayerNormFM:
                                            data2=self.x_sb[0:P, k, 0:csz], op=nl.add)
                     self._col_sum(s1, self._hi_lo(acc, csz), csz, self.ones)
                 else:
-                    self._col_sum(s1, [self.x_sb[0:P, k, 0:csz] for k in range(Dt)], csz, self.ones)
+                    self._col_sum(s1, [self.x_sb[0:P, k, 0:csz] for k in range(Dt)], csz, self._sum_ones())
                 st["s1"] = s1
                 if fold and Dt > 1:
                     acc2 = nl.ndarray((P, c), dtype=fp32, buffer=nl.sbuf)
@@ -440,12 +468,12 @@ def _spread(steps, n_slots, frac=1.0):
 # attn_front_fm
 # ---------------------------------------------------------------------------
 
-def attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, keep_d, presum, w_ring, rope, v_token):
-    """partition당 SBUF 사용량 추정(바이트)."""
+def attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, keep_d, presum, w_ring, rope, v_token, x_bytes=2):
+    """partition당 SBUF 사용량 추정(바이트). x_bytes: 잔차 원소 크기(bf16 2, fp32 4)."""
     Dt = D // P
     vg = attn_v_group(F)
     return (2 * 2 * Dt * tok_block                               # hn 두 벌
-            + _LayerNormFM.sbuf_bytes(D, ln_chunk, keep_d, presum)
+            + _LayerNormFM.sbuf_bytes(D, ln_chunk, keep_d, presum, x_bytes)
             + 2 * w_ring * W_CHUNK_TILES * P                     # q, k (특징 우선 v) 가중치 링
             + (2 * 2 * Dt * vg if v_token else 0)                # 토큰 우선 v 가중치 링(두 벌)
             + (2 * 4 * tok_block * 2 if rope else 0)             # cos/sin 표 [P, 2, tb] fp32, 두 벌
@@ -457,13 +485,14 @@ def attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, keep_d, presum, w_ring, rop
 @nki.jit
 def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w=None, k_norm_w=None,
                   rope_T=None, head_dim=128, eps=1e-6, norm_eps=1e-6, layout="sample", v_layout="token",
-                  tok_block=512, w_ring=4, x_dma_split=4, ln_presum=True, ln_keep_d=True, rsqrt_engine="scalar",
+                  tok_block="auto", w_ring="auto", x_dma_split="auto", ln_presum=True, ln_keep_d=True, rsqrt_engine="scalar",
                   store_dma="qk_sw", w_dma=None, store_merge=True, qk_stat="pe", ln_sum_on_pe=False,
                   ln_presum_engine="vector", ln_spread=1.0, psum_ring=False, v_last=True, qk_defer=None,
-                  qk_store=None, first_block=None):
+                  qk_store=None, first_block=None, x_dma="auto"):
     """residual -> (q, k, v). 반환: 요청한 출력의 튜플, (q, k, v) 순서에서 가중치를 준 것만.
 
-    x_T:      [D, T] HBM bf16. T = B * L(샘플당 토큰), 샘플마다 토큰이 연속이다.
+    x_T:      [D, T] HBM bf16 또는 fp32. T = B * L(샘플당 토큰), 샘플마다 토큰이 연속이다. fp32면 LayerNorm을
+              반올림하지 않은 잔차로 한다. q, k, v는 어느 쪽이든 bf16이다.
     scale1p:  [B, D] (1 + scale), shift: [B, D]. float32 권장.
     wq_t, wk_t: attn_tile_qk_weight(q_proj/k_proj.weight, head_dim) [F/128, 128, D/128, 128] bf16. 없으면 None.
     wv_t:     v_layout="token"이면 attn_tile_v_weight_tm(v_proj.weight) [F/G, 128, D/128, G],
@@ -476,6 +505,9 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
     v_layout: "token"   -> v [L, B*F] (layout="sample") 또는 [T, F] ("global"). attention_fm의 v_layout="token"
               "feature" -> q와 같은 배치
     tok_block: 코어 안 토큰 블록. 가중치를 블록마다 한 번 다시 읽는다.
+    tok_block, w_ring, x_dma_split의 "auto": bf16 잔차면 512, 4, 4(예전 값 그대로), fp32 잔차면 X32_FRONT의 값이다.
+             fp32 잔차는 블록마다 실을 x가 두 배라, x DMA가 몰리는 동안 가중치 링이 비지 않게 링을 깊게 하고 x를 잘게
+             나눈다. q/k 없이 특징 우선 v만 내는 호출(마지막 층)은 LayerNorm이 시간을 정하므로 블록을 키운다.
     first_block: 첫 블록 크기(None이면 tok_block). 첫 LayerNorm이 끝나야 행렬곱이 시작하므로 작게 둘 수 있다.
     rsqrt_engine: "scalar"(기본) 또는 "gpsimd".
     store_dma, w_dma: 출력 저장/가중치 DMA 발행 경로("sync" = Sync 엔진의 하드웨어 DGE, None = 컴파일러 기본인
@@ -492,6 +524,8 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
              경로라 PSUM을 오래 잡지 않게).
     qk_store: "pair"(head마다 앞뒤 절반을 DMA 하나로) / "half"(절반 타일마다). None이면 RoPE 유무로 고른다
              (칩에서 cross 0.641 -> 0.600 ms로 pair가, self 1.502 -> 1.535 ms로 half가 빨랐다).
+    x_dma:    LayerNorm x 적재의 DMA 경로(_dma_kw: None, "sync", "act", "static"). "auto"는 bf16 잔차면 None(컴파일러
+             기본, 가중치와 같은 software DGE 큐), fp32 잔차면 X32_DMA_DEFAULT다.
     """
     D, T = x_T.shape
     B = scale1p.shape[0]
@@ -533,9 +567,18 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
     rope = rope_T is not None
     if rope:
         assert tuple(rope_T.shape) == (2, half, L), "rope_T must be [2, head_dim/2, tokens per sample]"
-    bf16, fp32 = x_T.dtype, nl.float32
+    bf16, fp32 = nl.bfloat16, nl.float32          # bf16: hn, q/k/v 출력. 잔차 x_T는 bf16 또는 fp32
+    assert x_T.dtype in (bf16, fp32), "x_T must be bf16 or fp32"
+    x_bytes = 4 if x_T.dtype == fp32 else 2
+    if tok_block == "auto":
+        v_only = len(qk) == 0 and not v_token
+        tok_block = X32_FRONT["tok_block_v_only" if v_only else "tok_block"] if x_bytes == 4 else 512
+    if w_ring == "auto":
+        w_ring = X32_FRONT["w_ring"] if x_bytes == 4 else 4
+    if x_dma_split == "auto":
+        x_dma_split = X32_FRONT["x_dma_split"] if x_bytes == 4 else 4
     ln_chunk = min(LN_CHUNK, tok_block)
-    need = attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, ln_keep_d, ln_presum, w_ring, rope, v_token)
+    need = attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, ln_keep_d, ln_presum, w_ring, rope, v_token, x_bytes)
     assert need <= nl.tile_size.sbuf_fmax_bytes, f"SBUF per partition: need ~{need} B; lower tok_block"
 
     outs = {}
@@ -557,7 +600,9 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
     norm_cols = {}
     # hn은 두 벌: 이번 블록 projection이 블록 내내 읽는 동안 다음 블록 LayerNorm이 다른 벌에 쓴다.
     hn_bufs = [nl.ndarray((P, Dt, tok_block), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
-    ln = _LayerNormFM(x_T, D, T, L, eps, s1p_sb, shift_sb, ln_chunk, ln_keep_d, x_dma_split, ln_presum)
+    if x_dma == "auto":
+        x_dma = X32_DMA_DEFAULT if x_bytes == 4 else None
+    ln = _LayerNormFM(x_T, D, T, L, eps, s1p_sb, shift_sb, ln_chunk, ln_keep_d, x_dma_split, ln_presum, x_dma)
     ln.rsqrt_engine = rsqrt_engine
     ln.sum_on_pe = ln_sum_on_pe
     ln.presum_engine = nisa.engine.gpsimd if ln_presum_engine == "gpsimd" else nisa.engine.vector
@@ -704,12 +749,14 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
             items += [(w, 2 * g), (w, 2 * g + 1)]
     stream = None
     if items:
-        ring = nl.ndarray((P, w_ring, W_CHUNK_TILES, P), dtype=x_T.dtype, buffer=nl.sbuf)
-        stream = _WeightStream(items * len(blocks), Dt, ring, x_T.dtype, w_dma, psum_main)
+        # 가중치 링은 가중치 dtype(bf16)이다. 잔차가 fp32여도 행렬곱은 bf16 hn과 bf16 가중치로 한다.
+        w_dt = items[0][0].dtype
+        ring = nl.ndarray((P, w_ring, W_CHUNK_TILES, P), dtype=w_dt, buffer=nl.sbuf)
+        stream = _WeightStream(items * len(blocks), Dt, ring, w_dt, w_dma, psum_main)
     vstream = None
     if v_items:
-        vring = nl.ndarray((P, 2, Dt, vg), dtype=x_T.dtype, buffer=nl.sbuf)
-        vstream = _WeightStream(v_items * len(blocks), Dt, vring, x_T.dtype, w_dma, psum_main)
+        vring = nl.ndarray((P, 2, Dt, vg), dtype=wv_t.dtype, buffer=nl.sbuf)
+        vstream = _WeightStream(v_items * len(blocks), Dt, vring, wv_t.dtype, w_dma, psum_main)
 
     pending = []   # 마무리(제곱합 행렬곱, rsqrt, RoPE, 저장)를 미룬 q/k 짝
     if qk_defer is None:
@@ -873,16 +920,19 @@ def _qk_pair(nm, g, acc_a, acc_b, tiles, norm, rope, cols, cs, blk_ones, inv_hd,
 # ---------------------------------------------------------------------------
 
 @nki.jit
-def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_block=512, w_ring=4,
-                 o_dma_split=4, out_dtype=None):
+def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_block=512, w_ring="auto",
+                 o_dma_split=4, out_dtype=None, x_dma="auto", out_dma="auto"):
     """out = x + gate * (W_o o). 반환: [D, T], x_T와 같은 dtype(out_dtype로 바꿀 수 있다, 검증용).
 
-    x_T:   [D, T] HBM bf16 (T = B * L).
+    x_T:   [D, T] HBM bf16 또는 fp32 (T = B * L). fp32면 residual 덧셈을 반올림하지 않은 잔차로 하고 fp32로 쓴다.
     o_T:   어텐션 출력 bf16. o_layout "sample"이면 [B*F, L]([B, F, L] 연속, attention_fm 출력 그대로),
            "global"이면 [F, T].
     gate:  [B, D] float32 권장.
     wo_t:  attn_tile_weight(output_proj.weight) [D/128, 128, F/128, 128] bf16.
     tok_block: 코어 안 토큰 블록. first_block: 첫 블록만 작게 해서 첫 행렬곱까지의 적재 지연을 줄인다.
+    x_dma, out_dma: residual 재적재와 출력 저장의 DMA 경로(_dma_kw). "auto"는 bf16 잔차면 None(컴파일러 기본),
+             fp32 잔차면 X32_BACK_DMA다(칩에서 sync/act/static 조합이 모두 기본보다 느렸다).
+    w_ring:  가중치 링 깊이. "auto"는 bf16 잔차면 4, fp32 잔차면 X32_BACK_W_RING(잔차 DMA가 두 배라 링을 깊게 한다).
     """
     D, T = x_T.shape
     B = gate.shape[0]
@@ -897,8 +947,16 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
     else:
         assert o_layout == "sample", "o_layout must be 'sample' or 'global'"
         assert tuple(o_T.shape) == (B * F, L), "o_T must be [B*F, L] for o_layout='sample'"
-    bf16, fp32 = x_T.dtype, nl.float32
+    xdt, fp32 = x_T.dtype, nl.float32          # 잔차 dtype(bf16 또는 fp32). o 버퍼는 o_T의 dtype(bf16)
+    assert xdt in (nl.bfloat16, fp32), "x_T must be bf16 or fp32"
     o_dt = x_T.dtype if out_dtype is None else out_dtype
+    if w_ring == "auto":
+        w_ring = X32_BACK_W_RING if xdt == fp32 else 4
+    if x_dma == "auto":
+        x_dma = X32_BACK_DMA[0] if xdt == fp32 else None
+    if out_dma == "auto":
+        out_dma = X32_BACK_DMA[1] if xdt == fp32 else None
+    xr_kw, out_kw = _dma_kw(x_dma), _dma_kw(out_dma)
     out = nl.ndarray((D, T), dtype=o_dt, buffer=nl.shared_hbm)
 
     # 첫 블록은 작게(o 적재를 빨리 끝내 행렬곱을 일찍 시작), 나머지는 크게(가중치 재적재를 줄인다)
@@ -917,7 +975,7 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
 
     gate_sb = nl.ndarray((P, B, Dt), dtype=fp32, buffer=nl.sbuf)
     # o 블록은 두 벌: 이번 블록을 읽는 동안 다음 블록을 싣는다.
-    o_bufs = [nl.ndarray((P, Ft, tb_max), dtype=bf16, buffer=nl.sbuf) for _ in range(min(2, len(blocks)) or 1)]
+    o_bufs = [nl.ndarray((P, Ft, tb_max), dtype=o_T.dtype, buffer=nl.sbuf) for _ in range(min(2, len(blocks)) or 1)]
     ring = nl.ndarray((P, w_ring, W_CHUNK_TILES, P), dtype=wo_t.dtype, buffer=nl.sbuf)
 
     def load_o(o_sb, t0, tb):
@@ -945,8 +1003,8 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
         tiles = _tok_tiles(tb)
         segs = _segments(t0, tb, L)
         for j in range(Dt):
-            xr = nl.ndarray((P, tb_max), dtype=bf16, buffer=nl.sbuf)
-            nisa.dma_copy(dst=xr[0:P, 0:tb], src=x_T[j * P:(j + 1) * P, t0:t0 + tb])
+            xr = nl.ndarray((P, tb_max), dtype=xdt, buffer=nl.sbuf)
+            nisa.dma_copy(dst=xr[0:P, 0:tb], src=x_T[j * P:(j + 1) * P, t0:t0 + tb], **xr_kw)
             accs = stream.tile(o_sb, tiles)
             if j == 0 and bi + 1 < len(blocks):
                 # 다음 블록 o는 이번 블록 첫 타일을 시작한 뒤 낸다(다른 벌이라 기다림이 없다)
@@ -960,5 +1018,5 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
                     nisa.scalar_tensor_tensor(dst=res[0:P, lo:hi], data=accs[n][0:P, lo - n0:hi - n0],
                                               op0=nl.multiply, operand0=gate_sb[0:P, b, j:j + 1], op1=nl.add,
                                               operand1=xr[0:P, lo:hi])
-            nisa.dma_copy(dst=out[j * P:(j + 1) * P, t0:t0 + tb], src=res[0:P, 0:tb])
+            nisa.dma_copy(dst=out[j * P:(j + 1) * P, t0:t0 + tb], src=res[0:P, 0:tb], **out_kw)
     return out
