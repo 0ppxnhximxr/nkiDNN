@@ -6,10 +6,14 @@
    ratio = err / emu <= RATIO_MAX(1.5, 커널 합격 기준).
 3. 국소 실패: 토큰 축을 TILE(128)개씩 자른 열 타일마다 상대 L2를 구해 그 최악값이 TILE_FACTOR_MAX(2) x err 이하
    (스펙 7절 제안값. 조사 실측은 1.09배 이하).
-4. 갱신항(참고값): 잔차형 커널이 fp32를 낼 때 (out - x)를 기준 갱신항과 비교한 비율. 검증용 fp32 출력 변형은 SBUF
-   계획이 실제 구성과 다를 수 있어(K1-T2의 계획 고정 전) 판정에 넣지 않고 기록만 한다.
-문제의 판정은 모든 출력이 1~3을 지킬 때 PASS다. 그 전에 출력의 개수, shape, dtype이 기대와 같아야 한다(다르면 FAIL.
-브로드캐스트로 엉뚱한 shape이 비교되거나, out_dtype을 무시한 커널 때문에 갱신항 비교가 조용히 빠지지 않게).
+4. 갱신항: 잔차형 커널이 fp32를 낼 때 (out - x)를 기준 갱신항과 비교한 비율과 타일 최악값.
+   - fp32 잔차(res=fp32)는 fp32 출력이 실제 구성이라 판정에 넣는다(upd_binding): 비율 <= 1.5, 타일 <= 2 x 전체.
+     잔차가 크면 출력 전체의 오차는 잔차가 덮어 갱신항의 오류를 보지 못하므로 이것이 주 판정이다.
+   - bf16 잔차에 out_dtype=float32를 준 검증용 변형은 SBUF 계획이 실제 구성과 다를 수 있어(K1-T2의 계획 고정 전)
+     판정에 넣지 않고 기록만 한다.
+문제의 판정은 모든 출력이 1~4(판정에 넣는 것)를 지킬 때 PASS다. 그 전에 출력의 개수, shape, dtype이 기대와 같아야
+한다(다르면 FAIL. 브로드캐스트로 엉뚱한 shape이 비교되거나, out_dtype을 무시한 커널 때문에 갱신항 비교가 조용히 빠지지
+않게).
 """
 
 from dataclasses import dataclass, field
@@ -34,6 +38,7 @@ class Item:
     axis: int = -1
     valid: object = None
     upd: tuple = None
+    upd_binding: bool = False
     expect_dtype: str = None
     extra: dict = field(default_factory=dict)
 
@@ -121,8 +126,15 @@ def judge_item(it):
         u, u_ref, u_emu = (_sel(a, it.axis, it.valid) for a in (u, u_ref, u_emu))
         ue, uemu = rel(u, u_ref), rel(u_emu, u_ref)
         uw, _ = tile_errors(u, u_ref, it.axis)
-        m.update(upd_err=_num(ue), upd_emu_err=_num(uemu), upd_ratio=_num(ue / uemu if uemu > 0 else float("inf")),
-                 upd_worst_tile_err=_num(uw), upd_judged=False)
+        ur = ue / uemu if uemu > 0 else (0.0 if ue == 0 else float("inf"))
+        utf = uw / ue if ue > 0 else 0.0
+        m.update(upd_err=_num(ue), upd_emu_err=_num(uemu), upd_ratio=_num(ur), upd_worst_tile_err=_num(uw),
+                 upd_tile_factor=_num(utf), upd_judged=bool(it.upd_binding))
+        if it.upd_binding:
+            if not ur <= RATIO_MAX:
+                reasons.append(f"{it.name}: update-term ratio {ur:.3g} > {RATIO_MAX}")
+            if not utf <= TILE_FACTOR_MAX:
+                reasons.append(f"{it.name}: update-term worst tile {uw:.3g} = {utf:.3g} x err > {TILE_FACTOR_MAX}")
     m.update(it.extra)
     return m, reasons
 

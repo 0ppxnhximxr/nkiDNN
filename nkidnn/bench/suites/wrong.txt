@@ -66,3 +66,5 @@ front:D=256,L=4173,B=2,inp=tiny,wrong=eps
 front:D=256,L=4173,B=2,inp=tiny,wrong=normeps
 cross:D=512,N=512,L=4173,B=2,inp=tiny,wrong=eps
 cross:D=512,N=512,L=4173,B=2,inp=tiny,wrong=normeps
+# gemm fp32 출력(패치 임베딩을 fp32 잔차로 낼 때): K 타일 하나 빼먹기
+gemm:D=64,O=384,T=4173,out=fp32,wrong=skip_k

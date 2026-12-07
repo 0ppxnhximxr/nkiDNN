@@ -1,9 +1,10 @@
 """gemm 드라이버: `gemm_fm`(nkidnn/kernels/gemm.py). out_T[O, T] = W x_T (+ bias).
 
-기술자: `gemm:D=<d_in>,O=<d_out>,T=<토큰>,bias=0|1,wlay=plain|tiles`
+기술자: `gemm:D=<d_in>,O=<d_out>,T=<토큰>,bias=0|1,wlay=plain|tiles,out=bf16|fp32`
+- out=fp32: out_dtype=float32(fp32 잔차 구성의 패치 임베딩. PSUM 값을 반올림 없이 쓴다).
 입력: x [T, D] ~ N(0, 1), W [O, D] ~ N(0, 1/D), bias [O] ~ N(0, 0.25). 모두 bf16 값.
 기준(fp64): x W^T + bias.
-모사(F.linear bf16): r16(x W^T + bias) 한 번(fp32 누산).
+모사(F.linear bf16): r16(x W^T + bias) 한 번(fp32 누산). out=fp32여도 분모는 같다(torch BF16 선형층의 출력은 bf16).
 틀린 변형: skip_k(인자 K 타일 번호, 기본 0. 커널의 검증용 인자 skip_k로 그 K 타일을 빼먹는다. -1이면 안 뺀다),
     tail(마지막 128토큰 열 타일의 입력 x를 (1 + 인자)배, 기본 0.01. 그 토큰들만 상대 1% 틀린다. T=4173이면 전체 비율은
     1.5 아래에 머물고 타일 판정만 거른다. 국소 실패 판정의 음성 대조).
@@ -24,6 +25,7 @@ KEYS = (
     Key("T", int, doc="토큰 수"),
     Key("bias", int, 0, (0, 1)),
     Key("wlay", str, "plain", ("plain", "tiles"), doc="가중치 배치(plain: [D, O], tiles: arrange_weight)"),
+    Key("out", str, "bf16", ("bf16", "fp32"), doc="출력 dtype(fp32: out_dtype=float32)"),
 )
 OPTS = (Key("gm", int, None), Key("gn", int, None), Key("gm0", int, None), Key("xkc", int, None),
         Key("w_mode", str, None), Key("evac", str, None), Key("strict", int, None), Key("depth", int, None),
@@ -76,6 +78,9 @@ def kernel_call(p, x):
     args = {"x_T": bf(x["x"].T.copy()), "w": w_T}
     if x["b"] is not None:
         args["bias"] = x["b"]
+    if p.out == "fp32":
+        import nki.language as nl
+        kw["out_dtype"] = nl.float32
     return Call(gemm_fm, args, kw)
 
 
@@ -98,5 +103,5 @@ def run(p, x, mode, art_dir=None):
 
 
 def items(p, x, outs, ref, emu):
-    return outputs_items(["out"], outs,
-                         lambda n, o: Item(n, o, ref[n], emu[n], axis=1, expect_dtype="bfloat16"))
+    want = "float32" if p.out == "fp32" else "bfloat16"
+    return outputs_items(["out"], outs, lambda n, o: Item(n, o, ref[n], emu[n], axis=1, expect_dtype=want))

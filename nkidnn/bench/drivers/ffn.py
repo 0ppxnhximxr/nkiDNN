@@ -1,9 +1,11 @@
 """ffn 드라이버: `ffn_half_fm`(nkidnn/kernels/ffn.py). out = x + gate * (W2 act(W1 h + b1) + b2), h = LN(x)(1+scale) + shift.
 
-기술자: `ffn:D=,H=,L=,B=,act=gelu|gelu_tanh|silu|relu|identity,bias=0|1,res=bf16|fp32,out=bf16|fp32,
-    inp=bal|big|tiny`
-- res: 잔차(x_T) dtype. fp32 잔차는 FP32 잔차 작업이 머지된 커널에서만 의미가 있다(머지 전 커널은 bf16 잔차만 안다).
+기술자: `ffn:D=,H=,L=,B=,act=gelu|gelu_tanh|silu|relu|identity,bias=0|1,norm=layer|rms,res=bf16|fp32,out=bf16|fp32,
+          inp=bal|big|tiny`
+- res: 잔차(x_T) dtype. res=fp32면 출력도 fp32이고 갱신항이 판정에 들어간다(judge.py).
 - out: 출력 dtype. res=bf16, out=fp32는 검증용 변형(out_dtype=float32)이고 갱신항(참고값)을 함께 기록한다.
+- norm: 정규화. rms는 MOSS용으로 커널에 아직 없다(K1-T3). 커널에 norm="rms"를 넘기고, 기준·모사는 LayerNorm 대신
+  RMSNorm(가중치는 호스트가 1+scale에 접는다)으로 계산한다. 모사의 RMSNorm 반올림 자리는 커널이 생긴 뒤 torch와 대조한다.
 - inp: 입력 분포(_common.residual). 기본은 res=fp32면 big, 아니면 bal.
 입력: 잔차(_common.residual), 변조 scale·shift·gate, W1 [H, D], W2 [D, H], bias b1 [H], b2 [D](bias=1). bf16 값.
 기준(fp64): 위 식 그대로.
@@ -29,6 +31,7 @@ KEYS = (
     Key("D", int), Key("H", int), Key("L", int, doc="샘플당 토큰"), Key("B", int, 1),
     Key("act", str, "gelu", tuple(ACTS)),
     Key("bias", int, 0, (0, 1)),
+    Key("norm", str, "layer", ("layer", "rms")),
     Key("res", str, "bf16", ("bf16", "fp32")),
     Key("out", str, "bf16", ("bf16", "fp32")),
     inp_key(),
@@ -71,13 +74,13 @@ def _y(h, x, act):
 
 
 def ref_fp64(p, x):
-    h = modulate(x["x"], 1.0 + x["scale"].astype(np.float64), x["shift"], EPS)
+    h = modulate(x["x"], 1.0 + x["scale"].astype(np.float64), x["shift"], EPS, p.norm)
     upd = x["gate"][:, None, :] * _y(h, x, p.act)
     return {"out": to_fm(x["x"] + upd), "upd": to_fm(upd)}
 
 
 def ref_bf16_emul(p, x):
-    he = modulate_emul(x["x"], x["scale"], x["shift"], p.res, EPS)
+    he = modulate_emul(x["x"], x["scale"], x["shift"], p.res, EPS, p.norm)
     a = linear_emul(he, x["w1"], x["b1"])
     g = r16(ACTS[p.act](a))
     y = linear_emul(g, x["w2"], x["b2"])
@@ -90,7 +93,7 @@ def torch_bf16(p, x):
     from nkidnn.bench import torchref as tr
     F = tr.torch().nn.functional
     xt = tr.residual(x["x"], p.res)
-    h = tr.normalize(xt, x["scale"], x["shift"], EPS)
+    h = tr.normalize(xt, x["scale"], x["shift"], EPS, p.norm)
     b1 = None if x["b1"] is None else tr.t16(x["b1"])
     b2 = None if x["b2"] is None else tr.t16(x["b2"])
     y = F.linear(tr.act(p.act, F.linear(h, tr.t16(x["w1"]), b1)), tr.t16(x["w2"]), b2)
@@ -111,6 +114,8 @@ def kernel_call(p, x):
         args["b2"] = x["b2"]
     kw = kw_opts(p, BOOL_OPTS)
     kw["act"] = p.act
+    if p.norm != "layer":
+        kw["norm"] = p.norm                     # 아직 커널에 없는 인자(K1-T3). 묶음에서는 todo로 둔다
     if p.out == "fp32" and p.res == "bf16":
         kw["out_dtype"] = nl.float32
     return Call(ffn_half_fm, args, kw)

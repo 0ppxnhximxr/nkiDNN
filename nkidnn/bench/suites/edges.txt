@@ -186,6 +186,24 @@ cross:D=512,N=300,L=4173,B=2
 cross:D=512,N=1000,L=4173,B=2
 cross:D=512,N=512,L=4173,B=2,pad=1
 
+# ---- fp32 잔차(res=fp32, 출력도 fp32. 갱신항이 판정에 들어간다. 기본 입력 inp=big). 패치 임베딩은 fp32 출력
+ffn:D=256,H=1024,L=4173,B=2,res=fp32,out=fp32,lnc=1
+ffn:D=256,H=1024,L=4173,B=2,res=fp32,out=fp32
+ffn:D=384,H=1536,L=4173,B=2,res=fp32,out=fp32
+ffn:D=256,H=1024,L=4173,B=2,res=fp32,out=fp32,inp=bal
+back:D=256,L=4173,B=2,res=fp32,out=fp32,lnc=1
+back:D=256,L=4173,B=2,res=fp32,out=fp32
+back:D=384,L=4173,B=2,res=fp32,out=fp32
+front:D=256,L=4173,B=2,res=fp32,lnc=1
+front:D=256,L=4173,B=2,res=fp32
+front:D=256,L=4173,B=2,proj=q,res=fp32
+front:D=256,L=4173,B=2,proj=v,res=fp32
+cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,lnc=1
+cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32
+cross:D=512,N=77,L=4173,B=2,res=fp32,out=fp32
+gemm:D=64,O=384,T=4173,out=fp32
+gemm:D=200,O=300,T=777,out=fp32
+
 # ---- 알려진 결함: cross_half_fm의 apply_lag(기본 7 TE 슬롯)가 짧은 단계에서 생산자보다 늦게 나가 출력이 NaN이다.
 #      F/128 = 2([INV] 2.2)와, F = 512에서 코어 하나가 맡는 토큰이 256개 이하일 때(V-T1에서 찾음). K1-T4가 고친다.
 cross:D=256,F=256,N=512,L=600,B=1,out=fp32  xfail 알려진 결함(apply_lag, F/128=2), K1-T4

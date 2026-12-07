@@ -4,10 +4,18 @@
         [--torch-check] [--prepare] [--force] [--warmup N] [--iters N] [--rounds N] [--profile]
     gate <묶음 이름|파일> [--mode ...] [-j N] [--timeout 초] [--out 파일] [--filter 문자열] [--part K/N]
         [--torch-check auto|none|first|all] [--prepare] [--force] [--warmup N] [--iters N] [--rounds N] [--profile]
+        [--golden-save [이름]] [--golden 이름]
     list <묶음 이름|파일> [--part K/N]   묶음의 문제(정규형)와 기대를 출력한다(실행하지 않는다)
     show "<문제>"                  정규형, 해시, 이 문제에 걸 수 있는 틀린 변형
     denom ["<문제>" ...] [--suite 묶음] [--out 파일]
                                    모사 분모와 실제 torch BF16 분모의 대조(커널 없이, 인스턴스 CPU)
+    compare --suite 묶음 [--mode ...] [--old 커밋] [--new 커밋] [--results 파일]
+                                   같은 문제의 두 기록(판정, 비율, 출력 바이트, 시간) 대조
+  golden(회귀 비교, nkidnn/bench/golden.py): 기준 커밋에서 `gate <묶음> --golden-save`로 출력 해시를 기록하고, 나중에
+  `gate <묶음> --golden <이름>`으로 바이트 대조한다. fp32 잔차 구성의 회귀 기준은 수치 판정과 이 바이트 대조 둘이다.
+  잔차를 다시 쓰는 커널(ffn, back, cross)은 res=fp32, inp=big(기본)에서 bf16 반올림이 수치로 걸리지만(xround, outround),
+  출력이 bf16인 front의 잔차 반올림은 바이트 대조만 거른다(묶음의 golden_only 변형이 그 음성 대조. --golden이 없으면
+  고르지 않는다).
 
 시뮬레이터(WSL):
     OMP_NUM_THREADS=1 bash scripts/sim.sh -m nkidnn.bench gate edges --mode sim -j 6
@@ -82,6 +90,9 @@ def _prepare_env(p, mode="sim"):
 
 def _opts(a, **extra):
     o = {k: getattr(a, k) for k in ("prepare", "force", "warmup", "iters", "rounds", "profile")}
+    for k in ("golden_save", "golden"):
+        if getattr(a, k, None) is not None:
+            o[k] = getattr(a, k)
     o.update(extra)
     return o
 
@@ -145,7 +156,10 @@ def cmd_list(a):
     counts = {}
     for e in entries:
         tag = {"normal": "", "base": f"  (auto: {e.note})", "xfail": f"  xfail {e.note}",
-               "assert": f"  expect_assert {e.note}", "wrong": "  (expect FAIL, base must PASS)"}[e.kind]
+               "assert": f"  expect_assert {e.note}", "wrong": "  (expect FAIL, base must PASS)",
+               "todo": f"  todo {e.note}"}[e.kind]
+        if e.golden_only:
+            tag += "  golden_only"
         if e.expect_ms is not None:
             tag += f"  expect_ms {e.expect_ms} +-{100 * e.ms_tol:g}%"
         print(f"{e.lineno:4d} {e.problem.canon()}{tag}")
@@ -208,6 +222,23 @@ def cmd_denom(a):
     return 0 if ok_all else 1
 
 
+def cmd_compare(a):
+    from nkidnn.bench.compare import compare
+    from nkidnn.bench.gate import load_suite
+    try:
+        _, entries = load_suite(a.suite)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"bad suite: {e}", file=sys.stderr)
+        return 2
+    seen, probs = set(), []
+    for e in entries:
+        if e.problem.get("wrong") is None and e.problem.canon() not in seen:
+            seen.add(e.problem.canon())
+            probs.append(e.problem)
+    compare(probs, a.mode, a.results, a.old, a.new, log=lambda s: print(s, flush=True))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m nkidnn.bench", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -230,6 +261,9 @@ def main(argv=None):
     g.add_argument("--filter", default=None,
                    help="정규형에 이 문자열이 든 줄만(남는 틀린 변형의 base는 보통 줄이든 자동 base든 함께)")
     g.add_argument("--part", default=None, help="K/N: 묶음의 K번째 조각만(칩 작업 하나를 10분 안에 끝내려고)")
+    g.add_argument("--golden-save", nargs="?", const=True, default=None, metavar="NAME",
+                   help="출력 해시를 golden/<NAME>에 기록(이름을 빼면 커밋 앞 12자리)")
+    g.add_argument("--golden", default=None, metavar="NAME", help="golden/<NAME>과 출력 바이트를 대조")
     g.add_argument("--torch-check", default="auto", choices=["auto", "none", "first", "all"],
                    help="분모 대조: auto(chip이면 드라이버마다 첫 큰 문제, 아니면 안 함), first, all, none")
     _perf_args(g)
@@ -242,8 +276,15 @@ def main(argv=None):
     de.add_argument("problem", nargs="*")
     de.add_argument("--suite", default=None, help="묶음의 모든 문제(wrong·lnc를 뺀 base마다 한 번)")
     de.add_argument("--out", default=None, help="결과 JSONL 파일(주면 기록한다)")
+    co = sub.add_parser("compare")
+    co.add_argument("--suite", required=True)
+    co.add_argument("--mode", default="chip", choices=["sim", "chip", "perf"])
+    co.add_argument("--old", default=None, help="old 기록의 커밋 앞자리(없으면 커널 소스가 다른 직전 기록)")
+    co.add_argument("--new", default=None, help="new 기록의 커밋 앞자리(없으면 가장 최근)")
+    co.add_argument("--results", default=None, help="결과 JSONL 파일(기본: results.default_path())")
     a = ap.parse_args(argv)
-    return {"run": cmd_run, "gate": cmd_gate, "list": cmd_list, "show": cmd_show, "denom": cmd_denom}[a.cmd](a)
+    return {"run": cmd_run, "gate": cmd_gate, "list": cmd_list, "show": cmd_show, "denom": cmd_denom,
+            "compare": cmd_compare}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -119,9 +119,18 @@ def rope_split_half(x, cos, sin):
     return np.concatenate([a * cos - b * sin, b * cos + a * sin], axis=-1)
 
 
-def modulate(x, s1p, shift, eps=1e-6):
-    """x [B, L, D] -> LN(x)(1+scale) + shift. s1p, shift [B, D]."""
-    return layer_norm(x, eps) * s1p[:, None, :] + shift[:, None, :]
+def norm_fn(norm):
+    """'layer'(affine 없는 LayerNorm) 또는 'rms'(가중치 없는 RMSNorm. 가중치는 호스트가 1+scale에 접는다)."""
+    if norm == "layer":
+        return layer_norm
+    if norm == "rms":
+        return lambda x, eps=1e-6: x / np.sqrt((x ** 2).mean(-1, keepdims=True) + eps)
+    raise ValueError(norm)
+
+
+def modulate(x, s1p, shift, eps=1e-6, norm="layer"):
+    """x [B, L, D] -> N(x)(1+scale) + shift. s1p, shift [B, D]. N은 LayerNorm 또는 RMSNorm."""
+    return norm_fn(norm)(x, eps) * s1p[:, None, :] + shift[:, None, :]
 
 
 def sdpa(q, k, v, scale, qchunk=256):
@@ -139,11 +148,13 @@ def sdpa(q, k, v, scale, qchunk=256):
 
 # ----------------------------------------------------------------------------- PyTorch BF16 모사
 
-def modulate_emul(x, scale, shift, res, eps=1e-6):
-    """normalize(): LN -> *(1+scale) -> +shift -> 계산 dtype(bf16). x는 잔차 값(res dtype의 값), scale/shift bf16 값."""
+def modulate_emul(x, scale, shift, res, eps=1e-6, norm="layer"):
+    """normalize(): N -> *(1+scale) -> +shift -> 계산 dtype(bf16). x는 잔차 값(res dtype의 값), scale/shift bf16 값.
+    norm='rms'는 같은 자리에서 반올림한다(MOSS 기준 구현과의 대조는 RMS 커널이 생긴 뒤에 한다)."""
+    nf = norm_fn(norm)
     if res == "bf16":
-        return r16(r16(r16(layer_norm(x, eps)) * r16(1.0 + scale)[:, None, :]) + shift[:, None, :])
-    return r16(layer_norm(x, eps) * r16(1.0 + scale)[:, None, :] + shift[:, None, :])
+        return r16(r16(r16(nf(x, eps)) * r16(1.0 + scale)[:, None, :]) + shift[:, None, :])
+    return r16(nf(x, eps) * r16(1.0 + scale)[:, None, :] + shift[:, None, :])
 
 
 def linear_emul(h16, w, b=None):

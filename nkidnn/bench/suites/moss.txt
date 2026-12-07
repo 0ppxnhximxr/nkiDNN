@@ -1,0 +1,40 @@
+# moss: MOSS-Image 형상(D 3072, head 24, dh 128, H 8192, 잔차 fp32, 배치 1). N은 샘플당 토큰(이미지 + 텍스트 버킷):
+# 4224 = 1024² + 128, 8192 = 1024² + 4096, 12377 = 1456²(8281) + 4096, 20480 = 2048² + 4096. LNC 2.
+# 아직 커널에 없는 기능은 `todo <태스크>`로 둔다(PASS가 아니면 TODO, PASS면 TODO_PASS로 게이트 실패 = todo를 지울 때).
+# 드라이버가 아직 없는 것(gate형 FFN `ffn_glu_fm`, K3-T2)은 줄이 없다. 그 드라이버를 만들 때 이 묶음에 더한다.
+#   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/remote/corerun.sh 0 bash ~/nkidnn/remote/run.sh \
+#       ~/nkidnn/bench/remote/bench.py gate moss --mode chip --part k/6
+
+# ---- 패치 임베딩(128 -> 3072, bias, fp32 출력), 텍스트 임베딩(4096 -> 3072, bias)
+gemm:D=128,O=3072,T=4096,bias=1,out=fp32
+gemm:D=128,O=3072,T=16384,bias=1,out=fp32
+gemm:D=4096,O=3072,T=4096,bias=1,out=fp32
+
+# ---- 어텐션 뒷단(출력 projection + gate + fp32 잔차). bias(텍스트 블록)는 커널 인자가 아직 없다
+back:D=3072,L=4224,B=1,res=fp32,out=fp32
+back:D=3072,L=8192,B=1,res=fp32,out=fp32
+back:D=3072,L=12377,B=1,res=fp32,out=fp32
+back:D=3072,L=20480,B=1,res=fp32,out=fp32
+
+# ---- 셀프 어텐션(head 24, 마스크 없음). 일반 경로의 긴 길이는 SBUF 계획 assert가 난다(K2-T6이 고친다)
+attn:G=24,Tq=4224,kernel=a2
+attn:G=24,Tq=8192,kernel=a2
+attn:G=24,Tq=12377,kernel=a2
+attn:G=24,Tq=20480,kernel=a2
+attn:G=24,Tq=4224,path=general,kernel=a2
+attn:G=24,Tq=8192,path=general,kernel=a2
+attn:G=24,Tq=20480,path=general,kernel=a2  todo K2-T6
+# ---- 키 마스크(버킷으로 채운 텍스트 키를 뺀다. key_mask, mask_tail은 K2-T2가 커널에 넣는다)
+attn:G=24,Tq=4224,mtail=128,kv=4158,kernel=a2  todo K2-T2
+attn:G=24,Tq=4224,mtail=128,kv=4158,path=general,kernel=a2  todo K2-T2
+attn:G=24,Tq=8192,mtail=4096,kv=6145,kernel=a2  todo K2-T2
+
+# ---- 앞단(q, k, v). D 3072는 attn_front_fm의 기본 계획이 SBUF를 넘는다(K1-T2의 자동 계획). RMSNorm은 K1-T3
+front:D=3072,L=4224,B=1,res=fp32  todo K1-T2
+front:D=3072,L=4224,B=1,norm=rms,res=fp32  todo K1-T3
+# 마지막 층(RMSNorm, 이미지 토큰만, 출력 128을 256으로 채운 꼴)
+front:D=3072,F=256,L=4096,B=1,proj=v,norm=rms,res=fp32  todo K1-T3
+
+# ---- FFN: MOSS는 gate형(SiTU)이라 ffn_glu 드라이버가 필요하다(K3-T2). 아래는 같은 폭의 가지 하나 FFN(SBUF 계획 확인용)
+ffn:D=3072,H=8192,L=4224,B=1,res=fp32,out=fp32
+ffn:D=3072,H=8192,L=4224,B=1,norm=rms,res=fp32,out=fp32  todo K1-T3

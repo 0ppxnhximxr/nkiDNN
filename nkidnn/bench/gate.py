@@ -8,10 +8,17 @@
                                         기대값의 +-허용 비율(기본 0.02) 안(PERF_OK, 벗어나면 PERF_OFF로 게이트 실패).
                                         잠금 밖에서 잰 시간은 PERF_INFO(참고값). 실패 꼬리표는 아니지만 게이트는
                                         종료 코드 4(시간 미확정)로 끝난다
+    <문제>  todo <태스크>               아직 없는 기능(커널 인자가 없음 등). PASS가 아니면 TODO(게이트 실패 아님),
+                                        PASS면 TODO_PASS로 게이트 실패(기능이 들어왔으니 todo를 지우라는 뜻)
     <문제 + wrong=이름[:인자]>          틀린 변형. 기대: 변형은 판정 FAIL, 같은 문제의 변형 없는 판(base)은 PASS.
                                         base는 게이트가 자동으로 더 돌린다. 변형이 PASS면 MISSED, base가 PASS가
                                         아니면 BASEFAIL로 게이트 실패(base가 원래 틀려서 걸린 것을 변형이 걸렀다고
-                                        세지 않는다).
+                                        세지 않는다). --golden이 있으면 base 기록과 바이트가 달라도 걸러진 것이다.
+    <문제 + wrong=...>  golden_only     --golden이 있을 때만 고르는 틀린 변형(없으면 --filter처럼 고르지 않고 그
+                                        수를 알린다). 수치 판정으로 가를 수 없는 틀림(출력이 bf16인 front의
+                                        xround 등, golden.py)
+golden(회귀 비교, golden.py): --golden-save [이름]은 상태 ok인 문제의 출력 해시를 기록하고, --golden 이름은 같은 모드의
+기록과 바이트 대조한다. 다르면 GOLDEN_DIFF, 기록이 없으면 NOGOLDEN으로 게이트 실패.
 실행 방식
 - sim: 문제마다 하위 프로세스(`python -m nkidnn.bench run ... --json --no-record`)를 -j개까지 함께 띄운다. 그 환경에는
   문제의 LNC를 NEURON_LOGICAL_NC_CONFIG로 두고, OMP/OPENBLAS/MKL 스레드가 정해져 있지 않으면 1로 둔다(병렬
@@ -57,7 +64,7 @@ from nkidnn.bench.problem import parse
 
 SUITES = Path(__file__).resolve().parent / "suites"
 GATE_FAIL = {"FAIL", "ERROR", "ASSERT", "TIMEOUT", "CRASH", "XPASS", "MISSED", "BASEFAIL", "BADXFAIL", "NOASSERT",
-             "DENOM", "PERF_OFF", "UNJUDGED"}
+             "DENOM", "PERF_OFF", "UNJUDGED", "GOLDEN_DIFF", "NOGOLDEN", "TODO_PASS"}
 EXIT_PASS, EXIT_FAIL, EXIT_USAGE, EXIT_NOTHING, EXIT_UNCONFIRMED, EXIT_EMPTY_PART = 0, 1, 2, 3, 4, 5
 VERDICT = {EXIT_PASS: "PASSED", EXIT_FAIL: "FAILED", EXIT_NOTHING: "NOTHING JUDGED",
            EXIT_UNCONFIRMED: "TIMING UNCONFIRMED", EXIT_EMPTY_PART: "EMPTY PART"}
@@ -67,12 +74,13 @@ DENOM_MIN_ELEMENTS = 10 ** 6
 @dataclass
 class Entry:
     problem: object
-    expect: str             # pass / fail / assert
-    kind: str               # normal / xfail / assert / wrong / base(자동)
+    expect: str             # pass / fail / assert / todo
+    kind: str               # normal / xfail / assert / todo / wrong / base(자동)
     note: str = ""
     lineno: int = 0
     expect_ms: float = None
     ms_tol: float = 0.02
+    golden_only: bool = False
 
 
 def suite_path(name):
@@ -107,6 +115,14 @@ def load_suite(name):
             e = Entry(p, "fail", "xfail", note, i)
         elif marker == "expect_assert":
             e = Entry(p, "assert", "assert", note, i)
+        elif marker == "todo":
+            if not note:
+                raise ValueError(f"{path}:{i}: todo needs a task name")
+            e = Entry(p, "todo", "todo", note, i)
+        elif marker == "golden_only":
+            if p.get("wrong") is None or note:
+                raise ValueError(f"{path}:{i}: golden_only is for a wrong variant and takes no argument")
+            e = Entry(p, "fail", "wrong", "", i, golden_only=True)
         elif marker == "expect_ms":
             vals = note.split()
             try:
@@ -118,13 +134,13 @@ def load_suite(name):
                 raise ValueError(f"{path}:{i}: expect_ms needs <ms> [<tolerance>]") from None
             e = Entry(p, "pass", "normal", "", i, ms, tol)
         elif rest:
-            raise ValueError(f"{path}:{i}: unknown marker {rest!r} "
-                             f"(xfail <reason> | expect_assert [<text>] | expect_ms <ms> [<tol>])")
+            raise ValueError(f"{path}:{i}: unknown marker {rest!r} (xfail <reason> | expect_assert [<text>] | "
+                             f"expect_ms <ms> [<tol>] | todo <task> | golden_only)")
         elif p.get("wrong") is not None:
             e = Entry(p, "fail", "wrong", "", i)
         else:
             e = Entry(p, "pass", "normal", "", i)
-        if e.kind in ("xfail", "assert") and p.get("wrong") is not None:
+        if e.kind in ("xfail", "assert", "todo") and p.get("wrong") is not None:
             raise ValueError(f"{path}:{i}: a wrong variant cannot carry {e.kind}")
         if e.expect_ms is not None and p.get("wrong") is not None:
             raise ValueError(f"{path}:{i}: a wrong variant cannot carry expect_ms")
@@ -216,11 +232,16 @@ def denom_targets(entries, mode):
     return pick
 
 
-def label(e, rec, base_rec=None, mode="sim", prepare=False):
-    """기대와 결과 -> 꼬리표. GATE_FAIL에 든 꼬리표면 게이트 실패."""
+def label(e, rec, base_rec=None, mode="sim", prepare=False, gold=None):
+    """기대와 결과 -> 꼬리표. GATE_FAIL에 든 꼬리표면 게이트 실패.
+
+    gold: --golden이 있으면 gold(problem, rec) -> golden.compare(...)의 결과를 내는 함수, 없으면 None.
+    """
     oc = core.outcome(rec)
     if oc == "skip":
         return "SKIP"
+    if e.kind == "todo":
+        return "TODO_PASS" if oc == "pass" else "TODO"
     if e.kind == "xfail":
         return {"fail": "XFAIL", "pass": "XPASS"}.get(oc, "BADXFAIL")
     if e.kind == "assert":
@@ -228,19 +249,31 @@ def label(e, rec, base_rec=None, mode="sim", prepare=False):
             return "NOASSERT"
         return "ASSERT_OK" if (not e.note or e.note in (rec.get("msg") or "")) else "NOASSERT"
     if e.kind == "wrong":
-        if oc == "pass":
-            return "MISSED"
-        if oc != "fail":
+        if oc not in ("pass", "fail"):
             return oc.upper()
         if base_rec is None or core.outcome(base_rec) != "pass":
             return "BASEFAIL"
-        return "CAUGHT"
+        if oc == "fail":
+            return "CAUGHT"
+        if gold is not None:                       # 수치 판정은 통과: base 기록과 바이트가 다르면 걸러진 것
+            c = gold(e.problem, rec)
+            if not c["found"]:
+                return "NOGOLDEN"
+            if c["equal"] is False:
+                return "CAUGHT_GOLDEN"
+        return "MISSED"
     lb = {"pass": "PASS", "fail": "FAIL"}.get(oc, oc.upper())
     if lb != "PASS":
         return lb
     dc = rec.get("denom_check")
     if dc is not None and not dc["ok"]:
         return "DENOM"
+    if gold is not None:
+        c = gold(e.problem, rec)
+        if not c["found"]:
+            return "NOGOLDEN"
+        if c["equal"] is False:
+            return "GOLDEN_DIFF"
     if e.expect_ms is not None and mode == "perf" and not prepare:
         pf = rec.get("perf") or {}
         med = pf.get("median_ms")
@@ -326,8 +359,19 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
     part: 'K/N'이면 묶음의 K번째 조각만(select_part). 칩 작업 하나를 10분 안에 끝내려고 나눈다."""
     opts = dict(opts or {})
     path, entries = load_suite(name)
+    from nkidnn.bench import golden
+    gsave, gref = opts.pop("golden_save", None), opts.pop("golden", None)
+    gold_index = golden.load(gref, out_path) if gref else None
+    if gold_index is not None:
+        def gold(p, rec):
+            return golden.compare(gold_index, p, mode, rec)
+    else:
+        gold = None
     if filt:
         entries = apply_filter(entries, filt)
+    # golden_only 줄은 --golden이 있을 때만 고른다(그 base는 남으므로 --part의 무리 나누기는 바뀌지 않는다)
+    held = [e for e in entries if e.golden_only and gold is None]
+    entries = [e for e in entries if not (e.golden_only and gold is None)]
     selected_before_part = len(entries)
     if part:
         entries = select_part(entries, *parse_part(part))
@@ -338,7 +382,7 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         if e.kind != "normal":
             tags.setdefault(e.problem.canon(), []).append(
                 {"xfail": "[xfail]", "assert": "[expect_assert]", "wrong": "[wrong: expect FAIL]",
-                 "base": "[base of wrong]"}[e.kind])
+                 "base": "[base of wrong]", "todo": f"[todo {e.note}]"}[e.kind])
         if e.expect_ms is not None:
             tags.setdefault(e.problem.canon(), []).append(f"[expect {e.expect_ms} ms +-{100 * e.ms_tol:g}%]")
     tc = opts.pop("torch_check", "auto")
@@ -351,38 +395,53 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         targets = {c: probs[c].driver for c in probs}
     out_path = Path(out_path) if out_path else results.default_path()
     inproc = mode in ("chip", "perf")
+    if gsave is not None and gsave is True:
+        gsave = golden.default_label()
     log(f"gate {name}{f' part {part}' if part else ''} ({path}), mode {mode}, {len(entries)} entries, "
         f"{len(probs)} problems, "
         + ("in-process" if inproc else f"-j {jobs}")
-        + (f", denominator check on {len(targets)} problem(s)" if targets else ""))
+        + (f", denominator check on {len(targets)} problem(s)" if targets else "")
+        + (f", golden save -> {gsave}" if gsave else "") + (f", golden compare <- {gref}" if gref else ""))
+    if held:
+        log(f"  {len(held)} golden_only line(s) not selected (they are judged only with --golden): "
+            + ", ".join(str(e.lineno) for e in held))
     for e in orphans:
         log(f"  tool defect: wrong variant on line {e.lineno} has no base among the selected lines (-> UNJUDGED)")
     t0 = time.time()
     recs = {}
     labels = [None] * len(entries)
     done = [0]
+    saved = [0]
 
     def settle():
         """결과가 다 모인 줄에 꼬리표를 달고 바로 기록한다(중간에 끊겨도 끝난 줄은 남는다)."""
         for i, e in enumerate(entries):
-            if labels[i] is not None or e.problem.canon() not in recs:
+            if labels[i] is not None:
+                continue
+            if e.problem.canon() not in recs:
                 continue
             base_rec = None
             if e.kind == "wrong":
                 base_rec = recs.get(e.problem.base().canon())
                 if base_rec is None:
                     continue
-            lb = label(e, recs[e.problem.canon()], base_rec, mode, opts.get("prepare", False))
+            rec = recs[e.problem.canon()]
+            lb = label(e, rec, base_rec, mode, opts.get("prepare", False),
+                       gold if e.kind in ("normal", "base", "wrong") else None)
             labels[i] = lb
             g = {"suite": str(name), "part": part, "line": e.lineno, "expect": e.expect, "kind": e.kind,
                  "note": e.note, "label": lb, "gate_fail": lb in GATE_FAIL}
             if e.expect_ms is not None:
                 g.update(expect_ms=e.expect_ms, ms_tol=e.ms_tol)
-            results.append(dict(recs[e.problem.canon()], gate=g), out_path)
+            if gold is not None and e.kind in ("normal", "base", "wrong"):
+                g["golden"] = dict(gold(e.problem, rec), ref=gref)
+            results.append(dict(rec, gate=g), out_path)
 
     def finish(p, rec):
         recs[p.canon()] = rec
         done[0] += 1
+        if gsave and golden.save(gsave, p, mode, rec, out_path):
+            saved[0] += 1
         tag = " ".join(tags.get(p.canon(), []))
         log(f"[{done[0]:3d}/{len(probs)}] {core.summary_line(rec)}" + (f"  {tag}" if tag else ""))
         settle()
@@ -400,6 +459,7 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
             for f in as_completed(futs):
                 finish(futs[f], f.result())
     wall = time.time() - t0
+    settle()
     # 꼬리표를 달지 못한 줄(결과나 base 결과가 없다)은 UNJUDGED: 도구 결함이고 게이트 실패다
     for i, e in enumerate(entries):
         if labels[i] is not None:
@@ -416,7 +476,7 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         results.append(dict(recs[c], gate=g), out_path)
     rows, counts, failed = [], {}, []
     for e, lb in zip(entries, labels):
-        rec = recs[e.problem.canon()]
+        rec = recs.get(e.problem.canon(), {"problem": e.problem.canon(), "status": "skip"})
         counts[lb] = counts.get(lb, 0) + 1
         rows.append((e, rec, lb))
         if lb in GATE_FAIL:
@@ -432,6 +492,12 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         d[lb] = d.get(lb, 0) + 1
     for drv, d in sorted(by_drv.items()):
         log(f"  {drv:6s} " + "  ".join(f"{k} {v}" for k, v in sorted(d.items())))
+    if gsave:
+        log(f"golden: saved {saved[0]} problem(s) -> {golden.root(out_path) / gsave}")
+    if gold is not None:
+        n_eq = sum(1 for e, rec, lb in rows if e.kind in ("normal", "base") and rec.get("outputs_sha256")
+                   and gold(e.problem, rec).get("equal") is True)
+        log(f"golden: {n_eq} problem(s) byte-identical to {gref}")
     if tc == "first":
         drivers = sorted({e.problem.driver for e in entries})
         picked = {d: c for c, d in targets.items()}
@@ -451,6 +517,8 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
             log(f"  {lb:8s} line {e.lineno}: {core.summary_line(rec)}")
             if lb == "BASEFAIL":
                 log(f"           base: {core.summary_line(recs[e.problem.base().canon()])}")
+            if lb == "GOLDEN_DIFF" and gold is not None:
+                log(f"           golden: {gold(e.problem, rec)}")
             if lb == "UNJUDGED" and e.kind == "wrong":
                 log("           the base of this wrong variant was not run (tool defect)")
     if code == EXIT_EMPTY_PART:

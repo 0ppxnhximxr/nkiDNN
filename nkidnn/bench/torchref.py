@@ -44,13 +44,13 @@ def residual(x, res):
     return t16(x) if res == "bf16" else t32(x)
 
 
-def normalize(x_t, scale, shift, eps):
+def normalize(x_t, scale, shift, eps, norm="layer"):
     """x_t [B, L, D](잔차 dtype), scale/shift [B, D] bf16 값 -> h [B, L, D] bf16."""
     T = torch()
     F = T.nn.functional
     D = x_t.shape[-1]
     sc, sh = t16(scale)[:, None, :], t16(shift)[:, None, :]
-    h = F.layer_norm(x_t, (D,), eps=eps)
+    h = F.layer_norm(x_t, (D,), eps=eps) if norm == "layer" else F.rms_norm(x_t, (D,), None, eps=eps)
     h = h * (1 + sc) + sh
     return h.to(T.bfloat16)
 

@@ -121,7 +121,8 @@ def standard_run(module, p, x, mode, art_dir=None):
 
 
 def residual_items(p, x, outs, ref, emu):
-    """잔차형 커널(ffn, back, cross)의 출력 하나 'out'. 기대 dtype은 out 키(fp32면 float32). fp32 출력이면 갱신항도 본다."""
+    """잔차형 커널(ffn, back, cross)의 출력 하나 'out'. 기대 dtype은 out 키(fp32면 float32). fp32 출력이면 갱신항도
+    본다. res=fp32면 갱신항이 판정에 들어간다(judge.py 4)."""
     from nkidnn.bench.judge import Item, outputs_items
     want = "float32" if p.out == "fp32" else "bfloat16"
 
@@ -129,8 +130,16 @@ def residual_items(p, x, outs, ref, emu):
         upd = None
         if o is not None and np.asarray(o).dtype == np.float32:
             upd = (to_fm(x["x"]), ref["upd"], emu["upd"])
-        return Item(n, o, ref[n], emu[n], axis=1, upd=upd, expect_dtype=want)
+        return Item(n, o, ref[n], emu[n], axis=1, upd=upd, upd_binding=(p.res == "fp32"), expect_dtype=want)
     return outputs_items(["out"], outs, make)
+
+
+def xround_wrong(call, x, _):
+    """fp32 잔차 입력을 bf16 값으로 반올림해 넘긴다(dtype은 fp32 그대로. 잔차를 bf16으로 읽는 커널). 잔차를 다시 쓰는
+    커널(ffn, back, cross)은 res=fp32, inp=big에서 수치로 걸린다. 출력이 bf16인 front는 수치로 걸리지 않고(사용법의 한계
+    절) 기록해 둔 출력과의 바이트 대조(golden)가 거른다."""
+    call.args["x_T"] = bf(call.args["x_T"]).astype(np.float32)
+    return call
 
 
 # 잔차형 커널(ffn, back, cross)이 같이 쓰는 틀린 변형. 커널 호출이나 출력만 바꾸고 기준·모사는 그대로 둔다.
@@ -144,10 +153,6 @@ RESIDUAL_WRONGS = {
 
 def residual_wrongs(p):
     """잔차형 드라이버의 공통 틀린 변형 -> 이름 -> 함수. xround·outround는 res=fp32에서만 뜻이 있다."""
-    def xround(call, x, _):
-        call.args["x_T"] = bf(call.args["x_T"]).astype(np.float32)
-        return call
-
     def outround(call, x, _):
         call.post = lambda outs: [bf(o).astype(np.float32) if np.asarray(o).dtype == np.float32 else o for o in outs]
         return call
@@ -171,7 +176,7 @@ def residual_wrongs(p):
         return call
     w = {"gaterow": gaterow, "updtail": updtail}
     if p.res == "fp32":
-        w.update(xround=xround, outround=outround)
+        w.update(xround=xround_wrong, outround=outround)
     return w
 
 

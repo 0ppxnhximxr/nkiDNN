@@ -87,6 +87,16 @@ def _classify(exc, tb):
     return rec
 
 
+def output_hashes(outs):
+    """커널 출력마다 (dtype, shape, 바이트의 sha256). golden 바이트 대조에 쓴다."""
+    import hashlib
+    res = []
+    for o in outs:
+        a = np.ascontiguousarray(np.asarray(o))
+        res.append({"dtype": str(a.dtype), "shape": list(a.shape), "sha256": hashlib.sha256(a.view(np.uint8)).hexdigest()})
+    return res
+
+
 def neff_root(out_path=None):
     base = Path(out_path).parent if out_path else results.default_path().parent
     return base / "neff"
@@ -152,6 +162,7 @@ def run_problem(p, mode="sim", out_path=None, opts=None):
         rec["verdict"] = None
         rec["sec_total"] = round(time.time() - t0, 2)
         return rec
+    rec["outputs_sha256"] = output_hashes(outs)
     try:
         ref = m.ref_fp64(p, x)
         emu = m.ref_bf16_emul(p, x)

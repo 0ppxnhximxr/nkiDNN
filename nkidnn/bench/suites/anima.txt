@@ -1,0 +1,69 @@
+# anima: Anima 형상(D 2048, head 16, dh 128, H 8192, 토큰 4096, 배치 1·2 = 토큰 4096·8192)의 커널 전부 x 잔차 bf16·fp32.
+# LNC 2. 칩에서 부른다(일반 잠금 호출 하나가 10분 안에 끝나게 --part로 나눈다).
+#   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/remote/corerun.sh 0 bash ~/nkidnn/remote/run.sh \
+#       ~/nkidnn/bench/remote/bench.py gate anima --mode chip --part k/8 [--golden-save <이름> | --golden <이름>]
+# 회귀 기준(스펙 8.3, 판정 2): 기준 커밋에서 --golden-save로 출력 해시를 기록하고 바꾼 뒤 --golden으로 바이트 대조한다.
+# fp32 잔차(res=fp32)의 기본 입력은 inp=big이다. 잔차를 다시 쓰는 커널(ffn, back, cross)은 bf16 반올림(xround: 잔차
+# 입력을 bf16 값으로, outround: 출력을 bf16 값으로)이 수치 판정으로 걸린다. 출력이 bf16인 front의 xround는 수치로
+# 걸리지 않아 바이트 대조만 거른다(끝의 golden_only 변형. --golden이 없으면 고르지 않는다).
+
+# ---- 배치 1(토큰 4096)
+# 패치 임베딩(d_in 64 -> 2048). fp32 잔차 구성은 fp32 출력
+gemm:D=64,O=2048,T=4096
+gemm:D=64,O=2048,T=4096,out=fp32
+# FFN 절반
+ffn:D=2048,H=8192,L=4096,B=1
+ffn:D=2048,H=8192,L=4096,B=1,res=fp32,out=fp32
+# 셀프 앞단(q, k, v + RMSNorm + RoPE), 크로스 q, 마지막 층 v(출력 64를 256으로 채운 꼴)
+front:D=2048,L=4096,B=1
+front:D=2048,L=4096,B=1,res=fp32
+front:D=2048,L=4096,B=1,proj=q
+front:D=2048,L=4096,B=1,proj=q,res=fp32
+front:D=2048,F=256,L=4096,B=1,proj=v
+front:D=2048,F=256,L=4096,B=1,proj=v,res=fp32
+# 어텐션 뒷단
+back:D=2048,L=4096,B=1
+back:D=2048,L=4096,B=1,res=fp32,out=fp32
+# 셀프 어텐션(attention2_fm, 빠른 경로와 일반 경로), 크로스 어텐션(context 512, 세 커널 대체 경로의 attention_fm과 a2)
+attn:G=16,Tq=4096,kernel=a2
+attn:G=16,Tq=4096,path=general,kernel=a2
+attn:G=16,Tq=4096,Tk=512,kernel=fm
+attn:G=16,Tq=4096,Tk=512,kernel=a2
+# 크로스 절반 융합(0으로 채운 context 512)
+cross:D=2048,N=512,L=4096,B=1,pad=1
+cross:D=2048,N=512,L=4096,B=1,pad=1,res=fp32,out=fp32
+
+# ---- 배치 2(토큰 8192, CFG 한 쌍)
+gemm:D=64,O=2048,T=8192
+gemm:D=64,O=2048,T=8192,out=fp32
+ffn:D=2048,H=8192,L=4096,B=2
+ffn:D=2048,H=8192,L=4096,B=2,res=fp32,out=fp32
+front:D=2048,L=4096,B=2
+front:D=2048,L=4096,B=2,res=fp32
+front:D=2048,L=4096,B=2,proj=q
+front:D=2048,L=4096,B=2,proj=q,res=fp32
+front:D=2048,F=256,L=4096,B=2,proj=v
+front:D=2048,F=256,L=4096,B=2,proj=v,res=fp32
+back:D=2048,L=4096,B=2
+back:D=2048,L=4096,B=2,res=fp32,out=fp32
+attn:G=32,Tq=4096,kernel=a2
+attn:G=32,Tq=4096,path=general,kernel=a2
+attn:G=32,Tq=4096,Tk=512,kernel=fm
+attn:G=32,Tq=4096,Tk=512,kernel=a2
+cross:D=2048,N=512,L=4096,B=2,pad=1
+cross:D=2048,N=512,L=4096,B=2,pad=1,res=fp32,out=fp32
+
+# ---- 틀린 변형(Anima 크기). fp32 잔차의 gate x 1.25는 갱신항 판정이 거른다
+ffn:D=2048,H=8192,L=4096,B=1,res=fp32,out=fp32,wrong=gate
+back:D=2048,L=4096,B=1,res=fp32,out=fp32,wrong=gate
+cross:D=2048,N=512,L=4096,B=1,pad=1,res=fp32,out=fp32,wrong=gate
+front:D=2048,L=4096,B=1,res=fp32,wrong=rope
+attn:G=16,Tq=4096,kernel=a2,wrong=scale
+gemm:D=64,O=2048,T=4096,out=fp32,wrong=skip_k
+# ---- fp32 잔차의 bf16 반올림(Anima 크기, inp=big): 잔차를 다시 쓰는 커널은 수치 판정이 거른다
+ffn:D=2048,H=8192,L=4096,B=1,res=fp32,out=fp32,wrong=xround
+ffn:D=2048,H=8192,L=4096,B=1,res=fp32,out=fp32,wrong=outround
+back:D=2048,L=4096,B=1,res=fp32,out=fp32,wrong=xround
+cross:D=2048,N=512,L=4096,B=1,pad=1,res=fp32,out=fp32,wrong=xround
+# ---- golden으로만 거르는 틀림: front(출력 bf16)의 잔차 입력을 bf16 값으로 한 번 반올림
+front:D=2048,L=4096,B=1,res=fp32,wrong=xround  golden_only
