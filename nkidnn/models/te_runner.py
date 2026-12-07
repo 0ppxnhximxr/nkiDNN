@@ -14,10 +14,10 @@
     단계                                   부품
     입력·FFN 앞 RMSNorm(1+w)               컴파일러 경로(torch.compile, 정규화 조각이 아직 없다)
     투영 GDN [qkv|z|a|b], attn [q|gate|k|v]  우리 gemm_fm(특징 우선 입출력, 행을 128의 배수로 채움)
-    conv1d + SiLU                          nkilib gdn_conv1d_prefill(채널 우선 = 특징 우선, 전치 없음)
-    q·k L2 정규화, β, g, 채운 토큰, 전치    컴파일러 경로(nkilib gdn_cte가 토큰 우선 입력을 받는다)
-    GDN 핵심                               nkilib gdn_cte(Schur, fp32 피연산자)
-    gated RMSNorm × silu(z), 전치          컴파일러 경로
+    conv1d + SiLU, q·k L2 정규화, β, g,     우리 gdn_fused_fm 하나(특징 우선 입출력, 핵심은 fp32 청크 계산, T-T6).
+      채운 토큰, GDN 핵심,                   gdn_conv="nkilib"이면 conv1d만 nkilib gdn_conv1d_prefill로.
+      gated RMSNorm × silu(z)                gdn="nkilib"이면 예전 경로: nkilib conv1d + 컴파일러 경로 앞 단계(전치
+                                             포함) + nkilib gdn_cte + 컴파일러 경로 뒤 단계
     q/k RMSNorm(1+w), 부분 RoPE, v 전치     컴파일러 경로
     full attention                         nkilib attention_cte(causal, GQA, q·k·출력은 특징 우선, v는 토큰 우선)
     출력 × sigmoid(gate)                   컴파일러 경로
@@ -191,30 +191,44 @@ GLUE = {
 class TeRunner:
     """언어 모델을 장치(논리 코어 하나)에 올리고 토큰 열 하나를 버킷 길이로 채워 돌린다.
 
-    compile_glue=False면 컴파일러 경로 함수를 장치 eager로 부른다(디버깅용). only_layers면 그 층만 올린다(진단용)."""
+    compile_glue=False면 컴파일러 경로 함수를 장치 eager로 부른다(디버깅용). only_layers면 그 층만 올린다(진단용).
+    gdn: "ours"(gdn_fused_fm) 또는 "nkilib"(예전 경로). 올린 뒤에도 gdn_impl을 바꿔 같은 가중치로 번갈아 잴 수 있다.
+    gdn_conv: "fused"(conv1d도 gdn_fused_fm 안에서) 또는 "nkilib"(gdn_conv1d_prefill). gdn="ours"일 때만 뜻이 있다.
+    gdn_rstd: gdn_fused_fm의 rsqrt 방식("lnexp": ScalarE ln·exp, "gpsimd": GpSimd rsqrt 1 ULP).
+    gdn_kernel은 부를 커널 객체다(검사가 소스를 고친 변형으로 바꿔 끼운다)."""
 
     def __init__(self, path, device: str = "neuron", buckets: Sequence[int] = DEFAULT_BUCKETS,
                  compile_glue: bool = True, state: Optional[dict] = None, cfg: Optional[qt.Qwen35TextConfig] = None,
-                 only_layers: Optional[Sequence[int]] = None):
+                 only_layers: Optional[Sequence[int]] = None, gdn: str = "ours", gdn_conv: str = "fused",
+                 gdn_rstd: str = "lnexp"):
         import torch_neuronx  # noqa: F401  (neuron 장치 등록)
         from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
+        from nkidnn.kernels.gdn import gdn_consts, gdn_fused_fm
 
         t0 = time.time()
         if state is None:
             cfg, state = qt.load_weights(path, torch.bfloat16)
+        if gdn not in ("ours", "nkilib") or gdn_conv not in ("fused", "nkilib") or gdn_rstd not in ("lnexp", "gpsimd"):
+            raise ValueError(f"bad GDN options: gdn={gdn!r} (ours|nkilib), gdn_conv={gdn_conv!r} (fused|nkilib), "
+                             f"gdn_rstd={gdn_rstd!r} (lnexp|gpsimd)")
         self.cfg = cfg
         self.device = torch.device(device)
         self.buckets = tuple(sorted(buckets))
         self.compile_glue = compile_glue
+        self.gdn_impl = gdn
+        self.gdn_conv = gdn_conv
+        self.gdn_rstd = gdn_rstd
+        self.gdn_kernel = gdn_fused_fm
         self._glue = {}
         self.embed_table = state["embed_tokens.weight"]           # 호스트(판정 20)
         dev = self.device
         c = cfg
         if c.lin_k_dim > P or c.lin_v_dim > P:
-            raise ValueError("gdn_cte needs GDN head dims <= 128")
+            raise ValueError("GDN kernels need head dims <= 128")
         self.final_scale = (1.0 + state["norm.weight"].float()).to(dev)
         self.ones_gate = torch.ones(1, c.hidden, dtype=torch.float32).to(dev)
         self.mask_pack = torch.from_numpy(np.ascontiguousarray(build_mask_pack(), dtype=np.float32)).to(dev)
+        self.gdn_consts = torch.from_numpy(gdn_consts()).to(dev)
         self.layers = []
         nbytes = 0
         for i in range(c.layers):
@@ -237,6 +251,9 @@ class TeRunner:
                 d["a_log"] = state[a + "A_log"].float()
                 d["dt_bias"] = state[a + "dt_bias"].float()
                 d["norm_w"] = state[a + "norm.weight"].contiguous()
+                d["a_log_col"] = d["a_log"].reshape(-1, 1).contiguous()          # gdn_fused_fm: head = partition
+                d["dt_bias_col"] = d["dt_bias"].reshape(-1, 1).contiguous()
+                d["norm_w_col"] = d["norm_w"].float().reshape(-1, 1).contiguous()
                 d["w_out"] = back_tiles(state[a + "out_proj.weight"])
             else:
                 a = p + "self_attn."
@@ -289,10 +306,21 @@ class TeRunner:
         c = self.cfg
         nqkv, nz, nab = self._gdn_rows
         proj = tm("gdn_proj(gemm_fm)", lambda: gemm_fm(xn, lw["w_in"], w_layout="tiles"))
-        conv = tm("gdn_conv1d(nkilib)", lambda: gdn_conv1d_prefill[LNC](proj[:nqkv].unsqueeze(0), lw["conv"])[0])
         z = proj[nqkv:nqkv + nz]
         a = proj[nqkv + nz:nqkv + nz + nab]
         b = proj[nqkv + nz + nab:nqkv + nz + 2 * nab]
+        if self.gdn_impl == "ours" and self.gdn_conv == "fused":
+            y = tm("gdn(ours gdn_fused_fm, conv fused)", lambda: self.gdn_kernel(
+                proj[:nqkv], z, a, b, valid.reshape(1, -1), lw["a_log_col"], lw["dt_bias_col"], lw["norm_w_col"],
+                self.gdn_consts, conv_w=lw["conv"], scale=c.lin_k_dim ** -0.5, l2_eps=1e-6, eps=c.eps,
+                rstd_mode=self.gdn_rstd))
+            return y, "w_out"
+        conv = tm("gdn_conv1d(nkilib)", lambda: gdn_conv1d_prefill[LNC](proj[:nqkv].unsqueeze(0), lw["conv"])[0])
+        if self.gdn_impl == "ours":
+            y = tm("gdn(ours gdn_fused_fm)", lambda: self.gdn_kernel(
+                conv[0], z, a, b, valid.reshape(1, -1), lw["a_log_col"], lw["dt_bias_col"], lw["norm_w_col"],
+                self.gdn_consts, scale=c.lin_k_dim ** -0.5, l2_eps=1e-6, eps=c.eps, rstd_mode=self.gdn_rstd))
+            return y, "w_out"
         q, k, v, g, beta = tm("gdn_prep(compiler)", lambda: self.glue("gdn_prep")(
             conv, a, b, valid, lw["a_log"], lw["dt_bias"], c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim))
         o = tm("gdn_core(nkilib gdn_cte)", lambda: gdn_cte[LNC](q, k, v, g, beta, scale=c.lin_k_dim ** -0.5,

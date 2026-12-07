@@ -13,9 +13,10 @@ for lnc in 1 2; do
 done
 echo "=== LNC=2 sim --hg 3"
 run 2 sim --cases small,rep4,pad --hg 3
-echo "=== LNC=2 sim --depth 1 / --depth 3 --hg 2"
-run 2 sim --cases small,pad --depth 1
-run 2 sim --cases small,rep1 --depth 3 --hg 2
+echo "=== LNC=2 sim --hg 4 --depth 1 / --hg 4 --depth 2 / --hg 1 --depth 8"
+run 2 sim --cases small,pad --hg 4 --depth 1
+run 2 sim --cases small,rep1 --hg 4 --depth 2
+run 2 sim --cases small,rep4,long --hg 1 --depth 8
 echo "=== LNC=2 wrong"
 run 2 wrong
 for rstd in lnexp gpsimd; do

@@ -10,8 +10,10 @@ gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts)       핵심만. q_T, k_T [Hk·D, L
 gdn_fused_fm(conv, z, a, b, valid, a_log, dt_bias, norm_w, consts[, conv_w])   앞뒤 단계까지. conv [2·Hk·D + Hv·D, L]
     bf16(q|k|v 채널), z [Hv·D, L], a·b [Hv, L] bf16, valid [1, L] fp32(1 유효, 0 채움), a_log·dt_bias [Hv, 1] fp32,
     norm_w [D, 1] fp32 -> y [Hv·D, L] bf16. conv_w [2·Hk·D + Hv·D, K] bf16을 주면 conv는 투영 출력 그대로(conv1d 앞)이고
-    커널이 채널별 causal conv(K탭, 앞 K-1토큰은 청크 경계를 넘어 읽고 맨 앞은 0) + SiLU를 한다:
-        c = bf16(Σ_j w[:, j] · u[t - (K-1) + j])(fp32 누산),  x = bf16(silu(c))
+    커널이 채널별 causal conv(K탭, 앞 K-1토큰은 청크 경계를 넘어 읽고 맨 앞은 0) + SiLU를 fp32로 한다:
+        c = Σ_j w[:, j] · u[t - (K-1) + j],  x = silu(c)     (중간 bf16 반올림 없음, q·k·v는 fp32로 핵심에 들어간다)
+    기준 구현(HF bf16)은 c와 x를 bf16으로 반올림하지만 여기서는 하지 않는다: 반올림을 따라 했을 때 긴 프롬프트의 C32
+    대비 오차가 nkilib conv1d 경로보다 커졌다(T-T6, te_check full의 p1000 1.03 대 0.55).
     conv_w가 없으면 conv는 이미 conv1d + SiLU를 거친 값이다.
         q, k = x · rsqrt(Σ_d x² + l2_eps)(head별),   g = -exp(a_log) · softplus(a + dt_bias) · valid,
         β = sigmoid(b) · valid,   y = bf16(bf16(w · bf16(o · rsqrt(mean_d o² + eps))) · silu(z))
@@ -46,6 +48,8 @@ bf16의 4배. stationary를 바꾸는 비용은 보이지 않았다). fp32 전�
 엔진 큐는 프로그램 순서대로 돈다. head 하나의 사슬(행렬곱 → 마스크 → 행렬곱 → ...)을 끝까지 내면 엔진들이 서로를
 기다리므로, v head 여러 개(hg개)를 묶어 단계마다 묶음 전체를 내고, 묶음 둘을 단계 단위로 엇갈려 낸다(_interleave).
 DMA는 청크마다 q, k, v, 출력을 한 번씩 낸다(GpSimd가 DMA 명령 하나에 약 0.8 µs를 쓴다).
+묶음 크기·깊이(hg:depth)별 시간(S 4096, Qwen3.5 head 수, 실제 층 0 입력, nrtpy device, 같은 세션 3번): 4:1 4.97,
+4:2 4.29, 2:2 4.39, 4:3 4.10, 4:4 3.91, 1:8 3.98, 2:8 3.77, 3:4 3.73, 2:4 3.68, 2:6 3.58 ms(기본값). nkilib gdn_cte 5.21 ms.
 
 행렬곱 nisa.nc_matmul(stationary [K, M], moving [K, N]) -> [M, N] = stationaryᵀ · moving(수축은 partition 축).
 """
@@ -180,7 +184,7 @@ class _FusedIO:
         self.Hk, self.D, self.L, self.l2_eps, self.eps, self.rstd_mode = Hk, D, L, l2_eps, eps, rstd_mode
         self.conv_w = conv_w
         self.K = conv_w.shape[1] if conv_w is not None else 0
-        self.v_dtype = nl.bfloat16
+        self.v_dtype = nl.float32 if conv_w is not None else nl.bfloat16
         self.w = None
         self.cw = None
 
@@ -235,8 +239,8 @@ class _FusedIO:
         return u
 
     def _conv(self, cb, u, cw, nh, C):
-        """cb [D, nh, C] bf16 = bf16(Σ_j cw[:, i, j] · u[:, i, j:j+C]). 첫 탭은 ScalarE(채널별 scale), 나머지는
-        VectorE 곱-더하기(fp32), 마지막 탭이 bf16으로 쓴다(기준 구현과 같은 반올림 자리). SiLU는 load_chunk가 한 번에."""
+        """cb [D, nh, C] fp32 = Σ_j cw[:, i, j] · u[:, i, j:j+C]. 첫 탭은 ScalarE(채널별 scale), 나머지는 VectorE
+        곱-더하기(fp32, 기준 구현과 같은 탭 순서). SiLU는 load_chunk가 청크마다 한 번에."""
         D, K = self.D, self.K
         for i in range(nh):
             acc = nl.ndarray((P, C), dtype=nl.float32, buffer=nl.sbuf)
@@ -249,8 +253,9 @@ class _FusedIO:
     def load_chunk(self, kh0, nk, h0, Hc, c0, C, cst):
         """k, q를 싣고 head별로 L2 정규화한다(제곱 → 특징 합 행렬곱 → rstd → 곱). v, z를 싣는다."""
         D, Hk, L = self.D, self.Hk, self.L
-        raw = nl.ndarray((P, nk, 2, C), dtype=nl.bfloat16, buffer=nl.sbuf)
-        va = nl.ndarray((P, Hc, C), dtype=nl.bfloat16, buffer=nl.sbuf)
+        cdt = nl.float32 if self.conv_w is not None else nl.bfloat16     # conv까지 하면 q·k·v를 fp32로 둔다
+        raw = nl.ndarray((P, nk, 2, C), dtype=cdt, buffer=nl.sbuf)
+        va = nl.ndarray((P, Hc, C), dtype=cdt, buffer=nl.sbuf)
         if self.conv_w is None:
             nisa.dma_copy(dst=raw[0:D, 0:nk, 0, 0:C], src=_heads_ap(self.conv, (Hk + kh0) * D, D, nk, L, c0, C))
             nisa.dma_copy(dst=raw[0:D, 0:nk, 1, 0:C], src=_heads_ap(self.conv, kh0 * D, D, nk, L, c0, C))
@@ -259,8 +264,8 @@ class _FusedIO:
             uk = self._load_halo((Hk + kh0) * D, nk, c0, C)
             uq = self._load_halo(kh0 * D, nk, c0, C)
             uv = self._load_halo((2 * Hk + h0) * D, Hc, c0, C)
-            ckq = nl.ndarray((P, nk, 2, C), dtype=nl.bfloat16, buffer=nl.sbuf)
-            cv = nl.ndarray((P, Hc, C), dtype=nl.bfloat16, buffer=nl.sbuf)
+            ckq = nl.ndarray((P, nk, 2, C), dtype=nl.float32, buffer=nl.sbuf)
+            cv = nl.ndarray((P, Hc, C), dtype=nl.float32, buffer=nl.sbuf)
             self._conv(ckq[0:P, 0:nk, 0, 0:C], uk, self.cw["k"], nk, C)
             self._conv(ckq[0:P, 0:nk, 1, 0:C], uq, self.cw["q"], nk, C)
             self._conv(cv, uv, self.cw["v"], Hc, C)
@@ -552,7 +557,7 @@ def _gdn_core(io, consts, Hk, Hv, D, L, scale, hg, depth):
 
 
 @nki.jit
-def gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts, scale=1.0, hg=4, depth=2):
+def gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts, scale=1.0, hg=2, depth=6):
     """o_T = GDN(q, k, v, g, β). 모양과 뜻은 모듈 문서. 반환 [Hv·D, L] fp32. hg: 단계마다 함께 내는 v head 수(≤ 4),
     depth: 엇갈려 내는 묶음 수."""
     HkD, L = q_T.shape
@@ -571,7 +576,7 @@ def gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts, scale=1.0, hg=4, depth=2):
 
 @nki.jit
 def gdn_fused_fm(conv, z, a, b, valid, a_log, dt_bias, norm_w, consts, conv_w=None, scale=1.0, l2_eps=1e-6, eps=1e-6,
-                 hg=4, depth=2, rstd_mode="lnexp"):
+                 hg=2, depth=6, rstd_mode="lnexp"):
     """y = gated RMSNorm(GDN(...)) × silu(z). 모양과 뜻은 모듈 문서. 반환 [Hv·D, L] bf16."""
     HvD, L = z.shape
     Hv = a.shape[0]
@@ -618,8 +623,8 @@ def gdn_recurrent_np(q_T, k_T, v_T, g, beta, scale=1.0):
 
 def gdn_fused_ref(conv, z, a, b, valid, a_log, dt_bias, norm_w, conv_w=None, scale=1.0, l2_eps=1e-6, eps=1e-6,
                   core_out=False):
-    """gdn_fused_fm의 기준(NumPy). 앞 단계와 핵심은 fp64, 반올림 자리는 기준 구현을 따른다(conv: fp32 누산 → bf16 →
-    SiLU(fp32) → bf16, 뒤 단계: glue_gdn_post). 입력은 커널과 같은 배열(bf16은 ml_dtypes.bfloat16 또는 그 값의 float).
+    """gdn_fused_fm의 기준(NumPy). 앞 단계(conv_w가 있으면 conv + SiLU 포함)와 핵심은 fp64, 뒤 단계는 기준 구현
+    (glue_gdn_post)의 bf16 반올림 자리를 따른다. 입력은 커널과 같은 배열(bf16은 ml_dtypes.bfloat16 또는 그 값의 float).
     반환 y [Hv·D, L] float32(bf16 값). core_out이면 (q_T, k_T, v_T, g, β, o_T)도 돌려준다."""
     import ml_dtypes
     bf = ml_dtypes.bfloat16
@@ -628,17 +633,17 @@ def gdn_fused_ref(conv, z, a, b, valid, a_log, dt_bias, norm_w, conv_w=None, sca
     Hv = a.shape[0]
     D = HvD // Hv
     Hk = (conv.shape[0] - HvD) // (2 * D)
-    if conv_w is not None:                  # causal conv(fp32 누산, 탭 순서대로) -> bf16 -> SiLU(fp32) -> bf16
-        u = np.asarray(conv, np.float32)
-        w = np.asarray(conv_w, np.float32)
+    if conv_w is not None:                  # causal conv + SiLU(fp64, 커널처럼 중간 반올림 없음)
+        u = f64(conv)
+        w = f64(conv_w)
         K = w.shape[1]
         acc = np.zeros_like(u)
         for j in range(K):
             sh = K - 1 - j
-            acc[:, sh:] = (acc[:, sh:] + u[:, :L - sh] * w[:, j:j + 1]).astype(np.float32)
-        cb = acc.astype(bf).astype(np.float32)
-        conv = (cb / (1 + np.exp(-cb.astype(np.float64)))).astype(np.float32).astype(bf)
-    c = f64(conv)
+            acc[:, sh:] += u[:, :L - sh] * w[:, j:j + 1]
+        c = acc / (1 + np.exp(-acc))
+    else:
+        c = f64(conv)
     q = c[:Hk * D].reshape(Hk, D, L)
     k = c[Hk * D:2 * Hk * D].reshape(Hk, D, L)
     q = (q / np.sqrt((q * q).sum(1, keepdims=True) + l2_eps)).reshape(Hk * D, L)

@@ -1,8 +1,10 @@
 """T-T3: 텍스트 인코더 Trn2 경로의 시간. 인스턴스에서 잠금 래퍼로 부른다.
 
     NKIDNN_SRC=~/nkidnn/te/src bash ~/nkidnn/remote/corerun.sh 2 bash ~/nkidnn/remote/run.sh \
-        ~/nkidnn/te/remote/te_time.py --buckets 128,512 [--reps 5] [--tag x]
+        ~/nkidnn/te/remote/te_time.py --buckets 128,512 [--reps 5] [--tag x] [--gdn ours|nkilib|both]
     (확정 수치는 --perf 잠금 안에서: corerun.sh --perf 2 ...)
+
+--gdn both: 같은 실행기(같은 올린 가중치)에서 GDN 경로를 바꿔 가며(ours, nkilib, ours, nkilib, ...) 잰다.
 
 버킷마다(입력은 p4096의 앞 L토큰, L = 버킷 길이):
 - 첫 호출 시간(컴파일 포함, 캐시가 차 있으면 적재만),
@@ -77,56 +79,73 @@ def main():
     p.add_argument("--reps", type=int, default=5)
     p.add_argument("--src-id", default="p4096")
     p.add_argument("--tag", default="")
+    p.add_argument("--gdn", default="ours", choices=("ours", "nkilib", "both"))
+    p.add_argument("--rounds", type=int, default=2, help="--gdn both: 번갈아 재는 횟수")
     args = p.parse_args()
+    impls = ["ours", "nkilib"] if args.gdn == "both" else [args.gdn]
     buckets = [int(b) for b in args.buckets.split(",")]
     prompts = {r["id"]: r for r in json.loads((OUT / "prompts.json").read_text())["prompts"]}
     src = prompts[args.src_id]["ids"]
     t0 = time.time()
     cfg, state = qt.load_weights(MODEL / "text_encoder", torch.bfloat16)
-    runner = tr.TeRunner(MODEL / "text_encoder", cfg=cfg, state=state, buckets=tuple(sorted(set(buckets))))
+    runner = tr.TeRunner(MODEL / "text_encoder", cfg=cfg, state=state, buckets=tuple(sorted(set(buckets))),
+                         gdn=impls[0])
     log(f"load {time.time() - t0:.1f}s (runner {runner.load_seconds:.1f}s), device weights "
         f"{runner.device_weight_bytes / 2 ** 30:.2f} GiB")
     res = {"env": {"visible_cores": os.environ.get("NEURON_RT_VISIBLE_CORES"),
                    "perf_lock": os.environ.get("NKIDNN_PERF_LOCK", ""), "time_utc":
-                   time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "load_seconds": round(time.time() - t0, 1)},
+                   time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "load_seconds": round(time.time() - t0, 1),
+                   "gdn": args.gdn},
            "rows": []}
     for b in buckets:
         ids = src[:b]
         L = len(ids)
         hw0 = hw()
-        t1 = time.time()
-        runner.forward(ids, bucket=b)
-        first = time.time() - t1
-        times = []
-        for _ in range(args.reps):
-            t1 = time.perf_counter()
+        first, times = {}, {m: [] for m in impls}
+        for m in impls:
+            runner.gdn_impl = m
+            t1 = time.time()
             runner.forward(ids, bucket=b)
-            times.append(time.perf_counter() - t1)
+            first[m] = time.time() - t1
+        for _ in range(args.rounds if len(impls) > 1 else 1):
+            for m in impls:
+                runner.gdn_impl = m
+                for _ in range(args.reps):
+                    t1 = time.perf_counter()
+                    runner.forward(ids, bucket=b)
+                    times[m].append(time.perf_counter() - t1)
         hw1 = hw()
-        timing = {}
-        t1 = time.perf_counter()
-        runner.forward(ids, bucket=b, timing=timing)
-        synced = time.perf_counter() - t1
-        best = min(times)
-        f = flops(L)
-        row = {"L": L, "bucket": b, "first_call_s": round(first, 2), "times_ms": [round(t * 1e3, 2) for t in times],
-               "best_ms": round(best * 1e3, 2), "mean_ms": round(sum(times) / len(times) * 1e3, 2),
-               "gflop": round(f / 1e9, 1), "util_best": f / best / PEAK, "weight_floor_ms": round(WEIGHT_FLOOR_S * 1e3, 1),
-               "best_over_weight_floor": best / WEIGHT_FLOOR_S,
-               "synced_total_ms": round(synced * 1e3, 2),
-               "breakdown_ms": {k: round(v * 1e3, 2) for k, v in sorted(timing.items(), key=lambda kv: -kv[1])},
-               "hw_before": hw0, "hw_after": hw1}
-        res["rows"].append(row)
-        log(f"L {L:>4} b{b:>4}: first {first:.1f}s | best {row['best_ms']:.1f} ms mean {row['mean_ms']:.1f} ms"
-            f" | util {row['util_best'] * 100:.1f}% | weight floor x{row['best_over_weight_floor']:.2f}"
-            f" | synced {row['synced_total_ms']:.1f} ms")
-        for k, v in list(row["breakdown_ms"].items())[:14]:
-            log(f"      {k:<40} {v:9.2f} ms")
+        for m in impls:
+            runner.gdn_impl = m
+            row_for(res, runner, m, ids, b, L, first[m], times[m], hw0, hw1)
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / f"time{args.tag}.json"
     path.write_text(json.dumps(res, indent=1))
     log(f"wrote {path}")
 
+
+def row_for(res, runner, impl, ids, b, L, first, times, hw0, hw1):
+    """부품마다 동기화한 분해 한 번을 더 재고, 결과 행을 res에 넣는다."""
+    timing = {}
+    t1 = time.perf_counter()
+    runner.forward(ids, bucket=b, timing=timing)
+    synced = time.perf_counter() - t1
+    best = min(times)
+    f = flops(L)
+    row = {"L": L, "bucket": b, "gdn": impl, "first_call_s": round(first, 2),
+           "times_ms": [round(t * 1e3, 2) for t in times],
+           "best_ms": round(best * 1e3, 2), "mean_ms": round(sum(times) / len(times) * 1e3, 2),
+           "gflop": round(f / 1e9, 1), "util_best": f / best / PEAK, "weight_floor_ms": round(WEIGHT_FLOOR_S * 1e3, 1),
+           "best_over_weight_floor": best / WEIGHT_FLOOR_S,
+           "synced_total_ms": round(synced * 1e3, 2),
+           "breakdown_ms": {k: round(v * 1e3, 2) for k, v in sorted(timing.items(), key=lambda kv: -kv[1])},
+           "hw_before": hw0, "hw_after": hw1}
+    res["rows"].append(row)
+    log(f"[{impl}] L {L:>4} b{b:>4}: first {first:.1f}s | best {row['best_ms']:.1f} ms mean {row['mean_ms']:.1f} ms"
+        f" | util {row['util_best'] * 100:.1f}% | weight floor x{row['best_over_weight_floor']:.2f}"
+        f" | synced {row['synced_total_ms']:.1f} ms")
+    for k, v in list(row["breakdown_ms"].items())[:14]:
+        log(f"      {k:<40} {v:9.2f} ms")
 
 if __name__ == "__main__":
     main()

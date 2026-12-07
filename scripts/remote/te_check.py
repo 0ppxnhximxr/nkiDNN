@@ -12,8 +12,10 @@
            CPU BF16 층별 오차와 나란히).
   bucket   버킷 대조: 같은 프롬프트를 두 버킷(bucket_for(L)과 그다음 버킷)으로 돌린 유효 토큰 상대 L2 ≤
            0.1 × C16의 C32 대비 오차. 채운 토큰 출력이 유한한지도 본다.
-  wrong    일부러 틀린 실행기(RoPE 방향 반대, attention causal 끔, β = 1, conv 탭 역순, q·gate 뒤바꿈)가
-           full 판정에서 걸러지는지.
+  wrong    일부러 틀린 실행기(RoPE 방향 반대, attention causal 끔, conv 탭 역순, q·gate 뒤바꿈, 그리고 GDN 경로에
+           맞춘 변형: --gdn ours면 커널 소스 변형(청크 사이 상태 감쇠 누락, causal 마스크 열기, head 공유 방향,
+           β = 1), --gdn nkilib이면 β = 1)가 full 판정에서 걸러지는지.
+모든 명령은 --gdn ours|nkilib(기본 ours, T-T6)로 GDN 경로를 고른다.
 
 입력(TE_OUT, 기본 ~/nkidnn/out/te): prompts.json(T-T1), c32/(C32), c32_layers/, c16cpu_layers/(CPU BF16 층별),
 c16a10/(R 트랙의 C16, moss_common.save_cond 형식). 가중치 TE_MODEL(기본 ~/models/moss_image)/text_encoder.
@@ -109,14 +111,24 @@ def env(runner=None) -> dict:
          "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if runner is not None:
         d.update(device_weight_gib=runner.device_weight_bytes / 2 ** 30, load_seconds=round(runner.load_seconds, 1),
-                 buckets=list(runner.buckets))
+                 buckets=list(runner.buckets), gdn=runner.gdn_impl, gdn_conv=runner.gdn_conv,
+                 gdn_rstd=runner.gdn_rstd)
+        try:
+            from nkidnn.kernels import gdn as gk
+            d["gdn_kernel_sha256"] = h(gk.__file__)
+        except ImportError:
+            pass
     return d
 
 
-def make_runner(only_layers=None, buckets=tr.DEFAULT_BUCKETS):
+GDN_OPTS = {}      # main()이 --gdn-conv, --gdn-rstd를 넣는다
+
+
+def make_runner(only_layers=None, buckets=tr.DEFAULT_BUCKETS, gdn="ours"):
     cfg, state = qt.load_weights(TE_DIR, torch.bfloat16)
-    r = tr.TeRunner(TE_DIR, cfg=cfg, state=state, only_layers=only_layers, buckets=buckets)
-    log(f"runner loaded in {r.load_seconds:.1f}s, device weights {r.device_weight_bytes / 2 ** 30:.2f} GiB")
+    r = tr.TeRunner(TE_DIR, cfg=cfg, state=state, only_layers=only_layers, buckets=buckets, gdn=gdn, **GDN_OPTS)
+    log(f"runner loaded in {r.load_seconds:.1f}s, device weights {r.device_weight_bytes / 2 ** 30:.2f} GiB, gdn {gdn}"
+        f" {GDN_OPTS}")
     return r, cfg, state
 
 
@@ -146,7 +158,7 @@ def cmd_layers(args):
     layers = [int(s) for s in args.layers.split(",")]
     lp = OUT / "c32_layers" / f"{r['id']}.pt"
     c32l = torch.load(lp, weights_only=True)["layers"]           # [33, L, D]
-    runner, cfg, state = make_runner(only_layers=set(layers))
+    runner, cfg, state = make_runner(only_layers=set(layers), gdn=args.gdn)
     rows = []
     for i in layers:
         x_in = c32l[i]
@@ -228,7 +240,7 @@ def summarize(rows):
 
 def cmd_full(args):
     prompts = load_prompts(args.ids)
-    runner, _, _ = make_runner(buckets=tuple(int(b) for b in args.buckets.split(",")))
+    runner, _, _ = make_runner(buckets=tuple(int(b) for b in args.buckets.split(",")), gdn=args.gdn)
     layer_ids = set(s for s in (args.layer_ids or "").split(",") if s)
     rows = run_full(runner, prompts, layer_ids)
     summ = summarize(rows)
@@ -249,7 +261,7 @@ def cmd_bucket(args):
         달라질 수 있으므로, 두 결과가 처음 갈리는 층을 같이 적는다."""
     prompts = load_prompts(args.ids)
     bks = tuple(int(b) for b in args.buckets.split(","))
-    runner, _, _ = make_runner(buckets=bks)
+    runner, _, _ = make_runner(buckets=bks, gdn=args.gdn)
     gen = torch.Generator().manual_seed(0)
     rows = []
     for r in prompts:
@@ -290,7 +302,8 @@ def cmd_bucket(args):
 # 부품 출력에서 토큰 축(유효 토큰을 잘라 비교할 축). 튜플 출력은 원소마다.
 TOKEN_AXIS = {
     "norm1(compiler)": 1, "gdn_proj(gemm_fm)": 1, "gdn_conv1d(nkilib)": 2, "gdn_prep(compiler)": (2, 2, 2, 2, 2),
-    "gdn_core(nkilib gdn_cte)": 2, "gdn_post(compiler)": 1, "attn_proj(gemm_fm)": 1,
+    "gdn_core(nkilib gdn_cte)": 2, "gdn_post(compiler)": 1, "gdn(ours gdn_fused_fm)": 1, "gdn(ours gdn_fused_fm, conv fused)": 1,
+    "attn_proj(gemm_fm)": 1,
     "attn_prep(compiler)": (2, 2, 1), "attention(nkilib attention_cte)": 2, "attn_post(compiler)": 1,
     "out_proj+residual(attn_back_fm)": 1, "norm2+transpose(compiler)": 1, "ffn(nkilib mlp)": 1,
     "ffn_residual+transpose(compiler)": 1,
@@ -304,7 +317,7 @@ def cmd_diag(args):
     layers = [int(s) for s in args.layers.split(",")]
     bks = [int(b) for b in args.buckets.split(",")]
     c32l = torch.load(OUT / "c32_layers" / f"{r['id']}.pt", weights_only=True)["layers"]
-    runner, cfg, _ = make_runner(only_layers=set(layers), buckets=tuple(bks))
+    runner, cfg, _ = make_runner(only_layers=set(layers), buckets=tuple(bks), gdn=args.gdn)
     L = r["L"]
     rows = []
     for i in layers:
@@ -340,15 +353,38 @@ def cmd_diag(args):
 # --------------------------------------------------------------------------- wrong
 
 
+def gdn_kernel_mutant(pairs, name):
+    """nkidnn/kernels/gdn.py 소스의 글귀들(각각 정확히 한 번 있어야 한다)을 바꾼 모듈의 gdn_fused_fm. 임시 파일로 써서
+    불러온다."""
+    import importlib.util
+    import tempfile
+    from nkidnn.kernels import gdn as gk
+    src = Path(gk.__file__).read_text(encoding="utf-8")
+    for old, new in pairs:
+        if src.count(old) != 1:
+            raise RuntimeError(f"gdn mutant snippet count {src.count(old)} != 1: {old!r}")
+        src = src.replace(old, new)
+    path = Path(tempfile.mkdtemp(prefix="gdn_mut_")) / f"gdn_mut_{name}.py"
+    path.write_text(src, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(f"gdn_mut_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod.gdn_fused_fm
+
+
 def cmd_wrong(args):
-    """실행기를 일부러 틀리게 만든 변형. 같은 올린 가중치를 쓰고 변형마다 원래대로 되돌린다."""
+    """실행기를 일부러 틀리게 만든 변형. 같은 올린 가중치를 쓰고 변형마다 원래대로 되돌린다.
+    GDN 변형은 실행기 경로에 맞춘다: gdn=ours면 커널 소스를 고친 변형(청크 사이 상태 감쇠 누락, causal 마스크 열기,
+    head 공유 방향, β = 1)을 runner.gdn_kernel에 끼우고, gdn=nkilib이면 예전 컴파일러 경로 β = 1 변형을 쓴다."""
     prompts = load_prompts(args.ids)
-    runner, cfg, _ = make_runner(buckets=tuple(int(b) for b in args.buckets.split(",")))
+    runner, cfg, _ = make_runner(buckets=tuple(int(b) for b in args.buckets.split(",")), gdn=args.gdn)
     import importlib
     ac_mod = importlib.import_module("nkilib.core.attention.attention_cte")
 
     orig_glue = dict(tr.GLUE)
     orig_attn_cte = ac_mod.attention_cte
+    orig_gdn_kernel = runner.gdn_kernel
 
     def reset():
         tr.GLUE.clear()
@@ -356,6 +392,12 @@ def cmd_wrong(args):
         runner._glue.clear()
         runner._rope.clear()
         ac_mod.attention_cte = orig_attn_cte
+        runner.gdn_kernel = orig_gdn_kernel
+
+    def gdn_src(name, *pairs):
+        def apply():
+            runner.gdn_kernel = gdn_kernel_mutant(pairs, name)
+        return apply
 
     def m_rope_direction():
         f = orig_glue["attn_prep"]
@@ -387,8 +429,26 @@ def cmd_wrong(args):
         m_conv_reversed()
 
     mutants = [("rope_direction", m_rope_direction, None), ("attention_causal_off", m_causal_off, None),
-               ("gdn_beta_one", m_beta_one, None), ("attn_gate_uses_attention_output", m_gate_is_q, None),
-               ("conv_taps_reversed", m_conv_reversed, undo_conv)]
+               ("attn_gate_uses_attention_output", m_gate_is_q, None), ("conv_taps_reversed", m_conv_reversed, undo_conv)]
+    if args.gdn == "nkilib":
+        mutants.insert(2, ("gdn_beta_one", m_beta_one, None))
+    else:
+        mutants += [
+            # 청크 사이 상태 감쇠 e^{Γ_C}를 빼먹는다
+            ("gdn_state_decay_missing", gdn_src("decay", ('operand0=ch["e_tot"][0:D, j:j + 1], op1=nl.add',
+                                                          "operand0=1.0, op1=nl.add")), None),
+            # 청크 안 q·k 점수의 causal 마스크 [s ≤ r]를 연다
+            ("gdn_causal_mask_open", gdn_src("causal", ("op1=nl.multiply, operand1=UINC)",
+                                                        "op1=nl.multiply, operand1=ONES)")), None),
+            # v head -> k head를 h // rep(이웃한 v head가 k head 하나) 대신 h % nk(번갈아)로
+            ("gdn_head_share_mod", gdn_src(
+                "share", ("khs = sorted(set((h0 + j) // rep for j in grp))",
+                          'khs = sorted(set(kh0 + j % k["nk"] for j in grp))'),
+                ("khj = {j: (h0 + j) // rep for j in grp}", 'khj = {j: kh0 + j % k["nk"] for j in grp}')), None),
+            # β = 1(유효 토큰)
+            ("gdn_beta_one", gdn_src("beta", ("nisa.tensor_tensor(dst=b_all, data1=sg, data2=val, op=nl.multiply)",
+                                              "nisa.tensor_tensor(dst=b_all, data1=val, data2=val, op=nl.multiply)")),
+             None)]
     rows = []
     control = run_full(runner, prompts, label="control")
     for name, apply, undo in mutants:
@@ -435,7 +495,13 @@ def main():
     a = sp.add_parser("wrong")
     a.add_argument("--ids", default="p062,p512")
     a.add_argument("--buckets", default=",".join(map(str, tr.DEFAULT_BUCKETS)))
+    for a in sp.choices.values():
+        a.add_argument("--gdn", default="ours", choices=("ours", "nkilib"),
+                       help="GDN 경로: ours(gdn_fused_fm) 또는 nkilib(예전 경로)")
+        a.add_argument("--gdn-conv", default="fused", choices=("fused", "nkilib"))
+        a.add_argument("--gdn-rstd", default="lnexp", choices=("lnexp", "gpsimd"))
     args = p.parse_args()
+    GDN_OPTS.update(gdn_conv=args.gdn_conv, gdn_rstd=args.gdn_rstd)
     OUT.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     log(f"== te_check {args.cmd}")

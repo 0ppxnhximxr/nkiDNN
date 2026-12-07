@@ -243,9 +243,47 @@ def addr(args):
             run(f"rep {rep} gemm_fm alternate A/B", gem, lambda i: XA if i % 2 == 0 else XB)
 
 
+def addr_ours(args):
+    """addr과 같은 실험을 우리 gdn_fused_fm(conv까지, Qwen3.5 크기)으로: 같은 입력 반복, A/B 번갈아, 매번 새로 복사."""
+    import torch
+    import torch_neuronx  # noqa: F401
+    from nkidnn.kernels.gdn import gdn_consts, gdn_fused_fm
+    dev = torch.device("neuron")
+    S = args.S
+    gen = torch.Generator().manual_seed(4)
+    host = [(torch.randn(8192, S, generator=gen) * 0.5).bfloat16(), torch.randn(4096, S, generator=gen).bfloat16(),
+            torch.randn(32, S, generator=gen).bfloat16(), torch.randn(32, S, generator=gen).bfloat16(),
+            torch.ones(1, S), (torch.rand(32, 1, generator=gen) * 2), torch.randn(32, 1, generator=gen),
+            torch.ones(128, 1), torch.from_numpy(gdn_consts()), (torch.randn(8192, 4, generator=gen) * 0.5).bfloat16()]
+    A = [t.to(dev) for t in host]
+    B = [t.to(dev) for t in host]
+    sync = torch.neuron.synchronize
+
+    def call(ins):
+        return gdn_fused_fm(*ins[:9], conv_w=ins[9], scale=128 ** -0.5)
+
+    def run(label, sets, n=8):
+        ts = []
+        for i in range(n):
+            ins = sets(i)
+            sync()
+            t0 = time.perf_counter()
+            call(ins)
+            sync()
+            ts.append((time.perf_counter() - t0) * 1e3)
+        print(f"{label:<44} {['%.2f' % t for t in ts]}", flush=True)
+    with torch.inference_mode():
+        call(A)
+        sync()
+        for rep in range(2):
+            run(f"rep {rep} gdn_fused_fm same inputs A", lambda i: A)
+            run(f"rep {rep} gdn_fused_fm alternate A/B", lambda i: A if i % 2 == 0 else B)
+            run(f"rep {rep} gdn_fused_fm fresh copies each call", lambda i: [t.to(dev) for t in host])
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("execute", "torch", "capture", "incontext", "switch", "glue", "addr"))
+    p.add_argument("mode", choices=("execute", "torch", "capture", "incontext", "switch", "glue", "addr", "addr_ours"))
     p.add_argument("--real", action="store_true", help="torch: capture로 저장한 실제 층 0 입력을 쓴다")
     p.add_argument("--compiled", action="store_true", help="torch: 입력을 torch.compile 함수 하나를 거친 텐서로 준다")
     p.add_argument("--S", type=int, default=4096)
@@ -274,6 +312,9 @@ def main():
         return
     if args.mode == "addr":
         addr(args)
+        return
+    if args.mode == "addr_ours":
+        addr_ours(args)
         return
     if args.mode == "glue":
         glue(args)
