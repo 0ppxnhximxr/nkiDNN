@@ -260,7 +260,7 @@ def addr_ours(args):
     sync = torch.neuron.synchronize
 
     def call(ins):
-        return gdn_fused_fm(*ins[:9], conv_w=ins[9], scale=128 ** -0.5)
+        return gdn_fused_fm(*ins[:9], n_k_heads=16, conv_w=ins[9], scale=128 ** -0.5)
 
     def run(label, sets, n=8):
         ts = []

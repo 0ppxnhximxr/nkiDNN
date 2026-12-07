@@ -5,20 +5,25 @@
 
 커널 둘이 같은 핵심(_gdn_core)을 쓴다.
 
-gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts)       핵심만. q_T, k_T [Hk·D, L](L2 정규화된 값), v_T [Hv·D, L],
-    g(log 감쇠 ≤ 0)·β [Hv, L], 모두 fp32 -> o_T [Hv·D, L] fp32. 검증과 nkilib gdn_cte와의 비교용.
-gdn_fused_fm(conv, z, a, b, valid, a_log, dt_bias, norm_w, consts[, conv_w])   앞뒤 단계까지. conv [2·Hk·D + Hv·D, L]
+gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts, n_k_heads)       핵심만. q_T, k_T [Hk·D, L](L2 정규화된 값),
+    v_T [Hv·D, L], g(log 감쇠 ≤ 0)·β [Hv, L], 모두 fp32 -> o_T [Hv·D, L] fp32. 검증과 nkilib gdn_cte와의 비교용.
+gdn_fused_fm(conv, z, a, b, valid, a_log, dt_bias, norm_w, consts, n_k_heads[, conv_w])   앞뒤 단계까지.
+    conv [2·Hk·D + Hv·D, L]
     bf16(q|k|v 채널), z [Hv·D, L], a·b [Hv, L] bf16, valid [1, L] fp32(1 유효, 0 채움), a_log·dt_bias [Hv, 1] fp32,
     norm_w [D, 1] fp32 -> y [Hv·D, L] bf16. conv_w [2·Hk·D + Hv·D, K] bf16을 주면 conv는 투영 출력 그대로(conv1d 앞)이고
     커널이 채널별 causal conv(K탭, 앞 K-1토큰은 청크 경계를 넘어 읽고 맨 앞은 0) + SiLU를 fp32로 한다:
         c = Σ_j w[:, j] · u[t - (K-1) + j],  x = silu(c)     (중간 bf16 반올림 없음, q·k·v는 fp32로 핵심에 들어간다)
-    기준 구현(HF bf16)은 c와 x를 bf16으로 반올림하지만 여기서는 하지 않는다: 반올림을 따라 했을 때 긴 프롬프트의 C32
-    대비 오차가 nkilib conv1d 경로보다 커졌다(T-T6, te_check full의 p1000 1.03 대 0.55).
+    기준 구현(HF bf16)은 c와 x를 둘 다 bf16으로 반올림하지만 여기서는 하지 않는다. 근거(te_check full, C16 대비 비율):
+    HF처럼 두 번 반올림하면 p1000이 1.03이었다(fp32 conv 0.65). nkilib conv1d처럼 SiLU 뒤에 한 번만 반올림하면 긴
+    구간(1000토큰 이상) 기하평균이 0.638(T-T6 리뷰어 측정)로 fp32 conv의 0.692와 표본 5개로는 가르지 못한다.
+    fp32로 둔 것은 반올림 자리를 늘리지 않는 쪽을 고른 것이고, 한 번 반올림보다 낫다는 근거는 없다.
     conv_w가 없으면 conv는 이미 conv1d + SiLU를 거친 값이다.
         q, k = x · rsqrt(Σ_d x² + l2_eps)(head별),   g = -exp(a_log) · softplus(a + dt_bias) · valid,
         β = sigmoid(b) · valid,   y = bf16(bf16(w · bf16(o · rsqrt(mean_d o² + eps))) · silu(z))
     (채운 토큰에서 g = β = 0이면 상태가 그대로 지나간다. 기준 구현이 a, b를 -1e4로 바꾼 것과 값이 같다.)
 consts = gdn_consts()(호스트에서 한 번 만든 상수 행렬 묶음). L은 청크 길이 C(= 128 = partition 수)의 배수, D ≤ 128.
+n_k_heads(Hk)는 명시 인자다: head 크기를 행 수로 거꾸로 세면 d_k ≠ d_v인 입력(예: d_k 64·Hk 4, d_v 128·Hv 4)이 오류 없이
+다른 꼴(k head 2개 × 128)로 계산된다. 커널은 d_k = d_v = D만 받고, 다르면 assert로 멈춘다.
 LNC 2에서는 v head를 코어 둘이 나눈다(이웃한 v head가 같은 코어에 있으므로 k head도 나뉜다).
 
 청크(길이 C) 안에서 위치 r, Γ_r = Σ_{t≤r} g_t, 청크 시작 상태 S₀:
@@ -47,6 +52,10 @@ bf16의 4배. stationary를 바꾸는 비용은 보이지 않았다). fp32 전�
 
 엔진 큐는 프로그램 순서대로 돈다. head 하나의 사슬(행렬곱 → 마스크 → 행렬곱 → ...)을 끝까지 내면 엔진들이 서로를
 기다리므로, v head 여러 개(hg개)를 묶어 단계마다 묶음 전체를 내고, 묶음 둘을 단계 단위로 엇갈려 낸다(_interleave).
+엇갈림의 제약: 청크 n+1의 묶음은 22번째 단계에서 상태 S를 읽고 청크 n의 같은 묶음은 24번째 단계에서 그것을 쓴다.
+그래서 같은 묶음의 이웃한 청크가 2단계 이상 떨어져 들어와야 한다(코어당 묶음이 G개면 새 생성기 사이 간격
+offset ≥ ⌈2 / G⌉). 프로그램 순서가 이것을 어기면 읽기가 쓰기보다 앞서 예전 상태(또는 쓰지 않은 버퍼)를 읽는다.
+_gdn_core가 offset을 이 조건에 맞추고, _group은 추적할 때 읽기·쓰기 순서를 확인해 어기면 assert로 멈춘다.
 DMA는 청크마다 q, k, v, 출력을 한 번씩 낸다(GpSimd가 DMA 명령 하나에 약 0.8 µs를 쓴다).
 묶음 크기·깊이(hg:depth)별 시간(S 4096, Qwen3.5 head 수, 실제 층 0 입력, nrtpy device, 같은 세션 3번): 4:1 4.97,
 4:2 4.29, 2:2 4.39, 4:3 4.10, 4:4 3.91, 1:8 3.98, 2:8 3.77, 3:4 3.73, 2:4 3.68, 2:6 3.58 ms(기본값). nkilib gdn_cte 5.21 ms.
@@ -354,6 +363,20 @@ def _chunk_common(io, k, n, cst):
     return ch
 
 
+def _state_order(k, n, grp, what):
+    """추적할 때(명령을 내지 않는다) 상태 S의 읽기·쓰기 순서를 확인한다. what "read": 청크 n이 S[n % 2]를 읽기 전에
+    청크 n-1이 그것을 썼어야 한다. "write": 청크 n이 S[(n+1) % 2]를 덮어쓰기 전에 청크 n-1이 그것(자기 시작 상태)을
+    다 읽었어야 한다. 엇갈림(_interleave)이 프로그램 순서를 바꾸므로 여기서 막는다."""
+    if what == "read":
+        miss = [j for j in grp if (n, j) not in k["s_written"]]
+        assert not miss, (f"GDN interleave: chunk {n} would read the state of local heads {miss} before chunk {n - 1} "
+                          "wrote it (offset too small for this hg/depth)")
+    else:
+        miss = [j for j in grp if n - 1 >= 1 and (n - 1, j) not in k["s_read"]]
+        assert not miss, (f"GDN interleave: chunk {n} would overwrite the state of local heads {miss} before chunk "
+                          f"{n - 1} read it")
+
+
 def _group(io, k, ch, grp, cst, last_of_chunk):
     """head 묶음 하나의 일(청크 하나). 생성기: yield마다 한 단계."""
     fp32 = nl.float32
@@ -476,6 +499,7 @@ def _group(io, k, ch, grp, cst, last_of_chunk):
         for j in grp:
             R[j] = bV[j]
     else:
+        _state_order(k, n, grp, "read")
         for kh in khs:                      # k head를 같이 쓰는 v head들의 K S₀를 한 행렬곱으로
             js = [j for j in grp if khj[j] == kh]
             jf, cnt = js[0], len(js)
@@ -504,7 +528,11 @@ def _group(io, k, ch, grp, cst, last_of_chunk):
             # 누산 플래그는 커널 전체에서 모두 두거나 모두 비워야 한다(NCC_ILMM003). 비워 두면 같은 PSUM의
             # 두 번째 쓰기가 누산이다.
             nisa.nc_matmul(dst=ps_o[j][0:D, 0:C], stationary=U[j][0:C, 0:D], moving=Pt[j])
+    if not first:
+        k["s_read"].update((n, j) for j in grp)
     if not final:
+        _state_order(k, n, grp, "write")
+        k["s_written"].update((n + 1, j) for j in grp)
         for j in grp:
             ps_s = nl.ndarray((P, P), dtype=fp32, buffer=nl.psum)
             nisa.nc_matmul(dst=ps_s[0:D, 0:D], stationary=Kd[j][0:C, 0:D], moving=U[j][0:C, 0:D])
@@ -538,7 +566,7 @@ def _gdn_core(io, consts, Hk, Hv, D, L, scale, hg, depth):
     # 상태 S_h [D(dk), D(dv)], 청크마다 번갈아 쓴다(첫 청크는 S₀ = 0이라 읽지 않는다)
     S = nl.ndarray((P, 2, Hc, P), dtype=fp32, buffer=nl.sbuf)
     k = dict(D=D, Hc=Hc, h0=h0, kh0=kh0, nk=nk, rep=rep, Hk=Hk, S=S, scale=scale, NCH=NCH, g_all=g_all,
-             b_all=b_all)
+             b_all=b_all, s_written=set(), s_read=set())
     groups = _groups(Hc, hg)
 
     def work():
@@ -552,20 +580,24 @@ def _gdn_core(io, consts, Hk, Hv, D, L, scale, hg, depth):
                 yield gen()
 
     n_steps = 4 + 2 * (N_LEVELS - 1) + (N_LEVELS - 2) + 2      # _group의 yield 수
-    _interleave(work(), depth, max(1, n_steps // depth))
+    # 같은 묶음의 이웃한 청크는 2단계 이상 떨어져야 한다(모듈 문서). 묶음이 G개면 간격은 G·offset이다.
+    min_offset = -(-2 // len(groups))
+    _interleave(work(), depth, max(min_offset, n_steps // depth))
 # --------------------------------------------------------------------------- 커널
 
 
 @nki.jit
-def gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts, scale=1.0, hg=2, depth=6):
-    """o_T = GDN(q, k, v, g, β). 모양과 뜻은 모듈 문서. 반환 [Hv·D, L] fp32. hg: 단계마다 함께 내는 v head 수(≤ 4),
-    depth: 엇갈려 내는 묶음 수."""
+def gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts, n_k_heads, scale=1.0, hg=2, depth=6):
+    """o_T = GDN(q, k, v, g, β). 모양과 뜻은 모듈 문서. 반환 [Hv·D, L] fp32. n_k_heads: q·k head 수(Hk).
+    hg: 단계마다 함께 내는 v head 수(≤ 4), depth: 엇갈려 내는 묶음 수."""
     HkD, L = q_T.shape
     HvD = v_T.shape[0]
     Hv = g.shape[0]
+    Hk = int(n_k_heads)
+    assert Hk >= 1 and HkD % Hk == 0 and HvD % Hv == 0, "q/k rows must be n_k_heads·d_k, v rows Hv·d_v"
     D = HvD // Hv
-    Hk = HkD // D
-    assert D <= P and HvD == Hv * D and HkD == Hk * D and tuple(k_T.shape) == tuple(q_T.shape)
+    assert HkD // Hk == D, f"d_k ({HkD // Hk}) != d_v ({D}) is not supported"
+    assert D <= P and tuple(k_T.shape) == tuple(q_T.shape)
     assert L % P == 0, "L must be a multiple of the chunk length (128)"
     assert Hv % Hk == 0 and tuple(beta.shape) == tuple(g.shape)
     assert tuple(consts.shape) == (P, N_CONST_COLS), "consts must come from gdn_consts()"
@@ -575,14 +607,18 @@ def gdn_chunk_fm(q_T, k_T, v_T, g, beta, consts, scale=1.0, hg=2, depth=6):
 
 
 @nki.jit
-def gdn_fused_fm(conv, z, a, b, valid, a_log, dt_bias, norm_w, consts, conv_w=None, scale=1.0, l2_eps=1e-6, eps=1e-6,
-                 hg=2, depth=6, rstd_mode="lnexp"):
-    """y = gated RMSNorm(GDN(...)) × silu(z). 모양과 뜻은 모듈 문서. 반환 [Hv·D, L] bf16."""
+def gdn_fused_fm(conv, z, a, b, valid, a_log, dt_bias, norm_w, consts, n_k_heads, conv_w=None, scale=1.0, l2_eps=1e-6,
+                 eps=1e-6, hg=2, depth=6, rstd_mode="lnexp"):
+    """y = gated RMSNorm(GDN(...)) × silu(z). 모양과 뜻은 모듈 문서. 반환 [Hv·D, L] bf16. n_k_heads: q·k head 수(Hk)."""
     HvD, L = z.shape
     Hv = a.shape[0]
+    Hk = int(n_k_heads)
+    assert Hk >= 1 and HvD % Hv == 0, "z rows must be Hv·d_v"
     D = HvD // Hv
-    Hk = (conv.shape[0] - HvD) // (2 * D)
-    assert D <= P and HvD == Hv * D and conv.shape[0] == 2 * Hk * D + HvD and tuple(b.shape) == tuple(a.shape)
+    qk_rows = conv.shape[0] - HvD
+    assert qk_rows > 0 and qk_rows % (2 * Hk) == 0, "conv rows must be 2·n_k_heads·d_k + Hv·d_v"
+    assert qk_rows // (2 * Hk) == D, f"d_k ({qk_rows // (2 * Hk)}) != d_v ({D}) is not supported"
+    assert D <= P and tuple(b.shape) == tuple(a.shape)
     assert L % P == 0, "L must be a multiple of the chunk length (128)"
     assert Hv % Hk == 0 and tuple(valid.shape) == (1, L) and norm_w.shape[0] == D
     assert tuple(consts.shape) == (P, N_CONST_COLS), "consts must come from gdn_consts()"

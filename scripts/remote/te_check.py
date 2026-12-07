@@ -254,6 +254,19 @@ def cmd_full(args):
 # --------------------------------------------------------------------------- bucket
 
 
+def leak_test(runner, ids, L, bucket, gen, o1=None):
+    """같은 버킷에서 채운 자리의 토큰을 무작위로 바꾸거나(중립화 유지) 채운 토큰의 a, b를 그대로 둬도(중립화 끔)
+    유효 토큰 출력이 비트까지 같은지. o1: 채운 토큰 0으로 낸 출력(없으면 여기서 낸다)."""
+    if o1 is None:
+        o1 = runner.forward(ids, bucket=bucket)
+    rnd = torch.randint(0, runner.cfg.vocab, (bucket - L,), generator=gen)
+    o_rnd = runner.forward(ids, bucket=bucket, pad_ids=rnd)
+    o_open = runner.forward(ids, bucket=bucket, pad_ids=rnd, neutral_pad=False)
+    return {"random_pad_tokens_bitwise_equal": bool(torch.equal(o_rnd, o1)),
+            "gates_not_neutralized_bitwise_equal": bool(torch.equal(o_open, o1)),
+            "random_pad_rel": rel(o_rnd, o1), "gates_open_rel": rel(o_open, o1)}
+
+
 def cmd_bucket(args):
     """버킷 대조.
 
@@ -271,14 +284,7 @@ def cmd_bucket(args):
         b1 = tr.bucket_for(r["L"], bks)
         b2 = min(b for b in bks if b > b1) if any(b > b1 for b in bks) else b1 + 128
         o1, l1 = runner.forward(r["ids"], bucket=b1, layer_outputs=True)
-        leak = {}
-        if b1 > r["L"]:
-            rnd = torch.randint(0, runner.cfg.vocab, (b1 - r["L"],), generator=gen)
-            o_rnd = runner.forward(r["ids"], bucket=b1, pad_ids=rnd)
-            o_open = runner.forward(r["ids"], bucket=b1, pad_ids=rnd, neutral_pad=False)
-            leak = {"random_pad_tokens_bitwise_equal": bool(torch.equal(o_rnd, o1)),
-                    "gates_not_neutralized_bitwise_equal": bool(torch.equal(o_open, o1)),
-                    "random_pad_rel": rel(o_rnd, o1), "gates_open_rel": rel(o_open, o1)}
+        leak = leak_test(runner, r["ids"], r["L"], b1, gen, o1) if b1 > r["L"] else {}
         o2, l2 = runner.forward(r["ids"], bucket=b2, layer_outputs=True)
         ref = c32(r)
         e16 = rel(c16(r), ref)
@@ -376,6 +382,9 @@ def gdn_kernel_mutant(pairs, name):
     return mod.gdn_fused_fm
 
 
+CAUSAL_OPEN = (("op1=nl.multiply, operand1=UINC)", "op1=nl.multiply, operand1=ONES)"),)
+
+
 def cmd_wrong(args):
     """실행기를 일부러 틀리게 만든 변형. 같은 올린 가중치를 쓰고 변형마다 원래대로 되돌린다.
     GDN 변형은 실행기 경로에 맞춘다: gdn=ours면 커널 소스를 고친 변형(청크 사이 상태 감쇠 누락, causal 마스크 열기,
@@ -456,8 +465,7 @@ def cmd_wrong(args):
             ("gdn_state_decay_missing", gdn_src("decay", ('operand0=ch["e_tot"][0:D, j:j + 1], op1=nl.add',
                                                           "operand0=1.0, op1=nl.add")), None),
             # 청크 안 q·k 점수의 causal 마스크 [s ≤ r]를 연다
-            ("gdn_causal_mask_open", gdn_src("causal", ("op1=nl.multiply, operand1=UINC)",
-                                                        "op1=nl.multiply, operand1=ONES)")), None),
+            ("gdn_causal_mask_open", gdn_src("causal", *CAUSAL_OPEN), None),
             # v head -> k head를 h // rep(이웃한 v head가 k head 하나) 대신 h % nk(번갈아)로
             ("gdn_head_share_mod", gdn_src(
                 "share", ("khs = sorted(set((h0 + j) // rep for j in grp))",
@@ -484,12 +492,32 @@ def cmd_wrong(args):
                      "ratios": {x["id"]: x["ratio"] for x in res},
                      "rels": {x["id"]: x["trn_vs_c32"]["rel"] for x in res}})
         log(f"mutant {name}: {'caught' if caught else 'NOT caught'}{'' if applied else ' (NOT APPLIED: same output)'}")
+    leak_rows = []
+    padded = next((x for x in prompts if tr.bucket_for(x["L"], runner.buckets) > x["L"]), None)
+    if args.gdn != "nkilib" and padded is not None:
+        # 버킷 대조(누출 검사) 자체의 검증: 청크 안 causal 마스크를 연 변형에서 누출 검사가 걸려야 한다(T-T6 리뷰
+        # 권고 3. 중립화를 끈 경우에서 드러난다). 원래 커널은 걸리지 않아야 한다.
+        for label, kernel in (("control", orig_gdn_kernel), ("gdn_causal_mask_open", None)):
+            r = padded
+            b1 = tr.bucket_for(r["L"], runner.buckets)
+            runner.gdn_kernel = kernel if kernel is not None else gdn_kernel_mutant(CAUSAL_OPEN, "causal_leak")
+            try:
+                lk = leak_test(runner, r["ids"], r["L"], b1, torch.Generator().manual_seed(0))
+            finally:
+                reset()
+            leaked = not (lk["random_pad_tokens_bitwise_equal"] and lk["gates_not_neutralized_bitwise_equal"])
+            leak_rows.append({"kernel": label, "id": r["id"], "L": r["L"], "bucket": b1, **lk, "leak_detected": leaked})
+            log(f"leak test [{label}] {r['id']} L {r['L']} b{b1}: random pads rel {lk['random_pad_rel']:.3e}, "
+                f"gates open rel {lk['gates_open_rel']:.3e} -> {'LEAK' if leaked else 'no leak'}")
     after = run_full(runner, prompts, label="control-after")
     same = all(a["trn_vs_c32"]["rel"] == b["trn_vs_c32"]["rel"] for a, b in zip(control, after))
+    leak_ok = all(x["leak_detected"] == (x["kernel"] != "control") for x in leak_rows)
     write_json(OUT / "check_wrong.json", {"env": env(runner), "control": control, "control_after": after,
-                                          "control_unchanged": same, "rows": rows,
+                                          "control_unchanged": same, "rows": rows, "leak_rows": leak_rows,
+                                          "leak_check_ok": leak_ok,
                                           "all_caught": all(x["caught"] for x in rows)})
-    log(f"wrong: {sum(x['caught'] for x in rows)}/{len(rows)} caught, control unchanged after restore: {same}")
+    log(f"wrong: {sum(x['caught'] for x in rows)}/{len(rows)} caught, control unchanged after restore: {same}"
+        + (f", leak test catches the causal-mask mutant and passes the control: {leak_ok}" if leak_rows else ""))
 
 
 def main():

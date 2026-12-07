@@ -6,8 +6,9 @@
 - 잔차 스트림은 특징 우선 [D, T] fp32다(스펙 판정 34). T는 버킷 길이(128의 배수, 오른쪽 채움).
 - 가중치는 bf16, 0 중심 RMSNorm의 (1 + w)는 fp32 벡터다(판정 21). 행렬곱 입력은 bf16, 누산은 fp32.
 - 임베딩 표는 호스트에 두고 토큰 행을 꺼내 올린다(판정 20). 장치에는 언어 모델만 있다.
-- 채운 토큰은 GDN의 a, b를 −1e4로 바꿔 g = 0, β = 0이 되게 한다(판정 19). 다른 단계는 causal이거나
-  토큰별이라 채움이 유효 토큰에 닿지 않는다.
+- 채운 토큰은 GDN의 g, β를 0으로 만든다(판정 19). 우리 커널(gdn="ours", 기본)은 g, β에 valid(유효 1, 채움 0)를
+  곱하고, nkilib 경로(gdn="nkilib")는 a, b를 −1e4로 바꾼다(값이 같다). 다른 단계는 causal이거나 토큰별이라 채움이
+  유효 토큰에 닿지 않는다.
 
 층 하나 = 호출 묶음 하나(커널과 컴파일러 경로 함수를 차례로 부른다)
 
@@ -246,6 +247,9 @@ class TeRunner:
         if gdn not in ("ours", "nkilib") or gdn_conv not in ("fused", "nkilib") or gdn_rstd not in ("lnexp", "gpsimd"):
             raise ValueError(f"bad GDN options: gdn={gdn!r} (ours|nkilib), gdn_conv={gdn_conv!r} (fused|nkilib), "
                              f"gdn_rstd={gdn_rstd!r} (lnexp|gpsimd)")
+        if gdn == "ours" and cfg.lin_k_dim != cfg.lin_v_dim:
+            raise ValueError(f"gdn='ours' needs lin_k_dim == lin_v_dim (got {cfg.lin_k_dim}, {cfg.lin_v_dim}); "
+                             "use gdn='nkilib'")
         if proj_norm not in ("fused", "compiler", "both"):
             raise ValueError(f"proj_norm must be fused|compiler|both, got {proj_norm!r}")
         self.cfg = cfg
@@ -408,14 +412,15 @@ class TeRunner:
         if self.gdn_impl == "ours" and self.gdn_conv == "fused":
             y = tm("gdn(ours gdn_fused_fm, conv fused)", lambda: self.gdn_kernel(
                 proj[:nqkv], z, a, b, valid.reshape(1, -1), lw["a_log_col"], lw["dt_bias_col"], lw["norm_w_col"],
-                self.gdn_consts, conv_w=lw["conv"], scale=c.lin_k_dim ** -0.5, l2_eps=1e-6, eps=c.eps,
-                rstd_mode=self.gdn_rstd))
+                self.gdn_consts, n_k_heads=c.lin_k_heads, conv_w=lw["conv"], scale=c.lin_k_dim ** -0.5, l2_eps=1e-6,
+                eps=c.eps, rstd_mode=self.gdn_rstd))
             return y, "w_out"
         conv = tm("gdn_conv1d(nkilib)", lambda: gdn_conv1d_prefill[LNC](proj[:nqkv].unsqueeze(0), lw["conv"])[0])
         if self.gdn_impl == "ours":
             y = tm("gdn(ours gdn_fused_fm)", lambda: self.gdn_kernel(
                 conv[0], z, a, b, valid.reshape(1, -1), lw["a_log_col"], lw["dt_bias_col"], lw["norm_w_col"],
-                self.gdn_consts, scale=c.lin_k_dim ** -0.5, l2_eps=1e-6, eps=c.eps, rstd_mode=self.gdn_rstd))
+                self.gdn_consts, n_k_heads=c.lin_k_heads, scale=c.lin_k_dim ** -0.5, l2_eps=1e-6, eps=c.eps,
+                rstd_mode=self.gdn_rstd))
             return y, "w_out"
         q, k, v, g, beta = tm("gdn_prep(compiler)", lambda: self.glue("gdn_prep")(
             conv, a, b, valid, lw["a_log"], lw["dt_bias"], c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim))
