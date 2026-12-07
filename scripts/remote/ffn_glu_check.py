@@ -13,6 +13,11 @@
     # 시간은 act_table_probe.py bench <dir>...(nrtpy device)로 잰다.
     ... ffn_glu_check.py neff --dir ~/nkidnn/out/k3-glu/glu/perf <PERF의 이름>
 
+    # 변이 사본(검증의 검증): ffn_glu_check.py mut --dst <폴더> [이름] 뒤 NKIDNN_SRC=<폴더>/<이름>/src 로
+    #   ffn_glu_check.py run --expect fail <문제> (bd_nogate_idx, res32_round)
+    # 컴파일 시점 코어 장벽 검사(칩 안 씀): ffn_glu_check.py cb --expect ok|race --tag <이름> <문제>...
+    #   지금 소스 ok, barrier_late·barrier_early 사본과 wrong=nobarrier는 race(NCC_IXLB034)여야 한다.
+
 묶음의 각 줄: "<기대> <문제>". 기대는 pass, fail(틀린 변형), record(판정과 무관하게 기록만).
 칩 모드에서는 act·res마다 첫 문제에서 실제 torch BF16(인스턴스 CPU)을 같이 돌려 모사와 비교한다(|e_모사/e_torch - 1|).
 """
@@ -52,6 +57,20 @@ SUITES = {
         "fail ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=swap",
         "fail ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=gate",
         "record ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=s1p16",
+        # MOSS 텍스트 블록 꼴(SiTU, bias, 변조·gate 없음): 토큰 나누기, 은닉 나누기 + bf16 잔차
+        "pass ffn_glu:D=384,H=640,L=333,act=situ,mod=0,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=256,H=512,L=300,act=situ,mod=0,bias=1,res=bf16,out=bf16,ga=6.0,ua=15.0",
+        "fail ffn_glu:D=384,H=640,L=333,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,wrong=bdroll",
+        # 일반 SiTU + bias, gate 없음 + b_d(SwiGLU), shift 없음 + 배치 2(토큰 나누기, 은닉 나누기)
+        "pass ffn_glu:D=384,H=640,L=333,act=situ,bg=3.0,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,bias=1",
+        "pass ffn_glu:D=384,H=640,L=333,B=2,act=swiglu,mod=0",
+        "pass ffn_glu:D=256,H=512,L=200,B=2,act=swiglu,mod=0",
+        # fp32 잔차 보존: 잔차가 갱신항보다 훨씬 큰 입력(inp=big)
+        "pass ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,inp=big",
+        "pass ffn_glu:D=256,H=512,L=600,act=situ,inp=big",
+        "fail ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,inp=big,wrong=x16",
+        "fail ffn_glu:D=256,H=512,L=600,act=situ,inp=big,wrong=x16",
     ],
     # 칩: 플랜 K3-T2의 크기(B 1). MOSS(SiTU, 변조, fp32 잔차)와 텍스트 인코더(SwiGLU, (1+w), bf16·fp32 잔차)
     "chip": [
@@ -76,6 +95,23 @@ SUITES = {
         "fail ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=nobarrier",
         "pass ffn_glu:D=3072,H=8192,L=600,act=situ,bias=1,ga=6.0,ua=15.0",
         "pass ffn_glu:D=3072,H=8192,L=4224,act=situ,norm=layer,ga=6.0,ua=15.0",
+        # MOSS 텍스트 블록 꼴(리뷰 B1): 토큰 나누기(리뷰어의 문제), 은닉 나누기 fp32·bf16 잔차
+        "pass ffn_glu:D=3072,H=8192,L=2000,act=situ,mod=0,bias=1,res=fp32,seed=25",
+        "fail ffn_glu:D=3072,H=8192,L=2000,act=situ,mod=0,bias=1,res=fp32,seed=25,wrong=bdroll",
+        "pass ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,res=bf16,out=bf16,ga=6.0,ua=15.0",
+        # fp32 잔차 보존(리뷰 R1): 잔차가 갱신항보다 훨씬 큰 입력
+        "pass ffn_glu:D=3072,H=8192,L=4224,act=situ,inp=big,seed=26",
+        "fail ffn_glu:D=3072,H=8192,L=4224,act=situ,inp=big,seed=26,wrong=x16",
+        "pass ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=fp32,inp=big",
+        "fail ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=fp32,inp=big,wrong=x16",
+        "pass ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=big",
+        "fail ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=big,wrong=x16",
+        # 빠졌던 경로(리뷰 R3): 일반 SiTU + bias, gate 없음 + b_d, shift 없음 + 배치 2, 은닉 나누기 + 배치 2
+        "pass ffn_glu:D=3072,H=8192,L=4224,act=situ,bg=3.0,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=4096,H=12288,L=600,act=swiglu,mod=0,bias=1",
+        "pass ffn_glu:D=4096,H=12288,L=600,B=2,act=swiglu,mod=0",
+        "pass ffn_glu:D=3072,H=8192,L=200,B=2,act=situ,ga=6.0,ua=15.0",
     ],
 }
 
@@ -91,6 +127,101 @@ PERF = {
     "swiglu_4096_12288_128": "ffn_glu:D=4096,H=12288,L=128,act=swiglu,mod=0,res=fp32",
     "swiglu16_4096_12288_4096": "ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=bf16,out=bf16",
 }
+
+
+# 커널 소스에 한 번만 거는 변이(검증의 검증). 사본 <dst>/<이름>/src/nkidnn에 패치한 ffn_glu.py를 둔다.
+# 묶음이 이 변이를 FAIL로 잡아야 한다(barrier_*는 컴파일 시점 장벽 검사기 cb가 잡아야 한다).
+MUTS = {
+    # gate 없음 + b_d 경로가 모든 출력 타일에 bias 타일 0을 쓴다(리뷰 B1의 재현 변이)
+    "bd_nogate_idx": [("operand0=bd_sb[0:P, j:j + 1], op1=nl.add", "operand0=bd_sb[0:P, 0:1], op1=nl.add")],
+    # fp32 잔차를 덧셈 직전에 bf16으로 한 번 반올림한다(토큰 나누기와 은닉 나누기 경로 둘 다, 리뷰 R1)
+    "res32_round": [
+        ("        def evac2(j, accs, tiles=tiles, t0=t0, tb=tb, segs=segs):\n            xr = xres.pop(j)\n",
+         "        def evac2(j, accs, tiles=tiles, t0=t0, tb=tb, segs=segs):\n            xr = xres.pop(j)\n"
+         "            if x32:   # MUT\n"
+         "                _xr16 = nl.ndarray((P, tok_block), dtype=bf16, buffer=nl.sbuf)\n"
+         "                nisa.tensor_copy(dst=_xr16[0:P, 0:tb], src=xr[0:P, 0:tb])\n"
+         "                xr = _xr16\n"),
+        ("                finish(o, lambda n, lo, hi, sm=sm: sm[0:P, lo:hi], xres.pop(o), o_sb, tiles, segs)",
+         "                _xr = xres.pop(o)\n"
+         "                if x32:   # MUT\n"
+         "                    _xr16 = nl.ndarray((P, tok_block), dtype=bf16, buffer=nl.sbuf)\n"
+         "                    nisa.tensor_copy(dst=_xr16[0:P, 0:tb], src=_xr[0:P, 0:tb])\n"
+         "                    _xr = _xr16\n"
+         "                finish(o, lambda n, lo, hi, sm=sm: sm[0:P, lo:hi], _xr, o_sb, tiles, segs)")],
+    # 은닉 나누기의 장벽을 한 타일 늦게 / 일찍(리뷰 R2)
+    "barrier_late": [("                if i == n_oth and xch_barrier:", "                if i == n_oth + 1 and xch_barrier:")],
+    "barrier_early": [("                if i == n_oth and xch_barrier:", "                if i == n_oth - 1 and xch_barrier:")],
+}
+
+
+def make_mut(name, dst):
+    """NKIDNN_SRC(없으면 저장소)의 nkidnn 사본을 만들고 ffn_glu.py에 MUTS[name]을 한 번씩 건다 -> 사본 src 경로."""
+    import shutil
+    base = os.path.expanduser(SRC) if SRC else os.path.dirname(os.path.dirname(HERE))
+    out = os.path.join(os.path.expanduser(dst), name, "src")
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    shutil.copytree(os.path.join(base, "nkidnn"), os.path.join(out, "nkidnn"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    path = os.path.join(out, "nkidnn", "kernels", "ffn_glu.py")
+    text = open(path, encoding="utf-8").read()
+    for old, new in MUTS[name]:
+        n = text.count(old)
+        assert n == 1, f"{name}: pattern found {n} times: {old[:80]!r}"
+        text = text.replace(old, new)
+    open(path, "w", encoding="utf-8").write(text)
+    return out
+
+
+def cmd_mut(a):
+    for nm in a.names or list(MUTS):
+        print(f"{nm}: {make_mut(nm, a.dst)}")
+    return 0
+
+
+def cmd_cb(a):
+    """컴파일 시점 코어 장벽 검사기(kernel.enable_core_barrier_checker)로 컴파일만 한다(NeuronCore를 쓰지 않는다).
+
+    기대 ok: 검사기가 아무것도 보고하지 않는다. race: 컴파일이 실패하고 메시지에 NCC_IXLB034가 있다.
+    """
+    import dataclasses
+    drv = setup()
+    import numpy as np
+    from nkidnn.bench.drivers._common import apply_wrong
+    from nkidnn.bench.problem import parse
+    from nki._standalone.execute import _resolve_framework_and_get_kernel_frontend
+    from nki.compiler.driver import _compile_bir_to_neff, _tensor_inputs
+    from nki.framework.compiled import compile_kernel_to_nir
+    n_ok = 0
+    for s in a.problems:
+        p = parse(s)
+        os.environ["NEURON_LOGICAL_NC_CONFIG"] = str(p.lnc)
+        x = drv.make_inputs(p, np.random.default_rng(p.seed))
+        call = apply_wrong(drv, p, x, drv.kernel_call(p, x))
+        args = list(call.args.values())
+        kern, frontend = _resolve_framework_and_get_kernel_frontend(call.kernel, sys._getframe(0), *args, **call.kw)
+        kern = kern.enable_core_barrier_checker()
+        inputs = kern._bind_args(tuple(args), dict(call.kw))
+        art = os.path.join(os.path.expanduser(a.art), a.tag, p.hash())
+        os.makedirs(art, exist_ok=True)
+        opts = dataclasses.replace(kern._compile_opts(), artifacts_dir=art, output_path=os.path.join(art, "kernel.neff"))
+        t0 = time.time()
+        try:
+            nir = compile_kernel_to_nir(kern, inputs=inputs, compile_opts=opts, frontend=frontend, enable_cache=False)
+            _compile_bir_to_neff(nir, opts, _tensor_inputs(inputs))
+            got, msg = "ok", ""
+        except Exception as e:  # noqa: BLE001
+            msg = f"{type(e).__name__}: {e}"
+            got = "race" if "NCC_IXLB034" in msg else "error"
+        good = got == a.expect
+        n_ok += good
+        print(f"{'OK ' if good else 'BAD'} cb[{a.tag}] expect={a.expect} got={got} {time.time() - t0:.0f}s {p.canon()}",
+              flush=True)
+        if msg:
+            print("    " + msg[-600:].replace("\n", "\n    "), flush=True)
+    print(f"SUMMARY {n_ok}/{len(a.problems)} as expected")
+    return 0 if n_ok == len(a.problems) else 1
 
 
 def add_variant(name, base, extra):
@@ -133,7 +264,7 @@ def cmd_run(a):
     import numpy as np
     from nkidnn.bench import core, results
     from nkidnn.bench.problem import parse
-    probs = parse_suite(a.suite) if a.suite else [("pass", s) for s in a.problems]
+    probs = parse_suite(a.suite) if a.suite else [(a.expect, s) for s in a.problems]
     if a.filter:
         probs = [(e, s) for e, s in probs if a.filter in s]
     if a.index is not None:
@@ -215,12 +346,22 @@ def main():
     r.add_argument("--out", default=None)
     r.add_argument("--filter", default=None)
     r.add_argument("--index", type=int, default=None, help="묶음의 i번째 문제만")
+    r.add_argument("--expect", default="pass", choices=("pass", "fail", "record"),
+                   help="직접 준 문제의 기대(변이 사본으로 돌릴 때 fail)")
+    m = sub.add_parser("mut")
+    m.add_argument("--dst", required=True)
+    m.add_argument("names", nargs="*")
+    c = sub.add_parser("cb")
+    c.add_argument("problems", nargs="+")
+    c.add_argument("--expect", required=True, choices=("ok", "race"))
+    c.add_argument("--tag", required=True)
+    c.add_argument("--art", default="~/nkidnn/out/k3-glu/glu/cb")
     n = sub.add_parser("neff")
     n.add_argument("--dir", required=True)
     n.add_argument("names", nargs="*")
     n.add_argument("--variant", action="append", help="이름=기본이름:키=값;키=값 (탐색용 변형)")
     a = ap.parse_args()
-    return {"run": cmd_run, "neff": cmd_neff}[a.cmd](a)
+    return {"run": cmd_run, "neff": cmd_neff, "mut": cmd_mut, "cb": cmd_cb}[a.cmd](a)
 
 
 if __name__ == "__main__":
