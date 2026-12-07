@@ -65,12 +65,12 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
 from nkidnn.kernels.ffn import ACTIVATIONS, F_MOV, LN_CHUNK, P, _cdiv, _dma_kw, _segments, _tok_tiles
 
 LN_STAGES = ("load", "presum", "s1", "sq", "s2", "rstd", "norm")
 W_CHUNK = 32           # 가중치 DMA 한 번에 싣는 수축 타일 수(fp8에서 partition당 4 KiB). 짝수여야 한다
 FP8_MAX = {"e4m3": 240.0, "e5m2": 57344.0}   # nl.float8_e4m3은 inf/NaN이 있는 옛 형식이라 최대 240
-SBUF_BYTES_TRN2 = 212984   # nl.tile_size.sbuf_fmax_bytes (Trn2, NKI 0.8.0). 호스트에서 계획을 미리 볼 때만 쓴다
 
 
 def _nl_fp8(fmt):
@@ -525,11 +525,12 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     out = nl.ndarray((D, T), dtype=o_dt, buffer=nl.shared_hbm)
 
     # ---- SBUF 계획. 넘치면 컴파일러 할당기가 NCC_INLA001로 죽고 시뮬레이터는 잡지 못하므로 여기서 먼저 막는다.
+    budget = sbuf_budget()
     tok_block, ln_chunk, ln_keep_d, sbuf_need = ffn_fp8_plan(
-        D, H, B, tok_block, ln_keep_d, w_ring, w_chunk, nl.tile_size.sbuf_fmax_bytes,
+        D, H, B, tok_block, ln_keep_d, w_ring, w_chunk, budget,
         4 if (out_dtype is not None or x32) else 2, ln_presum, n_prot1, n_prot2, 4 if x32 else 2)
-    assert sbuf_need <= nl.tile_size.sbuf_fmax_bytes, (
-        f"SBUF per partition: need ~{sbuf_need} B > {nl.tile_size.sbuf_fmax_bytes} B; lower tok_block or w_ring")
+    assert sbuf_need <= budget, (
+        f"SBUF per partition: need ~{sbuf_need} B > {budget} B; lower tok_block or w_ring")
     TB = tok_block
 
     n_prog = nl.num_programs()

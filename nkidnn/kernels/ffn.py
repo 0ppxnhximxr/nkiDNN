@@ -45,6 +45,8 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
+
 P = 128            # partition 수, 행렬곱 수축 타일
 F_MOV = 512        # moving free 한도 = PSUM bank 하나의 fp32 원소 수
 LN_CHUNK = 512     # LayerNorm 통계를 한 번에 구하는 토큰 수(PSUM bank 하나)
@@ -75,7 +77,6 @@ def ffn_tile_weight(w):
     return w.reshape(d_out // P, P, d_in // P, P).transpose(0, 3, 2, 1).copy()
 
 
-SBUF_BYTES_TRN2 = 212984  # nl.tile_size.sbuf_fmax_bytes (Trn2, NKI 0.8.0). 호스트에서 계획을 미리 볼 때만 쓴다
 # fp32 잔차에서 (LN x 적재, residual 재적재·출력 저장)의 DMA 경로(ffn_half_fm의 x_dma, io_dma="auto")
 X32_DMA = (None, None)
 X32_W_RING = 6
@@ -272,11 +273,12 @@ def ffn_half_fm(x_T, scale1p, shift, gate, w1_t, w2_t, b1=None, b2=None,
     out = nl.ndarray((D, T), dtype=o_dt, buffer=nl.shared_hbm)
 
     # ---- SBUF 계획. 넘치면 컴파일러 할당기가 NCC_INLA001로 죽고 시뮬레이터는 잡지 못하므로 여기서 먼저 막는다.
+    budget = sbuf_budget()
     tok_block, ln_chunk, ln_keep_d, sbuf_need = ffn_plan(
-        D, H, B, tok_block, ln_keep_d, w_ring, nl.tile_size.sbuf_fmax_bytes,
+        D, H, B, tok_block, ln_keep_d, w_ring, budget,
         4 if (out_dtype is not None or x32) else 2, ln_presum, 4 if x32 else 2)
-    assert sbuf_need <= nl.tile_size.sbuf_fmax_bytes, (
-        f"SBUF per partition: need ~{sbuf_need} B > {nl.tile_size.sbuf_fmax_bytes} B; lower tok_block or w_ring")
+    assert sbuf_need <= budget, (
+        f"SBUF per partition: need ~{sbuf_need} B > {budget} B; lower tok_block or w_ring")
 
     # 코어마다 토큰을 연속 구간으로 나눈다. 64 단위로 맞춰 moving 타일이 너무 잘게 쪼개지지 않게 한다.
     n_prog = nl.num_programs()

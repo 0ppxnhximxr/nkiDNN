@@ -48,11 +48,12 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget  # noqa: F401  (SBUF_BYTES_TRN2: 호스트 미리 보기)
+
 P = 128            # partition 수, 행렬곱 수축 타일
 F_MOV = 512        # moving free 한도 = PSUM bank 하나의 fp32 원소 수
 LN_CHUNK = 512     # LayerNorm 통계를 한 번에 구하는 토큰 수(PSUM bank 하나)
 W_CHUNK_TILES = 16  # 가중치 DMA 한 번에 싣는 수축 타일 수(bf16에서 partition당 4 KiB)
-SBUF_BYTES_TRN2 = 212984  # nl.tile_size.sbuf_fmax_bytes (Trn2, NKI 0.8.0)
 # fp32 잔차의 x 적재 DMA 경로(attn_front_fm의 x_dma="auto"). bf16 잔차는 컴파일러 기본(None) 그대로다.
 X32_DMA_DEFAULT = None
 # fp32 잔차에서 attn_front_fm의 "auto" 값(칩 측정으로 정했다. res32 보고 참고)
@@ -579,7 +580,7 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
         x_dma_split = X32_FRONT["x_dma_split"] if x_bytes == 4 else 4
     ln_chunk = min(LN_CHUNK, tok_block)
     need = attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, ln_keep_d, ln_presum, w_ring, rope, v_token, x_bytes)
-    assert need <= nl.tile_size.sbuf_fmax_bytes, f"SBUF per partition: need ~{need} B; lower tok_block"
+    assert need <= sbuf_budget(), f"SBUF per partition: need ~{need} B; lower tok_block"
 
     outs = {}
     for nm, _, _ in qk:

@@ -100,10 +100,10 @@ import nki.isa as nisa
 import nki.language as nl
 
 from nkidnn.kernels.attn_proj import F_MOV, P, W_CHUNK_TILES, _cdiv, _dma_kw, _segments, attn_tile_weight
+from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
 
 LN2 = math.log(2.0)
-SBUF_BYTES_TRN2 = 212984   # nl.tile_size.sbuf_fmax_bytes (Trn2, NKI 0.8.0). 호스트에서 계획을 미리 볼 때만 쓴다
-QU = 128                   # 어텐션 unit 하나의 query 수(O_aug 누산 그룹 하나 = bank 하나)
+QU = 128                  # 어텐션 unit 하나의 query 수(O_aug 누산 그룹 하나 = bank 하나)
 # fp32 잔차에서 x_dma, x0_dma="auto"의 값(LN x 적재, 첫 블록 x 적재의 DMA 경로)
 X32_X_DMA = None
 X32_X0_DMA = None
@@ -895,16 +895,17 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
 
     ob = (4 if o_dt == fp32 else 2) if x32 else (4 if out_dtype is not None else 2)
     keep_d_arg, n_hn_arg = keep_d, n_hn
+    budget = sbuf_budget()
     keep_d, n_hn, need = cross_half_plan(D, F, dh, N, nbc, tbm, keep_d_arg, n_hn_arg, w_ring,
-                                         nl.tile_size.sbuf_fmax_bytes, ob, 4 if x32 else 2, io_slots)
-    if need > nl.tile_size.sbuf_fmax_bytes and io_slots > 3:
+                                         budget, ob, 4 if x32 else 2, io_slots)
+    if need > budget and io_slots > 3:
         # fp32의 추가 재적재 칸이 들어가지 않으면 예전 배치(3칸, 2타일 앞)로 돌아간다
         io_slots, xr_ahead, io_fast = 3, min(xr_ahead, 2), False
         keep_d, n_hn, need = cross_half_plan(D, F, dh, N, nbc, tbm, keep_d_arg, n_hn_arg, w_ring,
-                                             nl.tile_size.sbuf_fmax_bytes, ob, 4 if x32 else 2, io_slots)
+                                             budget, ob, 4 if x32 else 2, io_slots)
     assert 1 <= xr_ahead < io_slots, "xr_ahead must be in [1, io_slots)"
-    assert need <= nl.tile_size.sbuf_fmax_bytes, (
-        f"SBUF per partition: need ~{need} B > {nl.tile_size.sbuf_fmax_bytes} B; lower tok_block or the context length")
+    assert need <= budget, (
+        f"SBUF per partition: need ~{need} B > {budget} B; lower tok_block or the context length")
 
     # ---- PSUM (주소 고정, 모듈 설명의 계획)
     proj_ps = [nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.psum, address=(0, b * bank)) for b in range(3)]
