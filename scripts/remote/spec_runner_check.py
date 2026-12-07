@@ -1,0 +1,460 @@
+"""L-T3·L-T4 검증: 명세 기반 실행기(SpecRunner + AnimaWiring)를 지금 실행기(KernelDiT)와 대조한다. 인스턴스에서 돈다.
+
+대조 구성(스펙 8.3, 판정 2): KernelDiT(chain="block", fused_cross=True, attention="a2", kernel_edges=True,
+compile_edges=True, residual=r) 대 SpecRunner(AnimaWiring(ref, residual=r, compile_edges=True)). 입력은 1024², 배치 1,
+t=0.7 기준 입력(~/nkidnn/out/ref_128_b1.pt). 이미 만든 기준 출력: ~/nkidnn/out/res32-runner/main/bf16.pt(bf16 잔차),
+~/nkidnn/out/res32-runner/branch/res32.pt(fp32 잔차).
+
+    plans    (장치 없음) 블록 28개마다 계획기의 일정과 KernelDiT의 선택(셀프 상수, 크로스 융합 여부)을 나란히 찍고
+             같은지 본다. 배치 1·2, 잔차 bf16·fp32. 1024² 배치 1에서 폴백 0.
+    warm     --runner kernel|spec --residual r --kind k: 셀프 상수 종류 k(0부터)의 블록 커널 하나만 컴파일해 캐시를
+             채운다(호출 하나에 블록 커널 컴파일 하나). --kind -1이면 종류 수만 찍는다.
+    pass     --residual r [--runners kernel,spec] [--rounds R --iters N --cool S]: 한 번 통과를 돌려 바이트 대조
+             (서로, 저장된 기준과), FP32 대비 오차, 폴백, 통과 시간(번갈아 잰 호스트 시간).
+    multi    --residual r: MultiCoreDiT에 SpecRunner 둘(같은 장치 neuron:0 둘)을 올려 (1) 배치 2를 장치마다 하나씩
+             나눈 결과가 혼자 돈 결과와 같은지, (2) run_each로 서로 다른 호출 둘(타임스텝, context, skip_blocks가 다름)을
+             동시에 낸 결과가 하나씩 낸 결과와 같은지 본다.
+    bcheck   (코어 없음) [--residual bf16,fp32 --batches 1,2]: 실행기가 처음 부를 때 할 컴파일 시점 코어 장벽 검사를
+             배선을 CPU에 둔 채 미리 한다(SpecRunner.check_barriers). 통과 기록이 남아 warm/pass는 검사를 건너뛴다.
+
+    NKIDNN_SRC=~/nkidnn/link/src bash ~/nkidnn/remote/corerun.sh 2 bash ~/nkidnn/remote/run.sh \\
+        ~/nkidnn/link/remote/spec_runner_check.py pass --residual bf16
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+import time
+
+import torch
+
+SRC = os.path.abspath(os.path.expanduser(os.environ.get("NKIDNN_SRC", "~/nkidnn/src")))
+sys.path.insert(0, SRC)
+
+OUT = os.path.expanduser("~/nkidnn/out")
+MODEL = os.path.expanduser("~/models/anima/split_files/diffusion_models/anima-base-v1.0.safetensors")
+SAVED = {"bf16": os.path.join(OUT, "res32-runner/main/bf16.pt"), "fp32": os.path.join(OUT, "res32-runner/branch/res32.pt")}
+SYSFS = "/sys/devices/virtual/neuron_device/neuron0"
+BF = torch.bfloat16
+
+
+def chip_state():
+    thr = {}
+    for path in glob.glob(f"{SYSFS}/neuron_core*/stats/hardware/ham_throttle/throttle"):
+        core = int(re.search(r"neuron_core(\d+)", path).group(1))
+        try:
+            with open(path) as f:
+                thr[core] = f.read().strip()
+        except OSError:
+            pass
+    try:
+        with open(f"{SYSFS}/stats/hardware/temperature") as f:
+            temps = [int(v) for v in f.read().split() if v.lstrip("-").isdigit()]
+    except OSError:
+        temps = []
+    return {"throttle": {k: thr[k] for k in sorted(thr)}, "temps": temps}
+
+
+def load_sd():
+    from safetensors.torch import load_file
+
+    from nkidnn.models import cosmos_predict2 as cp2
+    return cp2.strip_state_dict_prefix(load_file(MODEL))
+
+
+def build(kind, sd, residual, device=None):
+    """kind "kernel" -> KernelDiT, "spec" -> SpecRunner(AnimaWiring)."""
+    from nkidnn.models import cosmos_predict2 as cp2
+    model = cp2.build_model(sd, dtype=BF)
+    if kind == "kernel":
+        from nkidnn.models.runner import KernelDiT
+        kw = dict(chain="block", fused_cross=True, compile_edges=True, kernel_edges=True, attention="a2")
+        if residual != "bf16":
+            kw["residual"] = residual
+        r = KernelDiT(model, **kw)
+    else:
+        from nkidnn.models.spec_runner import SpecRunner
+        from nkidnn.models.specs.anima_wiring import AnimaWiring
+        r = SpecRunner(AnimaWiring(model, residual=residual, compile_edges=True))
+    return r.to(device) if device else r
+
+
+def same_bytes(a, b):
+    """dtype·shape가 같고 메모리 바이트가 같은지(값 비교가 아니다: -0.0과 0.0, NaN 비트도 가린다)."""
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    return bool(torch.equal(a.contiguous().reshape(-1).view(torch.uint8), b.contiguous().reshape(-1).view(torch.uint8)))
+
+
+def compare(out, ref):
+    d = out.float() - ref.float()
+    return {"bytes_equal": same_bytes(out, ref), "rel_l2": (d.norm() / ref.float().norm()).item(),
+            "max_abs": d.abs().max().item(), "finite": bool(torch.isfinite(out.float()).all())}
+
+
+def kinds_of(c_self):
+    """셀프 상수 종류(None 포함, 정렬)와 종류마다 첫 블록."""
+    kinds = []
+    for i, c in enumerate(c_self):
+        key = None if c is None else round(float(c), 9)
+        if key not in [k for k, _ in kinds]:
+            kinds.append((key, i))
+    return sorted(kinds, key=lambda kv: (kv[0] is None, kv[0] or 0.0))
+
+
+# ---------------------------------------------------------------- plans
+
+def cmd_plans(a):
+    from nkidnn.kernels.cross_half import cross_half_fits
+    from nkidnn.spec.measured import RELAX_PARAMS
+    sd = load_sd()
+    ok = True
+    report = {}
+    for residual in ("bf16", "fp32"):
+        kd = build("kernel", sd, residual)
+        sr = build("spec", sd, residual)
+        w = sr.wiring
+        same_consts = (kd.c_self == w.c_self) and (kd.c_cross == w.c_cross)
+        ok &= same_consts
+        # 커널에 넘기는 가중치·변조 가중치·앞뒤 단계 가중치가 KernelDiT의 버퍼와 바이트 단위로 같은가(같은 이름)
+        kb = dict(kd.named_buffers())
+        wb = dict(w.named_buffers())
+        bnames = sorted(n for n in wb if not n.startswith("ref."))
+        diff = [n for n in bnames if n not in kb or not same_bytes(wb[n], kb[n])]
+        only_kd = sorted(n for n in kb if not n.startswith("ref.") and n not in wb)
+        report[f"{residual}_buffers"] = {"compared": len(bnames), "different": diff, "kerneldit_only": only_kd}
+        print(json.dumps({f"{residual}_buffers": report[f"{residual}_buffers"]}), flush=True)
+        ok &= not diff and not only_kd
+        for B in (1, 2):
+            sch = sr.schedules(4096, B, 512)
+            xb = 4 if residual == "fp32" else 2
+            fused = kd.fused_cross and cross_half_fits(2048, kd.num_heads * kd.head_dim, kd.head_dim, 512, B,
+                                                       cores=kd._lnc, x_bytes=xb)
+            rows = []
+            for i, s in enumerate(sch):
+                stages = [st for seg in s.segments if seg.kind == "kernel" for st in seg.plan.stages]
+                self_c = [dict(st.params).get("score_max") for st in stages if st.kernel == "attention2_fm"][:1]
+                plan_fused = any(st.kernel == "cross_half_fm" for st in stages)
+                relax = RELAX_PARAMS if s.rung == "relaxed" else {}
+                params = [(st.kernel, dict(st.params)) for st in stages
+                          if set(dict(st.params)) - {"score_max"} - set(relax.get(st.kernel, {}))]
+                match = (plan_fused == fused and (self_c[0] if self_c else None) == kd.c_self[i] and not params)
+                rows.append({"block": i, "kerneldit": {"self_score_max": kd.c_self[i], "cross_fused": fused,
+                                                       "attention": kd.attention},
+                             "plan": {"rung": s.rung, "self_score_max": self_c[0] if self_c else None,
+                                      "cross_fused": plan_fused,
+                                      "segments": len(s.segments), "params": params,
+                                      "fallbacks": [list(map(str, f)) for f in s.fallbacks]},
+                             "same_choice": match})
+            n_fb = sum(len(r["plan"]["fallbacks"]) > 0 for r in rows)
+            all_same = all(r["same_choice"] for r in rows)
+            key = f"{residual}_B{B}"
+            report[key] = {"same_constants": same_consts, "all_same_choice": all_same,
+                           "blocks_with_fallback": n_fb, "rows": rows}
+            print(json.dumps({key: {"same_constants": same_consts, "all_same_choice": all_same,
+                                    "blocks_with_fallback": n_fb,
+                                    "fallback_example": next((r["plan"]["fallbacks"] for r in rows
+                                                              if r["plan"]["fallbacks"]), [])}}), flush=True)
+            if B == 1:
+                ok &= all_same and n_fb == 0
+            else:
+                # 배치 2: bf16은 칸 표(measured.known_rungs)의 칸으로 간다(default가 아니라 폴백, 이유 기록). fp32는 한 커널
+                ok &= all_same and ((n_fb == len(rows)) if residual == "bf16" else (n_fb == 0))
+        for i in range(len(kd.c_self)):
+            print(f"  block {i:2d}: kerneldit c_self={kd.c_self[i]} c_cross={kd.c_cross[i]} | plan "
+                  f"{report[f'{residual}_B1']['rows'][i]['plan']['self_score_max']}", flush=True)
+        del kd, sr
+    print(json.dumps({"plans_ok": bool(ok)}))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(report, f, indent=1)
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- 공통: 입력
+
+def ref_input():
+    ref = torch.load(os.path.join(OUT, "ref_128_b1.pt"))
+    return ref["x"], ref["t"], ref["ctx"], ref["out_fp32"]
+
+
+# ---------------------------------------------------------------- warm
+
+def cmd_warm(a):
+    """블록 커널을 컴파일해 캐시를 채운다. --kinds: 셀프 상수 종류 번호들(쉼표). 호출 하나가 코어를 잡는 시간이
+    10분을 넘지 않게 묶음 크기를 정한다(배치 1 블록 커널 하나의 첫 컴파일은 약 60~75 s, 모델 적재는 약 1~2분)."""
+    from nkidnn.kernels.block import dit_block_fused_fm, embed_fp32_fm
+    from nkidnn.kernels.gemm import gemm_fm
+    sd = load_sd()
+    x, t, ctx, _ = ref_input()
+    r = build(a.runner, sd, a.residual, "neuron")
+    c_self = r.c_self if a.runner == "kernel" else r.wiring.c_self
+    kinds = kinds_of(c_self)
+    print(json.dumps({"kinds": [[k, i] for k, i in kinds]}), flush=True)
+    todo = [int(k) for k in a.kinds.split(",") if k != ""] if a.kinds else ([] if a.kind < 0 else [a.kind])
+    with torch.inference_mode():
+        kv = r.prepare_context(ctx.to("neuron", BF).contiguous())
+        with torch.neuron.device(0):
+            for kind in todo:
+                const, blk = kinds[kind]
+                t0 = time.time()
+                if a.runner == "kernel":
+                    kd = r
+                    scale1p, shift, gate, _, _ = kd.timestep_modulation(t)
+                    patches_T, grid, _ = kd.patchify_cpu(x)
+                    embed = embed_fp32_fm if a.residual == "fp32" else gemm_fm
+                    x_T = embed(patches_T.to("neuron", BF).contiguous(), kd.edge_embed_w)
+                    x_T = x_T[0] if isinstance(x_T, (tuple, list)) else x_T
+                    rope_T = kd._rope_T(grid, x_T.device)
+                    i, j = blk, 3 * blk
+
+                    def g(n):
+                        return getattr(kd, f"b{i}_{n}")
+                    k_T, v_t = kv[i]
+                    y = dit_block_fused_fm(x_T, scale1p[j], shift[j], gate[j], g("sa_wq"), g("sa_wk"), g("sa_wv"),
+                                           g("sa_qn"), g("sa_kn"), rope_T, g("sa_wo"), scale1p[j + 1], shift[j + 1],
+                                           gate[j + 1], g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t, g("ca_cb"),
+                                           scale1p[j + 2], shift[j + 2], gate[j + 2], g("ff_w1"), g("ff_w2"),
+                                           x.shape[0] * kd.num_heads, head_dim=kd.head_dim,
+                                           self_score_max=kd.c_self[i], eps=kd.eps, attn="a2")
+                else:
+                    w = r.wiring
+                    mods = w.timestep_modulation(t)
+                    patches_T, grid, _ = w.patchify_cpu(x)
+                    x_T = w.embed(patches_T)
+                    skey = (x_T.shape[1] // x.shape[0], x.shape[0], w.n_ctx(kv))
+                    sch = r.schedules(*skey)
+                    y = r._block(blk, x_T, sch[blk], mods, kv, grid, skey)
+                torch.neuron.synchronize()
+                print(json.dumps({"runner": a.runner, "residual": a.residual, "kind": kind, "score_max": const,
+                                  "block": blk, "seconds": round(time.time() - t0, 1),
+                                  "out_finite": bool(torch.isfinite(y.float().cpu()).all())}), flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------- pass
+
+def _pass_one(a, sd, residual):
+    """잔차 dtype 하나: 실행기들을 만들어 통과를 대조하고(선택) 번갈아 잰다. 끝나면 실행기를 내린다."""
+    x, t, ctx, out_fp32 = ref_input()
+    names = a.runners.split(",")
+    saved = torch.load(SAVED[residual]) if os.path.exists(SAVED[residual]) else None
+    result = {"residual": residual, "saved": SAVED[residual] if saved is not None else None}
+    live = {}
+    with torch.inference_mode():
+        for name in names:
+            r = build(name, sd, residual, "neuron")
+            kv = r.prepare_context(ctx.to("neuron", BF).contiguous())
+            t0 = time.time()
+            out = r.forward_cpu(x, t, kv)
+            first = time.time() - t0
+            out = r.forward_cpu(x, t, kv)
+            info = {"first_s": round(first, 1), "vs_fp32": compare(out, out_fp32)}
+            if saved is not None:
+                info["vs_saved"] = compare(out, saved)
+            if name == "spec":
+                info["summary"] = r.summary()
+                info["fallbacks"] = r.fallbacks()
+            else:
+                info["cross_path"] = getattr(r, "last_cross_path", None)
+            info["residual_dtype_seen"] = str(r.last_residual_dtype)
+            live[name] = (r, kv, out)
+            result[name] = info
+            print(json.dumps({residual: {name: {k: v for k, v in info.items() if k != "summary"}}}), flush=True)
+        if "kernel" in live and "spec" in live:
+            result["spec_vs_kernel"] = compare(live["spec"][2], live["kernel"][2])
+            print(json.dumps({residual: {"spec_vs_kernel": result["spec_vs_kernel"]}}), flush=True)
+        if a.rounds > 0:
+            per = {n: [] for n in names}
+            rounds = []
+            for rd in range(a.rounds):
+                order = names if rd % 2 == 0 else names[::-1]
+                for name in order:
+                    r, kv, _ = live[name]
+                    if a.cool > 0:
+                        time.sleep(a.cool)
+                    before = chip_state()
+                    ts = []
+                    for _ in range(a.iters):
+                        t0 = time.perf_counter()
+                        r.forward_cpu(x, t, kv)
+                        ts.append((time.perf_counter() - t0) * 1000)
+                    after = chip_state()
+                    per[name] += ts
+                    rounds.append({"round": rd, "runner": name, "min_ms": round(min(ts), 2),
+                                   "median_ms": round(sorted(ts)[len(ts) // 2], 2), "first_ms": round(ts[0], 2),
+                                   "before": before, "after": after})
+                    print(json.dumps({residual: {k: v for k, v in rounds[-1].items()
+                                                 if k not in ("before", "after")}}), flush=True)
+            result["rounds"] = rounds
+            firsts = {n: sorted(x_["first_ms"] for x_ in rounds if x_["runner"] == n) for n in names}
+            result["timing"] = {n: {"min_ms": round(min(v), 2), "median_ms": round(sorted(v)[len(v) // 2], 2),
+                                    "first_of_round_median_ms": firsts[n][len(firsts[n]) // 2]}
+                                for n, v in per.items()}
+            if len(names) == 2:
+                a0 = result["timing"][names[0]]["first_of_round_median_ms"]
+                b0 = result["timing"][names[1]]["first_of_round_median_ms"]
+                result["timing"]["diff_pct_first_of_round"] = round(100 * (b0 - a0) / a0, 3)
+                m0 = result["timing"][names[0]]["median_ms"]
+                m1 = result["timing"][names[1]]["median_ms"]
+                result["timing"]["diff_pct_median"] = round(100 * (m1 - m0) / m0, 3)
+            print(json.dumps({residual: {"timing": result["timing"]}}), flush=True)
+    ok = all(result[n]["vs_fp32"]["finite"] for n in names)
+    if "spec_vs_kernel" in result:
+        ok &= result["spec_vs_kernel"]["bytes_equal"]
+    if "spec" in result:
+        ok &= not result["spec"]["fallbacks"]
+        if saved is not None:
+            ok &= result["spec"]["vs_saved"]["bytes_equal"]
+    result["pass"] = bool(ok)
+    live.clear()
+    return result
+
+
+def cmd_pass(a):
+    """잔차 dtype마다(쉼표로 여럿) _pass_one. 확정 측정은 corerun.sh --perf 한 번에 모은다."""
+    import torch_neuronx
+    sd = load_sd()
+    result = {"src": SRC, "cores": os.environ.get("NEURON_RT_VISIBLE_CORES"), "chip_state_start": chip_state()}
+    ok = True
+    for residual in a.residual.split(","):
+        result[residual] = _pass_one(a, sd, residual)
+        ok &= result[residual]["pass"]
+    result["fallback_ops"] = sorted(str(op) for op in torch_neuronx.get_fallback_ops())
+    result["chip_state_end"] = chip_state()
+    result["pass"] = bool(ok)
+    short = {k: ({kk: vv for kk, vv in v.items() if kk != "rounds"} if isinstance(v, dict) else v)
+             for k, v in result.items()}
+    print(json.dumps(short, indent=1, default=str))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(result, f, indent=1, default=str)
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- bcheck
+
+def cmd_bcheck(a):
+    """(코어 없음) 실행기가 처음 부를 때 할 코어 장벽 검사를 미리 한다: 배선을 CPU에 두고 SpecRunner.check_barriers를
+    부른다(텐서는 모양·dtype만 쓰므로 장치에서 부를 때와 같은 기록 키). 검사기 컴파일은 코어를 쓰지 않는다.
+    실행기는 같은 키의 통과 기록을 보고 건너뛴다(warm/pass의 summary()에서 compiled 0으로 확인)."""
+    from nkidnn.models.spec_runner import SpecRunner
+    from nkidnn.models.specs.anima_wiring import AnimaWiring
+    from nkidnn.models import cosmos_predict2 as cp2
+    sd = load_sd()
+    x, t, ctx, _ = ref_input()
+    res = {"batches": a.batches, "residual": a.residual}
+    ok = True
+    for residual in a.residual.split(","):
+        r = SpecRunner(AnimaWiring(cp2.build_model(sd, dtype=BF), residual=residual, compile_edges=False))
+        w = r.wiring
+        for B in (int(b) for b in a.batches.split(",")):
+            xb, tb = torch.cat([x] * B), torch.cat([t] * B)
+            with torch.inference_mode():
+                kv = r.prepare_context(torch.cat([ctx] * B).to(BF).contiguous())
+                mods = w.timestep_modulation(tb)
+                patches_T, grid, _ = w.patchify_cpu(xb)
+                x_T = torch.zeros((w.spec.dim, patches_T.shape[1]), dtype=w.residual_dtype())
+                t0 = time.time()
+                try:
+                    done = r.check_barriers(x_T, B, mods, kv, grid)
+                    skey = (x_T.shape[1] // B, B, w.n_ctx(kv))
+                    info = {"segments": len(done), "compiled": sum(not c["cached"] for c in done),
+                            "keys": len({c["key"] for c in done}), "seconds": round(time.time() - t0, 1),
+                            "rungs": sorted({s.rung for s in r.schedules(*skey)}),
+                            "rung_events": r.rung_events, "fallbacks": len(r.fallbacks(skey))}
+                except RuntimeError as e:
+                    info = {"failed": str(e)[:600]}
+                    ok = False
+            res[f"{residual}_B{B}"] = info
+            print(json.dumps({f"{residual}_B{B}": info}), flush=True)
+        del r
+    res["pass"] = bool(ok)
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(res, f, indent=1)
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- multi
+
+def cmd_multi(a):
+    from nkidnn.models.multicore import MultiCoreDiT
+    sd = load_sd()
+    x, t, ctx, _ = ref_input()
+    devices = a.devices.split(",")
+    multi = MultiCoreDiT(lambda: build("spec", sd, a.residual), devices)
+    res = {"devices": devices, "residual": a.residual}
+    ok = True
+    with torch.inference_mode():
+        # (1) 배치 2를 장치마다 하나씩: 행마다 혼자 돈 결과와 같아야 한다
+        ctx2 = torch.cat([ctx, torch.zeros_like(ctx)], dim=0)            # 조건, 0 context(빈 프롬프트 같은 것)
+        x2 = torch.cat([x, x], dim=0)
+        t2 = torch.cat([t, t], dim=0)
+        kv2 = multi.prepare_context(ctx2)
+        out2 = multi(x2, t2, kv2)
+        r0 = multi.runners[0]
+        singles = []
+        for b in range(2):
+            kv = r0.prepare_context(ctx2[b:b + 1].to(devices[0], BF).contiguous())
+            singles.append(r0.forward_cpu(x2[b:b + 1], t2[b:b + 1], kv))
+        for b in range(2):
+            c = compare(out2[b:b + 1], singles[b])
+            res[f"split_row{b}"] = c
+            ok &= c["bytes_equal"]
+        # (2) 서로 다른 호출 둘을 동시에: (조건, t) / (0 context, t2, 블록 22 건너뜀)
+        t_b = torch.full_like(t, 0.35)
+        calls_ctx = [ctx, torch.zeros_like(ctx)]
+        kvs = multi.prepare_context_each(calls_ctx)
+        outs = multi.run_each([(x, t, kvs[0], None), (x, t_b, kvs[1], {"skip_blocks": (22,)})])
+        devs = multi.each_devices(2)
+        ref_a = multi.runners[devs[0]].forward_cpu(x, t, kvs[0])
+        ref_b = multi.runners[devs[1]].forward_cpu(x, t_b, kvs[1], skip_blocks=(22,))
+        res["each_call0"] = compare(outs[0], ref_a)
+        res["each_call1"] = compare(outs[1], ref_b)
+        res["each_call1_vs_noskip"] = compare(outs[1], multi.runners[devs[1]].forward_cpu(x, t_b, kvs[1]))
+        ok &= res["each_call0"]["bytes_equal"] and res["each_call1"]["bytes_equal"]
+        ok &= not res["each_call1_vs_noskip"]["bytes_equal"]          # 블록을 건너뛰면 출력이 달라야 한다
+    multi.close()
+    res["pass"] = bool(ok)
+    print(json.dumps(res, indent=1))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(res, f, indent=1)
+    return 0 if ok else 1
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("plans")
+    s.add_argument("--out", default=None)
+    w = sub.add_parser("warm")
+    w.add_argument("--runner", choices=["kernel", "spec"], required=True)
+    w.add_argument("--residual", choices=["bf16", "fp32"], default="bf16")
+    w.add_argument("--kind", type=int, default=-1)
+    w.add_argument("--kinds", default="", help="종류 번호들(쉼표). 주면 --kind 대신")
+    q = sub.add_parser("pass")
+    q.add_argument("--residual", default="bf16", help="bf16, fp32 또는 bf16,fp32(차례로)")
+    q.add_argument("--runners", default="kernel,spec")
+    q.add_argument("--rounds", type=int, default=0)
+    q.add_argument("--iters", type=int, default=5)
+    q.add_argument("--cool", type=float, default=0.0)
+    q.add_argument("--out", default=None)
+    m = sub.add_parser("multi")
+    m.add_argument("--residual", choices=["bf16", "fp32"], default="bf16")
+    m.add_argument("--devices", default="neuron:0,neuron:0")
+    m.add_argument("--out", default=None)
+    c = sub.add_parser("bcheck")
+    c.add_argument("--residual", default="bf16,fp32")
+    c.add_argument("--batches", default="1,2")
+    c.add_argument("--out", default=None)
+    a = p.parse_args()
+    return {"plans": cmd_plans, "warm": cmd_warm, "pass": cmd_pass, "multi": cmd_multi, "bcheck": cmd_bcheck}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,278 @@
+"""명세 기반 실행기: 모델 배선(wiring)이 주는 텐서로 블록마다 생성기(block_gen_fm)를 부른다. 스펙 6.4.
+
+실행기는 모델을 모른다. 모델에 대한 것은 배선(예: nkidnn/models/specs/anima_wiring.py)이 준다:
+
+    num_blocks, lnc, device, residual_dtype()
+    block_spec(i), self_score_max(i), cross_score_max(i)      블록 명세와 어텐션 상수
+    prepare_context(context) -> context_kv, n_ctx(context_kv)   프롬프트당 한 번(크로스 K/V 등)
+    timestep_modulation(timesteps) -> mods                      타임스텝 값으로 기억
+    patchify_cpu(x) -> (patches_T, grid, crop), embed(patches_T) -> x_T
+    rope(grid) -> rope_T,  half_tensors(i, h, half_spec, mods, context_kv) -> {자리: 텐서}
+    final(x_T, mods) -> CPU 텐서,  unpatchify_cpu(y, batch, grid, crop) -> 출력
+    compiler_half(i, h, x_T, mods, context_kv, grid) -> x_T     (폴백. 없으면 NotImplementedError)
+
+블록마다 계획기(nkidnn/spec/planner.py)가 정한 일정(구간의 열)대로 부른다: 구간 하나가 생성기 호출 하나다. 일정은
+(샘플당 토큰 수, 배치, context 길이)마다 한 번 만들어 둔다. 폴백(컴파일러 경로, 블록 나누기)은 이유와 함께
+summary()에 남는다. 통과는 CPU 텐서를 받아 CPU 텐서를 돌려준다(forward_cpu: MultiCoreDiT가 부르는 꼴). 출력에
+NaN·Inf가 있으면 RuntimeError(check_finite).
+
+장벽 검사(기본 켜짐): LNC가 2 이상이면 블록 구간을 처음 부를 때 그 커널 구성(명세, 계획, 텐서 모양·dtype)을 컴파일
+시점 코어 장벽 검사기에 한 번 통과시킨다(block_gen.ensure_barrier_checked. 코어를 쓰지 않는 컴파일 한 번이고, 통과
+기록이 디스크에 남아 다음 프로세스는 건너뛴다). 경쟁(NCC_IXLB034)이면 KernelCompileError로 그 커널을 돌리지 않는다.
+끄려면 barrier_check=False 또는 NKIDNN_BARRIER_CHECK=0.
+
+계획 사다리(planner.RUNGS: default -> relaxed -> split -> stages): 블록 구간의 컴파일이 SBUF 할당 실패(NCC_EGCA111,
+NCC_IBIR229)로 멈추면 그 (명세, 형상)을 다음 칸으로 내리고 블록을 처음부터 다시 한다. 장벽 검사의 컴파일이 실제
+컴파일과 같은 단계를 거치므로 실패는 대개 거기서(코어 없이) 드러나고, 검사를 껐으면 호출에서 드러난다. 내린 칸은
+이유와 같이 칸 표(디스크, $NKIDNN_RUNG_DIR 또는 ~/.cache/nkidnn/rungs, 커널 소스 해시별)에 남아 다음 프로세스는 실패하는
+컴파일을 다시 하지 않는다. 이미 아는 구성은 measured.known_rungs()가 처음부터 그 칸을 준다. summary()의 rungs에 남는다.
+"""
+
+import hashlib
+import json
+import os
+import time
+
+import torch
+from torch import nn
+
+from nkidnn.kernels.block_gen import (SBUF_FAILURE_CODES, KernelCompileError, block_gen_fm, compile_code,
+                                      ensure_barrier_checked, kernel_sources_hash, run_stages)
+from nkidnn.spec.blockspec import AttnHalf
+from nkidnn.spec.planner import PlanInput, next_rung, plan_block
+
+
+class RungTable:
+    """실행 중에 내려간 칸의 디스크 기록. 키: (칸 표 키, 커널 소스 해시). 값: {"rung", "reason", ...}."""
+
+    def __init__(self, root=None):
+        self.root = os.path.expanduser(root or os.environ.get("NKIDNN_RUNG_DIR", "~/.cache/nkidnn/rungs"))
+
+    def _path(self, key):
+        h = hashlib.sha256(repr((tuple(key), kernel_sources_hash())).encode()).hexdigest()
+        return os.path.join(self.root, h + ".json")
+
+    def get(self, key):
+        try:
+            with open(self._path(key)) as f:
+                d = json.load(f)
+            return d["rung"], d["reason"]
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def put(self, key, rung, reason):
+        os.makedirs(self.root, exist_ok=True)
+        path = self._path(key)
+        tmp = path + f".tmp{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump({"rung": rung, "reason": reason, "key": list(key),
+                       "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f, indent=1)
+        os.replace(tmp, path)
+
+
+def _sbuf_failure(exc):
+    """SBUF 할당 실패로 컴파일이 멈춘 예외면 그 코드, 아니면 None."""
+    code = getattr(exc, "code", None) or compile_code(str(exc))
+    return code if code in SBUF_FAILURE_CODES else None
+
+
+class SpecRunner(nn.Module):
+    """wiring: 모델 배선(nn.Module). barriers: 계획의 장벽("split" 축이 바뀌는 경계만, "all" 모든 단계 경계).
+    check_finite: 출력에 NaN·Inf가 있으면 RuntimeError. barrier_check: 처음 만드는 블록 커널마다 코어 장벽 검사기
+    (None이면 NKIDNN_BARRIER_CHECK, 기본 켜짐)."""
+
+    kernel_edges = True          # MultiCoreDiT: forward_cpu 경로를 쓴다
+
+    def __init__(self, wiring, barriers="split", check_finite=True, barrier_check=None, rung_table=None):
+        super().__init__()
+        self.wiring = wiring
+        self.barriers = barriers
+        self.check_finite = check_finite
+        if barrier_check is None:
+            barrier_check = os.environ.get("NKIDNN_BARRIER_CHECK", "1") not in ("0", "false", "no", "off")
+        self.barrier_check = bool(barrier_check)
+        self._barrier_ok = set()            # (일정 키, 블록, 구간) 이미 검사한 것
+        self.barrier_checks = []            # 이 프로세스에서 한 검사: {"block", "segment", "key", "cached", "seconds"}
+        self._schedules = {}
+        self._rungs = {}                    # 칸 표 키 -> (칸, 이유): 이 프로세스에서 내려간 것
+        self.rung_table = rung_table if rung_table is not None else RungTable()
+        self.rung_events = []               # 내려간 기록: {"block", "key", "from", "to", "code"}
+        self.last_schedule_key = None
+        self.last_residual_dtype = None
+        self.block_fn = block_gen_fm        # 검증용으로 바꿔 끼울 수 있다(장벽 변이 등은 패치한 소스 사본으로 한다)
+
+    # ---- 프롬프트·타임스텝(배선에 맡긴다)
+
+    def prepare_context(self, context):
+        return self.wiring.prepare_context(context)
+
+    def timestep_modulation(self, timesteps):
+        return self.wiring.timestep_modulation(timesteps)
+
+    @property
+    def num_blocks(self):
+        return self.wiring.num_blocks
+
+    # ---- 일정
+
+    def _rung_of(self, spec, inp):
+        """계획기가 칸을 찾을 때: 이 프로세스에서 내려간 것, 디스크 칸 표, (없으면 계획기가 measured 표)."""
+        from nkidnn.spec.planner import shape_key
+        k = shape_key(spec, inp)
+        if k in self._rungs:
+            return self._rungs[k]
+        return self.rung_table.get(k) if self.rung_table else None
+
+    def schedules(self, tokens, batch, n_ctx):
+        """블록별 BlockSchedule. (샘플당 토큰 수, 배치, context 길이)마다 한 번 만든다."""
+        key = (int(tokens), int(batch), int(n_ctx))
+        if key not in self._schedules:
+            w = self.wiring
+            inp = PlanInput(tokens=key[0], batch=key[1], lnc=w.lnc, n_ctx=key[2])
+            self._schedules[key] = [plan_block(w.block_spec(i), inp, w.self_score_max(i), w.cross_score_max(i),
+                                               barriers=self.barriers, rung_of=self._rung_of)
+                                    for i in range(w.num_blocks)]
+        return self._schedules[key]
+
+    def _descend(self, sched_key, i, code):
+        """블록 i의 (명세, 형상)을 다음 칸으로 내리고 일정을 다시 만든다. 마지막 칸이면 False."""
+        sched = self._schedules[sched_key][i]
+        nxt = next_rung(sched.rung)
+        if nxt is None:
+            return False
+        reason = f"{sched.rung} failed to compile: {code}"
+        self._rungs[sched.key] = (nxt, reason)
+        if self.rung_table:
+            self.rung_table.put(sched.key, nxt, reason)
+        self.rung_events.append({"block": i, "key": [str(x) for x in sched.key], "from": sched.rung, "to": nxt,
+                                 "code": code})
+        del self._schedules[sched_key]
+        self.schedules(*sched_key)
+        return True
+
+    def fallbacks(self, key=None):
+        """[(블록, 종류, 절반들, 이유)] 지금까지 쓴(또는 key의) 일정의 폴백."""
+        key = key or self.last_schedule_key
+        if key is None:
+            return []
+        return [(i, *f) for i, s in enumerate(self._schedules[key]) for f in s.fallbacks]
+
+    # ---- 통과
+
+    def _segment_kw(self, i, seg, mods, context_kv, grid):
+        """구간 하나(생성기 호출 하나)의 텐서 자리 {h<j>_<자리>: 텐서, rope_T}."""
+        w = self.wiring
+        kw = {}
+        for j, h in enumerate(seg.halves):
+            half_spec = seg.spec.halves[j]
+            for name, t in w.half_tensors(i, h, half_spec, mods, context_kv).items():
+                kw[f"h{j}_{name}"] = t
+            if type(half_spec) is AttnHalf and half_spec.kind == "self" and half_spec.rope == "split_half":
+                kw["rope_T"] = w.rope(grid)
+        return kw
+
+    def _check_segment(self, sched_key, i, si, seg, x_T, kw):
+        if seg.kind != "kernel":
+            return                          # stages: 커널마다 따로 돌아 장벽이 없다
+        ck = (sched_key, i, si, seg.plan)
+        if ck not in self._barrier_ok:
+            r = ensure_barrier_checked(self.block_fn, dict(x_T=x_T, spec=seg.spec, plan=seg.plan, **kw),
+                                       lnc=self.wiring.lnc)
+            self.barrier_checks.append({"block": i, "segment": si, **r})
+            self._barrier_ok.add(ck)
+
+    def check_barriers(self, x_T, batch, mods, context_kv, grid, blocks=None):
+        """블록 구간들의 장벽 검사를 미리 한다(처음 부르기 전에, 코어 없이도: 텐서는 모양·dtype만 쓴다. CPU에 둔 배선의
+        텐서로 불러도 장치에서 부를 때와 같은 기록 키가 된다). x_T: 블록 입력과 같은 모양·dtype. -> 이번에 한 검사들."""
+        if self.wiring.lnc <= 1:
+            return []
+        key = (int(x_T.shape[1]) // int(batch), int(batch), int(self.wiring.n_ctx(context_kv)))
+        n0 = len(self.barrier_checks)
+        for i in (range(self.wiring.num_blocks) if blocks is None else blocks):
+            while True:
+                sched = self.schedules(*key)[i]
+                try:
+                    for si, seg in enumerate(sched.segments):
+                        if seg.kind == "kernel":
+                            self._check_segment(key, i, si, seg, x_T, self._segment_kw(i, seg, mods, context_kv, grid))
+                    break
+                except KernelCompileError as e:
+                    code = _sbuf_failure(e)
+                    if code is None or not self._descend(key, i, code):
+                        raise
+        return self.barrier_checks[n0:]
+
+    def _block_once(self, i, x_T, sched, mods, context_kv, grid, sched_key):
+        w = self.wiring
+        for si, seg in enumerate(sched.segments):
+            if seg.kind == "compiler":
+                x_T = w.compiler_half(i, seg.halves[0], x_T, mods, context_kv, grid)
+                continue
+            kw = self._segment_kw(i, seg, mods, context_kv, grid)
+            if seg.kind == "stages":
+                x_T = run_stages(x_T, seg.spec, seg.plan, **kw)
+                continue
+            if self.barrier_check and w.lnc > 1:
+                self._check_segment(sched_key, i, si, seg, x_T, kw)
+            x_T = self.block_fn(x_T, seg.spec, seg.plan, **kw)
+        return x_T
+
+    def _block(self, i, x_T, sched, mods, context_kv, grid, sched_key=None):
+        """블록 i. 컴파일이 SBUF 할당 실패로 멈추면 다음 칸으로 내려가 블록을 처음부터 다시 한다(입력 x_T는 그대로)."""
+        sched_key = sched_key or self.last_schedule_key
+        while True:
+            try:
+                return self._block_once(i, x_T, sched, mods, context_kv, grid, sched_key)
+            except Exception as e:  # noqa: BLE001 (TorchNeuron은 컴파일 실패를 여러 예외로 낸다)
+                code = _sbuf_failure(e)
+                if code is None or sched_key not in self._schedules or not self._descend(sched_key, i, code):
+                    raise
+                sched = self._schedules[sched_key][i]
+
+    def forward_cpu(self, x, timesteps, context_kv, skip_blocks=()):
+        """x [B, C, T, H, W], timesteps [B] (CPU) -> [B, C_out, T, H, W] (CPU float32).
+
+        skip_blocks: 부르지 않을 블록 번호(실행 옵션. 예: MOSS 비조건 통과의 블록 22)."""
+        w = self.wiring
+        dev = w.device
+        neuron = getattr(torch, "neuron", None)
+        if neuron is None or dev.type != "neuron":
+            raise RuntimeError("forward_cpu needs the wiring on a neuron device")
+        B = x.shape[0]
+        skip = set(int(i) for i in skip_blocks)
+        patches_T, grid, crop = w.patchify_cpu(x)
+        with neuron.device(dev.index or 0):
+            mods = w.timestep_modulation(timesteps)
+            x_T = w.embed(patches_T)
+            key = (x_T.shape[1] // B, B, w.n_ctx(context_kv))
+            self.schedules(*key)
+            self.last_schedule_key = key
+            for i in range(w.num_blocks):
+                if i in skip:
+                    continue
+                x_T = self._block(i, x_T, self._schedules[key][i], mods, context_kv, grid, key)
+            want = w.residual_dtype()
+            if x_T.dtype != want:
+                raise RuntimeError(f"residual stream is {x_T.dtype}, expected {want}")
+            self.last_residual_dtype = x_T.dtype
+            y = w.final(x_T, mods)
+        out = w.unpatchify_cpu(y, B, grid, crop)
+        if self.check_finite and not bool(torch.isfinite(out).all()):
+            raise RuntimeError(f"non-finite DiT output (timesteps {timesteps.tolist()})")
+        return out
+
+    def summary(self):
+        s = {"barriers": self.barriers, **getattr(self.wiring, "summary", dict)()}
+        bc = self.barrier_checks
+        s["barrier_check"] = {"enabled": self.barrier_check, "segments": len(bc),
+                              "compiled": sum(not c["cached"] for c in bc),
+                              "seconds": round(sum(c["seconds"] for c in bc), 1)}
+        s["rung_events"] = list(self.rung_events)
+        if self.last_schedule_key is not None:
+            sch = self._schedules[self.last_schedule_key]
+            s["schedule_key"] = list(self.last_schedule_key)
+            s["single_kernel_blocks"] = sum(x.single_kernel for x in sch)
+            s["rungs"] = sorted({x.rung for x in sch})
+            s["fallbacks"] = [list(map(str, f)) for f in self.fallbacks()]
+            s["notes"] = sorted({n for x in sch for n in x.notes})
+        return s

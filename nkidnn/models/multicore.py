@@ -58,6 +58,14 @@ def _chip_temps():
         return []
 
 
+def _kv_key(kv):
+    """처음 보는 호출인지 가리는 데 쓰는 context_kv의 모양(블록별 (k_T, v) 목록이면 k_T의 shape)."""
+    try:
+        return tuple(kv[0][0].shape)
+    except (TypeError, IndexError, AttributeError):
+        return type(kv).__name__
+
+
 class ContextCache:
     """프롬프트별 크로스 어텐션 K/V를 기억해 둔다.
 
@@ -92,8 +100,12 @@ class MultiCoreDiT:
     """같은 실행기를 장치마다 하나씩 올리고, 배치를 장치 수로 나눠 동시에 돌린다.
 
     make_runner()는 CPU에 있는 실행기를 새로 만들어 돌려준다(장치마다 한 번 부른다). 실행기는
-    prepare_context(context)와 __call__(x, timesteps, context_kv=...)를 가져야 한다(예: KernelDiT).
+    prepare_context(context)와 __call__(x, timesteps, context_kv=...)를 가져야 한다(예: KernelDiT). kernel_edges가
+    참인 실행기(KernelDiT(kernel_edges=True), 명세 기반 SpecRunner)는 forward_cpu로 부른다.
     입력은 CPU 텐서로 받고 출력도 CPU float32로 돌려준다.
+
+    배치 하나를 장치에 나누는 __call__ 말고, 서로 다른 호출을 장치마다 하나씩 동시에 내는 run_each가 있다(MOSS의
+    조건·비조건 통과처럼 길이와 블록 집합이 달라 한 배치로 묶을 수 없을 때).
 
     check_finite: 출력에 NaN이나 Inf가 있으면 조용히 넘기지 않고 RuntimeError를 낸다. 검사는 CPU에서
         출력 텐서 하나를 훑는 것이라 통과 시간에 비해 무시할 만하다.
@@ -175,6 +187,49 @@ class MultiCoreDiT:
             bad = [j for j in range(out.shape[0]) if not bool(torch.isfinite(out[j]).all())]
             raise RuntimeError(f"non-finite DiT output for batch rows {bad} (timesteps {timesteps.tolist()})")
         return out
+
+    # ---- 서로 다른 호출을 장치마다 하나씩(MOSS CFG: 조건·비조건의 길이와 블록 집합이 다르다)
+
+    def each_devices(self, n):
+        """서로 다른 호출 n개를 받을 장치 번호(prefer 순서의 앞쪽 n개). prepare_context_each와 run_each가 같이 쓴다."""
+        if n > len(self.devices):
+            raise ValueError(f"{n} calls for {len(self.devices)} devices")
+        return self.prefer[:n]
+
+    def prepare_context_each(self, contexts):
+        """contexts: context [b, N_i, Dc]의 목록. i번째를 each_devices(len)의 i번째 장치에 준비한다 -> kv 목록."""
+        devs = self.each_devices(len(contexts))
+
+        def one(i, ctx):
+            dev = self.devices[i]
+            kv = self.runners[i].prepare_context(ctx.to(dev, self.dtype).contiguous())
+            torch.neuron.synchronize(dev)
+            return kv
+        jobs = [(i, one, (i, c)) for i, c in zip(devs, contexts)]
+        return self._dispatch(("context_each", tuple(tuple(c.shape) for c in contexts)), jobs)
+
+    def run_each(self, calls):
+        """서로 다른 호출을 장치마다 하나씩 동시에 낸다. calls: [(x, timesteps, context_kv, 옵션 dict)].
+
+        i번째 호출은 each_devices(len(calls))의 i번째 장치에서 돈다(context_kv는 prepare_context_each로 그 장치에
+        준비한 것). 옵션은 실행기의 forward_cpu에 그대로 넘긴다(예: skip_blocks). 출력 목록(CPU float32)을 돌려준다.
+        """
+        devs = self.each_devices(len(calls))
+
+        def one(i, x, t, kv, opts):
+            r = self.runners[i]
+            if not getattr(r, "kernel_edges", False):
+                raise NotImplementedError("run_each needs runners with forward_cpu (kernel_edges)")
+            return r.forward_cpu(x, t, kv, **opts) if opts else r.forward_cpu(x, t, kv)
+        jobs = [(i, one, (i, x, t, kv, dict(opts or {}))) for i, (x, t, kv, opts) in zip(devs, calls)]
+        key = ("each", tuple((tuple(x.shape), _kv_key(kv), tuple(sorted((k, repr(v)) for k, v in (opts or {}).items())))
+                             for x, t, kv, opts in calls))
+        outs = self._dispatch(key, jobs)
+        if self.check_finite:
+            for n, out in enumerate(outs):
+                if not bool(torch.isfinite(out).all()):
+                    raise RuntimeError(f"non-finite DiT output in call {n}")
+        return outs
 
     # ---- 코어 고르기
 
