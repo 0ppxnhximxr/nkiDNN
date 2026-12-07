@@ -19,8 +19,8 @@ SBUF_BYTES_TRN2: partition 하나에서 커널이 쓸 수 있는 SBUF 바이트(
   멈춘다(각 함수의 설명에 잰 경계가 있다, scripts/remote/k1_compile_probe.py). 하한과 실제 필요량 사이의 좁은 구간은
   assert 없이 컴파일이 실패할 수 있다.
 
-예외(이 파일을 쓰지 않는 곳): attention2.py는 K2 트랙이 옮긴다. block_tail.py는 동결이다. gemm.py는 커널 안에서
-nl.tile_size.sbuf_fmax_bytes로 직접 예산을 센다(호스트 미리 보기가 없다).
+attention2.py(a2_sbuf_bytes)는 버퍼 합 방식이다. 예외(이 파일을 쓰지 않는 곳): block_tail.py는 동결이다. gemm.py는
+커널 안에서 nl.tile_size.sbuf_fmax_bytes로 직접 예산을 센다(호스트 미리 보기가 없다).
 """
 
 SBUF_BYTES_TRN2 = 212984

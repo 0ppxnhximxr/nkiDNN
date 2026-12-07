@@ -1,20 +1,21 @@
-"""attention2_fm 키 마스크 실험(K2-T1) 탐침: 두 후보 (가) mask_mode="bias", (나) "vcol"의 정확성 판정.
+"""attention2_fm 키 마스크 탐침(K2-T1 실험, K2-T2 정리): 정확성 판정.
 
     # WSL 시뮬레이터(head 2)
     wsl.exe -d Ubuntu -- bash -lc "cd /mnt/d/Claude_Project/nkiDNN-wt/k2-attn && OMP_NUM_THREADS=1 \
         NEURON_LOGICAL_NC_CONFIG=2 NKIDNN_SRC=. bash scripts/sim.sh scripts/remote/a2_mask_probe.py \
-        --mode sim --case c1 --path fast --mask none,bias,vcol --wrong ones,tail"
+        --mode sim --case c1 --path fast --mask none,mask --wrong kv,ones,tail"
     # 칩(head 24, 논리 코어 하나). 칩 판정 전부는 a2_mask_device.sh가 이 탐침을 (경우, 경로, 마스크)마다 부른다:
     # 기준값은 칩 잠금 밖에서 --refs-only --cache로 먼저 만들고, none 호출이 정확한 길이·마스크 없는 출력을 캐시에 남긴다.
     NKIDNN_SRC=~/nkidnn/k2-attn/src bash ~/nkidnn/remote/corerun.sh 1 bash ~/nkidnn/remote/run.sh \
-        ~/nkidnn/k2-attn/remote/a2_mask_probe.py --mode device --case c1 --path fast --mask none,bias,vcol \
-        --wrong ones,tail --art ~/nkidnn/out/k2-attn/neff/c1
+        ~/nkidnn/k2-attn/remote/a2_mask_probe.py --mode device --case c1 --path fast --mask none,mask \
+        --wrong kv,ones,tail --art ~/nkidnn/out/k2-attn/neff/c1
     # 마스크 없는 경로가 main의 attention2.py와 출력 바이트까지 같은지
     ... a2_mask_probe.py --mode sim --case base --base-file <main의 attention2.py 사본>
 
 셀프 어텐션 하나(Tq = Tk = N = 이미지 + 버킷). 앞 이미지 + 유효 텍스트 n' 토큰이 유효하고 나머지(채운 토큰)는 key_mask 0이다.
-입력은 08_attention_check.py의 make_inputs와 같은 방식(head별 RMS 정규화 q, k x 1.5, 2 %의 key를 query 방향으로 돌린 봉우리,
-v 정규 분포)이고 채운 토큰도 같은 분포의 유한한 값이다. adv 경우는 일반 경로를 깨려는 입력이다(아래 make_adv).
+입력은 08_attention_check.py의 make_inputs와 같은 방식(head별 RMS 정규화 q, k x gain, 2 %의 key를 query 방향으로 돌린 봉우리,
+v 정규 분포)이다. adv 경우는 일반 경로를 깨려는 입력이다(아래 make_adv). 커널의 계약대로 채운 토큰의 k·v는 이 탐침이
+0으로 둔다(k·v를 만드는 쪽의 몫을 흉내 낸다). 채운 토큰의 q는 그대로 유한한 값이다.
 
 판정(케이스 x 경로 x 마스크마다):
   J1 정확한 길이 기준: 같은 q·k·v에서 채운 토큰을 잘라낸 입력(길이 n')을 NumPy fp64로 계산하고 유효 query 행만 비교.
@@ -22,8 +23,12 @@ v 정규 분포)이고 채운 토큰도 같은 분포의 유한한 값이다. ad
   J2 버킷 대조: 같은 커널을 마스크 없이 길이 n'로 돌린 출력과 유효 행의 상대 L2 <= 0.1 x BF16 모사 오차.
   J3 채운 query 행을 포함한 출력 전체가 유한.
   J4 (ones 경우) 마스크를 켰지만 채운 키가 없으면 마스크 없는 커널과 출력 바이트가 같다.
-  J5 틀린 변형(--wrong)은 J1에서 FAIL이어야 한다: ones = 마스크 입력을 전부 1로(마스크 무시),
-     tail = mask_tail을 채운 키 수의 절반으로(채운 키 일부가 꼬리 밖에 남는다).
+  J5 틀린 변형(--wrong)은 J1에서 FAIL이어야 한다:
+     kv   = 계약 위반: 채운 토큰의 k·v를 0으로 두지 않는다(원래의 유한한 값). 모든 경우에서 걸려야 한다.
+     ones = 마스크 무시: 마스크 입력을 전부 1로. tail = mask_tail을 채운 키 수의 절반으로(일부가 꼬리 밖에 남는다).
+     채운 k·v가 0이면 마스크를 무시해도 분모에 채운 키마다 exp(-C')(빠른 경로) 또는 exp(-m_q)(일반 경로)만 더해진다.
+     유효 키의 점수가 높은(봉우리가 있는) 입력에서는 그 차이가 BF16 오차보다 작아 걸리지 않는다. 그래서 ones·tail은
+     주의가 퍼진 입력(gain 0.5: c1u·c4u·t2u)과 적대 입력(adv·adv100)에서 걸려야 하고(detect), 나머지 경우에서는 기록만 한다.
 BF16 모사(분모): torch CPU BF16 SDPA(flash 커널)의 반올림 자리를 따른다. q·k·v bf16, 점수 S = fp32(q k^T) x scale,
 E = exp(S - max) fp32, 합 fp32, O = bf16(fp32(bf16(E) v) / 합). (점수를 bf16으로 반올림하는 math 경로 모사는 실제 torch보다
 오차가 약 5배 커서 판정이 느슨해진다.) torch가 있으면(인스턴스) 실제 torch BF16 SDPA의 오차와 두 분모의 비를 같이 적는다.
@@ -65,7 +70,13 @@ CASES = {
     "b2": dict(img=1024, bucket=128, valid=[62, 10], paths=("fast", "general")),
     # 작은 디버그 경우(짧은 key 배치: key 타일 5개)
     "d1": dict(img=512, bucket=128, valid=[30], paths=("fast", "general")),
+    # K2-T2: 주의가 퍼진 입력(gain 0.5, 점수 표준편차 약 0.25). 채운 k·v가 0일 때 마스크 무시가 드러나는 경우
+    "c1u": dict(img=4096, bucket=128, valid=[62], paths=("fast", "general"), gain=0.5, detect=True),
+    "c4u": dict(img=4096, bucket=4096, valid=[2049], paths=("fast",), gain=0.5, detect=True),
+    "t2u": dict(img=0, bucket=512, valid=[300], paths=("fast",), gain=0.5, detect=True),
 }
+for _c in ("adv", "adv100"):
+    CASES[_c]["detect"] = True
 
 
 def rms_norm(x):
@@ -190,8 +201,8 @@ def run_neff(neff, arrays):
     inputs = {}
     for n in info:
         a = np.ascontiguousarray(arrays[n])
-        assert tuple(a.shape) == tuple(info[n].shape), (n, a.shape, info[n].shape)
-        inputs[n] = NrtpyTensor.from_numpy(a, name=n)
+        assert a.size == int(np.prod(info[n].shape)), (n, a.shape, info[n].shape)
+        inputs[n] = NrtpyTensor.from_numpy(a.reshape(tuple(info[n].shape)), name=n)
     outs = model(inputs=inputs)
     assert len(outs) == 1, list(outs)
     o = np.asarray(next(iter(outs.values())).numpy())
@@ -215,14 +226,19 @@ def run_case(args, case):
     nv_head = [n_valid[g // H] for g in range(G)]
     scale = 1.0 / math.sqrt(dh)
     if "adv" in cfg:
-        q, k, v = make_adv(G, dh, N, nv_head, cfg["adv"], 20.0, args.seed)
+        q, k_raw, v_raw = make_adv(G, dh, N, nv_head, cfg["adv"], 20.0, args.seed)
     else:
-        q, k, v = make_inputs(G, dh, N, 1.5, 0.02, args.seed)
+        q, k_raw, v_raw = make_inputs(G, dh, N, cfg.get("gain", 1.5), 0.02, args.seed)
+    # 계약: 채운 토큰의 k·v는 만드는 쪽이 0으로 둔다(여기서 흉내 낸다). k_raw·v_raw는 계약 위반 변형(kv)에 쓴다.
+    k, v = k_raw.copy(), v_raw.copy()
+    for g in range(G):
+        k[g, nv_head[g]:] = 0
+        v[g, nv_head[g]:] = 0
     mask = np.zeros((B, N), dtype=np.float32)
     for b in range(B):
         mask[b, :n_valid[b]] = 1.0
     qn = np.linalg.norm(q.astype(np.float32), axis=-1)
-    kn = np.linalg.norm(k.astype(np.float32), axis=-1)
+    kn = np.linalg.norm(k_raw.astype(np.float32), axis=-1)
     cs = float(qn.max() * kn.max() * scale)
 
     # 기준(fp64, BF16 모사, 참고용 torch BF16): 샘플별 정확한 길이. --cache가 있으면 저장·재사용한다(칩 잠금 밖에서
@@ -316,7 +332,7 @@ def run_case(args, case):
         for mm in args.mask:
             kw = dict(base_kw)
             if mm != "none":
-                kw.update(key_mask=mask, mask_tail=bucket, mask_mode=mm)
+                kw.update(key_mask=mask, mask_tail=bucket)
             raw, dt = run(kern, f"{mm}_{path}", q, k, v, **kw)
             raws[mm] = raw
             if mm == "none" and args.cache:
@@ -331,56 +347,59 @@ def run_case(args, case):
                  if args.cache else None)
         if none_raw is None and npath and os.path.exists(npath):
             none_raw = np.load(npath)
-        if none_raw is not None:
-            for mm in ("bias", "vcol"):
-                if mm in raws:
-                    info[mm]["bytes_equal_none"] = bool(np.array_equal(np.asarray(raws[mm]).view(np.uint16), none_raw))
+        if none_raw is not None and "mask" in raws:
+            info["mask"]["bytes_equal_none"] = bool(np.array_equal(np.asarray(raws["mask"]).view(np.uint16), none_raw))
         n_pad = min(N - n for n in n_valid)
-        for w in (args.wrong if n_pad > 0 else []):     # 채운 키가 없으면(ones) 틀린 변형이 틀리지 않는다
-            for mm in [m for m in args.mask if m != "none"]:
-                kw = dict(base_kw, mask_mode=mm)
-                if w == "ones":
-                    kw.update(key_mask=np.ones_like(mask), mask_tail=bucket)
-                elif w == "tail":
-                    if n_pad < 2:
-                        continue
-                    kw.update(key_mask=mask, mask_tail=n_pad // 2)
-                else:
-                    raise ValueError(w)
-                neff = os.path.join(os.path.expanduser(args.art), f"{mm}_{path}", "kernel.neff") if args.art else None
-                if w == "ones" and args.mode == "device" and neff and os.path.exists(neff):
-                    # 마스크 무시 = 같은 NEFF에 마스크 입력만 1로(다시 컴파일하지 않는다). 같은 NEFF를 올바른 마스크로
-                    # 다시 돌려 nki.execute 출력과 바이트가 같은지도 본다(이 경로가 같은 계산이라는 확인).
-                    t0 = time.time()
-                    q_T, k_T, v_in = to_kernel(q, k, v)
-                    arrs = {"q_T": q_T, "k_T": k_T, "v": v_in}
-                    same = run_neff(neff, dict(arrs, key_mask=mask))
-                    info[mm]["neff_rerun_bytes_equal"] = bool(np.array_equal(same.reshape(-1).view(np.uint16),
-                                                                             np.asarray(raws[mm]).reshape(-1).view(np.uint16)))
-                    raw = run_neff(neff, dict(arrs, key_mask=np.ones_like(mask))).reshape(G * dh, N)
-                    dt = round(time.time() - t0, 1)
-                    via = "nrtpy_same_neff"
-                else:
-                    raw, dt = run(kern, f"wrong_{w}_{mm}_{path}", q, k, v, **kw)
-                    via = "nki"
-                r = judge(from_kernel(raw, G, dh, N), f"wrong_{w}")
-                r["run_s"] = dt
-                r["via"] = via
-                r["caught"] = not r["j1"]
-                info[f"wrong_{w}_{mm}"] = r
+        detect = bool(cfg.get("detect", False))
+        info["detect_ignore"] = detect
+        q_T, k_T, v_in = to_kernel(q, k, v)
+        _, k_Traw, v_inraw = to_kernel(q, k_raw, v_raw)
+        neff = os.path.join(os.path.expanduser(args.art), f"mask_{path}", "kernel.neff") if args.art else None
+        reuse = args.mode == "device" and "mask" in raws and neff and os.path.exists(neff)
+        if reuse:
+            # 같은 NEFF를 nrtpy로 다시 돌린다. 먼저 올바른 입력으로 nki.execute 출력과 바이트가 같은지 본다(이 경로가 같은 계산).
+            same = run_neff(neff, {"q_T": q_T, "k_T": k_T, "v": v_in, "key_mask": mask})
+            info["mask"]["neff_rerun_bytes_equal"] = bool(np.array_equal(
+                same.reshape(-1).view(np.uint16), np.asarray(raws["mask"]).reshape(-1).view(np.uint16)))
+        for w in (args.wrong if n_pad > 0 else []):     # 채운 키가 없으면(ones 경우) 틀린 변형이 틀리지 않는다
+            if "mask" not in args.mask:
+                continue
+            if w == "tail" and n_pad < 2:
+                continue
+            kw = dict(base_kw, key_mask=mask, mask_tail=bucket)
+            arrs = {"q_T": q_T, "k_T": k_T, "v": v_in, "key_mask": mask}
+            qkv = (q, k, v)
+            if w == "ones":
+                kw["key_mask"] = np.ones_like(mask)
+                arrs["key_mask"] = kw["key_mask"]
+            elif w == "kv":
+                qkv = (q, k_raw, v_raw)
+                arrs.update(k_T=k_Traw, v=v_inraw)
+            elif w == "tail":
+                kw["mask_tail"] = n_pad // 2
+            else:
+                raise ValueError(w)
+            if reuse and w in ("ones", "kv"):           # 실행 중 입력만 다르다: 같은 NEFF(다시 컴파일하지 않는다)
+                t0 = time.time()
+                raw = run_neff(neff, arrs).reshape(G * dh, N)
+                dt, via = round(time.time() - t0, 1), "nrtpy_same_neff"
+            else:
+                raw, dt = run(kern, f"wrong_{w}_{path}", *qkv, **kw)
+                via = "nki" if args.mode == "device" else "sim"
+            r = judge(from_kernel(raw, G, dh, N), f"wrong_{w}")
+            r.update(run_s=dt, via=via, caught=not r["j1"], required=(w == "kv" or detect))
+            info[f"wrong_{w}"] = r
 
         ok = True
-        for mm in args.mask:
-            if mm == "none":
-                continue
-            r = info[mm]
-            ok = ok and r["j1"] and r["j2"] and r["j3"]
+        if "mask" in raws:
+            r = info["mask"]
+            ok = r["j1"] and r["j2"] and r["j3"]
             if case == "ones":
                 ok = ok and r.get("bytes_equal_none", False)
             if "neff_rerun_bytes_equal" in r:
                 ok = ok and r["neff_rerun_bytes_equal"]
         for key, r in info.items():
-            if key.startswith("wrong_"):
+            if key.startswith("wrong_") and r["required"]:
                 ok = ok and r["caught"]
         info["pass"] = bool(ok)
         results.append(info)
@@ -455,8 +474,8 @@ def main():
     p.add_argument("--mode", choices=["sim", "device"], required=True)
     p.add_argument("--case", required=True, help="경우 이름(쉼표로 여럿) 또는 base")
     p.add_argument("--path", choices=["fast", "general", "all"], default="all")
-    p.add_argument("--mask", default="bias,vcol", help="none,bias,vcol 중 쉼표 목록")
-    p.add_argument("--wrong", default="", help="ones,tail 중 쉼표 목록(틀린 변형)")
+    p.add_argument("--mask", default="none,mask", help="none(마스크 없는 커널), mask(마스크 커널) 중 쉼표 목록")
+    p.add_argument("--wrong", default="", help="kv,ones,tail 중 쉼표 목록(틀린 변형)")
     p.add_argument("--heads", type=int, default=None, help="샘플당 head 수(기본: sim 2, device 24)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--art", default=None, help="device: 실행마다 NEFF를 남길 폴더")

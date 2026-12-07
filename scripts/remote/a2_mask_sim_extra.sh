@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# K2-T1 키 마스크 시뮬레이터 추가 판정: 일정 인자를 바꾼 경우(구간 나누기, key 블록 여럿, check, egroup, k_first, GpSimd 끔,
+# attention2_fm 키 마스크 시뮬레이터 추가 판정(K2-T1·T2): 일정 인자를 바꾼 경우(구간 나누기, key 블록 여럿, check, egroup, k_first, GpSimd 끔,
 # LNC 1). 작업 트리 루트에서:
 #   wsl.exe -d Ubuntu -- bash -lc "cd /mnt/d/Claude_Project/nkiDNN-wt/k2-attn && bash scripts/remote/a2_mask_sim_extra.sh"
 set -uo pipefail
@@ -14,7 +14,7 @@ run() {   # 이름 LNC 인자...
         > "$OUT/$name.log" 2>&1
     echo "$name exit=$? $(tail -1 "$OUT/$name.log")"
 }
-M="--mask none,bias,vcol --wrong ones,tail"
+M="--mask none,mask --wrong kv,ones,tail"
 specs=(
     "c1_seg|2|--case c1 $M --kw seg_tiles=40"
     "c1_kblock8|2|--case c1 $M --kw kblock=8"
@@ -28,8 +28,9 @@ specs=(
     "t2_lnc1|1|--case t2 $M"
     "b2_seg|2|--case b2 $M --kw seg_tiles=10"
     "c1_h3|2|--case c1 $M --heads 3"
-    # head 24, key 128: 기본 n_kv(3)는 마스크와 무관하게 "K/V buffer reuse" assert(main의 attention2.py도 같다). 6이면 된다
-    "t1_h24_nkv6|2|--case t1 $M --heads 24 --kw n_kv=6"
+    # head 24, key 128: main의 attention2.py는 기본 n_kv(3)에서 "K/V buffer reuse" assert였다. K2-T2부터 자동으로 늘린다
+    "t1_h24|2|--case t1 $M --heads 24"
+    "t2_h24|2|--case t2 $M --heads 24"
 )
 t0=$(date +%s)
 i=0

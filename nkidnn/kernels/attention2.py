@@ -119,37 +119,35 @@ SBUF 계획(partition당, dh = 128, Tk = 4096): K 8 KiB x 2벌, [V|1] 10 KiB x 2
     -> 처음 32 슬롯 약 650 ns/슬롯 -> 정상 상태 442.5 ns/슬롯(Tensor Engine 하한) -> 마지막 MM1 뒤 MM2 잔여 약 5 us
     -> 출력 약 5 us. 하한 대비 손실은 시작부·첫 적재·꼬리가 거의 전부다.
 
-키 마스크(실험, K2-T1: key_mask, mask_tail, mask_mode. key_mask=None이면 마스크 이전과 같은 명령열)
+키 마스크(key_mask, mask_tail. key_mask=None이면 마스크 이전과 같은 명령열)
     텍스트를 버킷 길이로 채우고 채운 키를 뺀다. 채운 키는 시퀀스 끝 [Tk - mask_tail, Tk)에만 있으므로 그 구간에 걸치는
     key 타일(꼬리 타일, 첫 타일 t0 = (Tk - mask_tail) // 128)만 처리한다. 텍스트 시작이 타일 경계가 아니어도 된다.
+    계약(누가 무엇을 하나):
+      - 호출자(k·v를 만드는 쪽, 어텐션 앞단): 마스크가 0인 키의 k_T 열과 v 행을 정확히 0으로 둔다. 앞단은 출력을 비울 때
+        토큰별 마스크를 곱하면 된다(k는 특징 우선이라 key 축이 free: 펼친 행 곱, v는 토큰 우선이라 partition별 곱).
+      - 이 커널: 꼬리 타일의 [V|1]에서 1 열을 m(0/1)으로 둔다. 채운 키는 점수 0, exp(scale x 0 - C') = 2^-k(빠른 경로)이고
+        그 행의 [V|m]이 0이라 분자와 분모에서 함께 빠진다. 일반 경로는 아래 둘을 더 한다.
+      - 마스크 값은 실행 중 입력이라 유효 길이가 바뀌어도 다시 컴파일하지 않는다. mask_tail은 컴파일 시점 값이다.
+      - 계약이 깨지면(채운 k·v가 0이 아니면) 그 키의 P x V가 분자에 들어가 결과가 틀린다(채운 k가 크면 exp가 넘친다).
+        탐침(a2_mask_probe.py)의 틀린 변형 kv가 이것을 잡는다.
     준비(구간마다 한 번, 파이프라인 앞): 마스크를 [꼬리 타일, 128 key] 행으로 촘촘히 싣고(꼬리 밖은 1) Tensor Engine으로
-    전치해 key가 partition인 열을 만든다. DMA는 소프트웨어 DGE 큐로 내서 첫 K/Q 적재 앞에 서지 않게 한다.
-    (가) "bias": 꼬리 타일은 exp 그룹에서 떼어(A2Shape.solo_from) 타일마다 exp를 따로 내고 그 [P,1] bias를
-        (m-1)*BIG - C'로 둔다. 유효 키는 (m-1)*BIG = +0이라 bias가 상수 -C'와 비트까지 같다. GpSimd 몫은 점수를 꺼낼 때
-        (m-1)*BIG를 더한다(VectorE 복사가 tensor_scalar 더하기로 바뀔 뿐 명령 수는 같다). 채운 키의 exp는 정확히 0이다.
-    (나) "vcol": head마다 K/V를 실은 뒤 꼬리 타일의 K 열 x m, V 행 x m, 분모 열 = m(VectorE). 채운 키는 점수 0, exp(-C'),
-        그 행의 [V|1]이 0이라 분자·분모에서 함께 빠진다. 고치는 일은 적재 뒤, K는 첫 꼬리 MM1 전, V는 꼬리 타일을 읽는
-        첫 MM2 전에 낸다(짧은 key에서는 첫 head의 꼬리 V가 첫 꼬리 MM1보다 늦게 실린다. 그 전에 고치면 적재가 덮어써
-        Tk 512 경우 오차 1.6 %였다, 시뮬레이터). 일반 경로에서는 오프셋 행렬곱의 stationary를 꼬리 타일에서 -m으로 바꿔
-        채운 키에 오프셋을 빼지 않는다. 그대로 빼면 실제 최대 점수가 -88보다 낮은 query에서 exp(-scale x m_q)가 넘쳐
-        inf x 0 = NaN이었다(실제 최대 점수 -100 적대 입력, 시뮬레이터).
-    일반 경로(공통): query별 최대값을 구하는 q-major 점수 묶음 중 꼬리에 걸치는 것에 ones^T x [(m-1)*BIG] rank-1
-        행렬곱을 누산해 채운 키를 뺀다(채운 키의 점수가 실제 키보다 훨씬 높아도 최대값이 유효 키에서 나온다).
-    요구: 샘플마다 유효 키가 하나 이상, 채운 키의 q·k·v가 유한(0 x NaN). 채운 query 행의 출력은 유한한 값이고 버린다.
-    정확성(칩, head 24, LNC 2): 두 방식 모두 정확한 길이 기준 대비 BF16 모사의 1.03-1.11배, 정확한 길이로 컴파일한 마스크
-        없는 커널과 유효 행 출력이 같고(차이 0), 채운 키가 없으면 마스크 없는 커널과 출력 바이트가 같다.
-    시간(2026-12-07, nrtpy device, 논리 코어 1, 조용한 칩(corerun --perf), 3회 최소값의 중앙값, 마스크 없음 대비):
-        N 4224(이미지 4096 + 버킷 128) 빠른 경로 (가) +0.04 %, (나) +0.05 % (1.6201 ms)
-        N 4608(버킷 512)             빠른 경로 (가) +3.96 %, (나) +0.11 % (1.8003 ms)
-        N 8192(버킷 4096)            빠른 경로 (가) +370 %,  (나) +2.32 % (5.5284 ms)
-        N 512(텍스트 블록, 전부 꼬리) 빠른 경로 (가) +0.25 %, (나) +13.9 % (0.0796 ms)
-        N 4224 / 8192 일반 경로       (가) +1.08 % / +11.6 %, (나) +0.59 % / +13.0 % (3.2457 / 11.148 ms)
-        (가)의 N 8192는 프로파일에서 Tensor Engine 활성 74 %에 MFU 20 %, 스로틀 한도 0.5 구간이 67 %였다(마스크 없음은 1 %).
-        할당당 쓰기·읽기 수(컴파일 로그)는 마스크 없음과 같아 "긴 구간" 현상과는 다르다. 원인은 규명하지 않았다.
-        (나)의 비용은 head마다 꼬리 K/V를 고치는 VectorE 일로 보인다(N 8192에서 +0.128 ms를 코어당 head 12개로 나누면
-        head당 약 11 us [계산]). head가 작을수록 비율이 크다. 일반 경로의 큰 증가는 두 방식 공통(q-major 최대값의 rank-1
-        행렬곱)으로 보인다 [추정].
-    결정(K2-T1): (나). 플랜의 규칙(빠른 경로 c1·c4의 증가가 작은 쪽)으로 c1은 측정 편차 안, c4에서 (나). (가)는 K2-T2에서 지운다.
+    전치해 key가 partition인 열을 만든다. DMA는 소프트웨어 DGE 큐로 내서 첫 K/Q 적재 앞에 서지 않게 한다. 분모 열은 K/V
+    버퍼마다 있고 V 적재가 건드리지 않으므로 버퍼의 샘플이 바뀔 때만 다시 쓴다(B=1이면 버퍼마다 파이프라인 앞에서 한 번,
+    head마다 드는 일은 없다).
+    일반 경로: (1) query별 최대값을 구하는 q-major 점수 묶음 중 꼬리에 걸치는 것에 ones^T x [(m-1)*BIG] rank-1 행렬곱을
+    누산해 채운 키를 뺀다(채운 키의 점수 0이 실제 키보다 높아도 최대값이 유효 키에서 나온다). (2) 꼬리 타일의 오프셋
+    행렬곱 stationary를 -1 대신 -m으로 둬 채운 키에는 오프셋을 빼지 않는다(채운 키는 exp(0) = 1). 그대로 빼면 실제 최대
+    점수가 -88보다 낮은 query에서 exp(-scale x m_q)가 넘쳐 inf x 0 = NaN이었다(실제 최대 점수 -100 적대 입력, 시뮬레이터).
+    요구: 샘플마다 유효 키가 하나 이상. 채운 query 행의 출력은 유한한 값이고 버린다.
+    고른 경위(K2-T1, 칩 head 24, nrtpy device, 조용한 칩, 마스크 없음 대비): 두 후보를 쟀다. (가) 꼬리 타일을 exp 묶음에서
+        떼어 타일마다 bias (m-1)*BIG - C'는 N 8192(버킷 4096)에서 +370 %(MFU 20 %, 스로틀 한도 0.5 구간 67 %, 원인
+        미규명), N 4608에서 +3.96 %였다. (나) 이 커널이 head마다 꼬리 K x m, V x m, 분모 열 = m을 VectorE로 고치는 방식은
+        N 4224 +0.05 %, N 4608 +0.11 %, N 8192 +2.32 %, 전부 꼬리인 N 512 +13.9 %였다. (나)를 고르고(K2-T1), K·V를 0으로
+        두는 일을 만드는 쪽으로 옮겨 head마다 드는 일을 없앴다(K2-T2).
+    비용(K2-T2, 같은 조건, 마스크 없음 대비): 빠른 경로 N 4224 -0.06 %, N 4608 -0.07 %, N 8192 -0.02 %, N 512 -0.50 %,
+        N 128 +1.0 %(0.6 us). 같은 측정에서 K2-T1 판은 N 4224 +0.06 %, N 8192 +2.33 %, N 512 +13.4 %였다. 일반 경로는
+        N 4224 +0.70 %, N 8192 +11.7 %(K2-T1 판 +13.0 %). 최대값 구간의 rank-1 행렬곱이 꼬리 타일 수만큼 Tensor Engine
+        명령을 더하기 때문으로 본다(추정. N 8192는 key의 절반이 꼬리).
 """
 
 import math
@@ -159,13 +157,14 @@ import nki.isa as nisa
 import nki.language as nl
 import nki.lnc as lnc
 
+from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget  # noqa: F401  (SBUF_BYTES_TRN2: 호스트 미리 보기)
+
 
 def _cdiv(a, b):
     return (a + b - 1) // b
 
 
 LN2 = math.log(2.0)
-SBUF_BYTES_TRN2 = 212984   # nl.tile_size.sbuf_fmax_bytes (Trn2, NKI 0.8.0). 호스트에서 계획을 미리 볼 때만 쓴다
 # 키 마스크에서 채운 키의 점수·exp 인자에 더하는 음수의 크기. exp(-3e4 + x)는 fp32에서 0이고, bf16(일반 경로의 q-major
 # 점수 행)으로도 정확하지는 않지만 충분히 크다(-29952). 유효 키는 (m - 1) * BIG = 0이라 값이 바뀌지 않는다.
 MASK_BIG = 30000.0
@@ -175,7 +174,7 @@ class A2Shape:
     """커널 전체가 공유하는 타일 크기와 스케줄 상수."""
 
     def __init__(self, dh, tk, q_block, egroup=3, n_oaug=2, kblock=16, gp_cols=16, exp_lag=4, gp_lag=6,
-                 mm2_cap=4, n_spare=0, copy_lag=1, gp_batch=2, oaug_pack=1, te_tr=False, solo_from=None):
+                 mm2_cap=4, n_spare=0, copy_lag=1, gp_batch=2, oaug_pack=1, te_tr=False):
         self.P = nl.tile_size.pmax                       # partition 수, key 타일 크기
         self.MOV = nl.tile_size.gemm_moving_fmax         # moving free 한도 = PSUM bank의 fp32 수
         self.STAT = nl.tile_size.gemm_stationary_fmax    # stationary free 한도 = query 부분 타일
@@ -215,9 +214,6 @@ class A2Shape:
         assert 0 <= copy_lag <= self.n_sbuf - 1, f"copy_lag must be <= n_sbuf - 1 = {self.n_sbuf - 1}"
         # [V | 1] 행 간격: 64 B(32 원소) 배수. moving 시작 주소가 64 B 정렬이 아니면 행렬곱이 느리다.
         self.vrow = _cdiv(dh + 1, 32) * 32
-        # 키 마스크 (가)(mask_mode="bias"): 이 key 타일부터는 exp 그룹을 타일 하나씩 만든다(타일마다 bias가 다르다).
-        # None이면 그룹 짓기가 마스크 이전과 같다.
-        self.solo_from = solo_from
 
     def key_rows(self, kt):
         return self.kr_last if kt == self.nkt - 1 else self.P
@@ -261,12 +257,8 @@ class A2Plan:
             u, t = self.slots[si]
             return (s.key_rows(t), units[u].qbu)
 
-        def solo(si):
-            # 키 마스크 (가): 꼬리 key 타일은 혼자 그룹이 된다(exp 한 명령의 [P,1] bias가 타일 하나만 덮는다)
-            return s.solo_from is not None and self.slots[si][1] >= s.solo_from
-
         for si in range(n):
-            if cur and (len(cur) == s.egroup or gkey(cur[0]) != gkey(si) or solo(si) or solo(cur[0])):
+            if cur and (len(cur) == s.egroup or gkey(cur[0]) != gkey(si)):
                 self.groups.append(cur)
                 cur = []
             cur.append(si)
@@ -352,28 +344,6 @@ class A2Plan:
         return live
 
 
-class A2Mask:
-    """키 마스크 (가)(mode "bias")에서 파이프라인이 쓰는 값. (나)(mode "vcol")는 호출자가 K/V 버퍼를 고치므로 파이프라인이
-    할 일이 없다(이 객체를 넘기지 않는다).
-
-    t0: 첫 꼬리 key 타일. n_tail: 샘플당 꼬리 타일 수. sample_of[u]: unit u의 샘플 번호.
-    bias_a [P, B*n_tail] fp32: (m-1)*BIG - C'(exp의 partition별 bias, Scalar Engine 몫).
-    bias_g [P, B*n_tail] fp32: (m-1)*BIG(GpSimd 몫 점수를 꺼낼 때 더한다. GpSimd exp는 공통 bias -C'를 그대로 쓴다).
-    열 번호 = 샘플 * n_tail + (key 타일 - t0).
-    """
-
-    def __init__(self, t0, n_tail, sample_of, bias_a, bias_g=None):
-        self.mode = "bias"
-        self.t0 = t0
-        self.n_tail = n_tail
-        self.sample_of = sample_of
-        self.bias_a = bias_a
-        self.bias_g = bias_g
-
-    def col(self, u, t):
-        return None if t < self.t0 else self.sample_of[u] * self.n_tail + (t - self.t0)
-
-
 class A2Buffers:
     """핵심부의 PSUM·SBUF 작업 공간. 호출자가 만들어 넘긴다(융합 커널에서도 같은 방식)."""
 
@@ -435,23 +405,18 @@ def a2_sbuf_bytes(s, n_pg, n_raw, n_kv, n_qc, chunk_q, general, extra=0):
     return b + extra
 
 
-def a2_mask_bytes(mode, n_samples, n_tail, nk_reg, nq_reg, general):
+def a2_mask_bytes(n_samples, n_tail, nk_reg, nq_reg, general):
     """키 마스크 버퍼의 partition당 SBUF 바이트. nk_reg = 꼬리 타일의 key 수, nq_reg = 일반 경로 행 마스크의 key 수."""
     P = 128
-    b = P * 4 + P * 2                                   # 마스크 행(fp32, bf16): 전치 전 [타일, 128]
-    if mode == "bias":
-        b += 2 * n_samples * n_tail * 4                 # bias_a, bias_g
-    else:
-        b += n_samples * n_tail * 4 + n_samples * nk_reg * 4   # 열 마스크(V, 분모 열), 행 마스크(K, partition에 펼침)
-        if general:
-            b += n_samples * nk_reg * 2                 # 오프셋 stationary -m (bf16)
+    b = P * 4 + P * 2 + n_samples * n_tail * 4          # 마스크 행(fp32, bf16, 전치 전 [타일, 128]), 분모 열 mcol
     if general:
+        b += n_samples * nk_reg * (4 + 2)               # 오프셋 stationary -m(fp32로 싣고 bf16으로)
         b += n_samples * nq_reg * (4 + 2) + P * 2       # q-major 점수에 더할 행(fp32 -> bf16), ones 행
     return b
 
 
 def attention2_pipeline(units, s, bufs, plan, scale, score_max, hooks=None, after_unit=None, q_offset=None,
-                        on_group_done=None, tail_te=True, direct_norm=True, tr_defer=3, norm_gp=0, mask=None):
+                        on_group_done=None, tail_te=True, direct_norm=True, tr_defer=3, norm_gp=0):
     """SBUF에 올라 있는 unit들을 계산한다. 융합 커널이 직접 부를 수 있는 핵심부다.
 
     units: A2Unit 목록. plan: A2Plan(units, s). bufs: A2Buffers(s, n_pg >= plan.ring_groups_needed()).
@@ -462,7 +427,6 @@ def attention2_pipeline(units, s, bufs, plan, scale, score_max, hooks=None, afte
         세 번째 원소 neg_of(u, t, kr)가 있으면 그것이 None이 아닌 key 타일에서 neg 대신 쓴다(키 마스크 (나)).
     on_group_done(u, i, w, par): query 부분 타일 (u, i)의 O_raw가 완성된 직후(분모 내보내기 등).
     tail_te: 마지막 unit의 출력 전치를 Tensor Engine으로 한다(점수 bank 0을 쓴다).
-    mask: A2Mask(키 마스크 (가)) 또는 None. 꼬리 타일(s.solo_from 이후, 혼자 그룹)의 exp에 타일별 bias를 쓴다.
     PSUM 8 bank를 모두 쓰므로 호출하는 동안 다른 PSUM 텐서를 두면 안 된다.
     """
     P, MOV, STAT, dh = s.P, s.MOV, s.STAT, s.dh
@@ -516,20 +480,11 @@ def attention2_pipeline(units, s, bufs, plan, scale, score_max, hooks=None, afte
         gp = s.gp_of(w)
         return s.key_rows(t), len(sl), w, gp, w - gp
 
-    def mask_col(g):
-        # 키 마스크 (가): 그룹 g가 꼬리 타일(혼자 그룹)이면 그 타일의 bias 열 번호, 아니면 None
-        if mask is None:
-            return None
-        u, t = plan.slots[plan.groups[g][0]]
-        return mask.col(u, t)
-
     def exp_group(g):
         kr, n, w, gp, wa = group_geom(g)
         ps = bufs.s_buf[g % s.n_sbuf]
-        col = mask_col(g)
-        bias = neg_c if col is None else mask.bias_a[0:kr, col:col + 1]
         nisa.activation(dst=bufs.p_ring[0:kr, g % bufs.n_pg, 0:n, 0:wa], op=nl.exp, data=ps[0:kr, 0:n, 0:wa],
-                        scale=float(scale), bias=bias)
+                        scale=float(scale), bias=neg_c)
 
     gp_pending = []
 
@@ -561,14 +516,7 @@ def attention2_pipeline(units, s, bufs, plan, scale, score_max, hooks=None, afte
         if gp > 0:
             ps = bufs.s_buf[g % s.n_sbuf]
             gb = g % bufs.n_gpb
-            col = mask_col(g)
-            if col is None:
-                nisa.tensor_copy(dst=bufs.gp_sc[0:kr, gb, 0:n, 0:gp], src=ps[0:kr, 0:n, wa:w],
-                                 engine=nisa.engine.vector)
-            else:
-                # 꼬리 타일: 꺼내면서 (m-1)*BIG를 더한다(유효 키는 +0.0이라 값이 그대로다)
-                nisa.tensor_scalar(dst=bufs.gp_sc[0:kr, gb, 0:n, 0:gp], data=ps[0:kr, 0:n, wa:w], op0=nl.add,
-                                   operand0=mask.bias_g[0:kr, col:col + 1], engine=nisa.engine.vector)
+            nisa.tensor_copy(dst=bufs.gp_sc[0:kr, gb, 0:n, 0:gp], src=ps[0:kr, 0:n, wa:w], engine=nisa.engine.vector)
             gp_pending.append(g)
         if g % s.gp_batch == s.gp_batch - 1 or last:
             gp_flush()
@@ -757,8 +705,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                   check=False, seg_tiles=4096, kblock=None, gp_cols=None, egroup=None, exp_lag=4, gp_lag=4, mm2_cap=4,
                   n_kv=None, chunk_q=2048, kv_chunk=8, n_pg=None, copy_lag=1, gp_batch=2, kv_first=2,
                   seg_barrier=False, v_dma0="act", tail_te=True, k_first=True, direct_norm=True, oaug_pack=None,
-                  te_tr=None, tr_defer=8, n_oaug=None, norm_gp=0, key_mask=None, mask_tail=None, mask_mode="bias",
-                  mask_lead=6):
+                  te_tr=None, tr_defer=8, n_oaug=None, norm_gp=0, key_mask=None, mask_tail=None, mask_lead=6):
     """attention_fm의 대체. 인자와 의미는 attention_fm과 같다(모듈 설명 참고). 반환 o_T [G*dh, Tq] bf16,
     check=True면 (o_T, den), den [G, Tq] fp32 = query별 분모 sum_k exp(scale*s - C')(빠른 경로) 또는
     sum_k exp(scale*s - m_q')(일반 경로, m_q'는 query별 최대값을 bf16으로 올린 값).
@@ -772,16 +719,14 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     chunk_q: Q·출력을 한 번에 옮기는 query 수(같은 head의 연속 unit 묶음). kv_chunk: 첫 head의 K/V를 나눠 싣는 타일 수.
     n_pg: P^T 링 그룹 수(None이면 계획에서 필요한 만큼).
 
-    키 마스크(실험, K2-T1. 모듈 끝 "키 마스크" 참고):
-    key_mask: HBM [B, Tk] fp32(1 유효, 0 채움) 또는 None(마스크 없음: 마스크 이전과 같은 명령열). G = B x head이고 head g는
-        샘플 g // (G // B)의 마스크를 쓴다. 꼬리 구간 [Tk - mask_tail, Tk) 밖의 마스크 값은 읽지 않는다(유효로 본다).
-        샘플마다 유효 키가 하나 이상 있어야 한다. 채운 키의 q·k·v는 유한해야 한다.
+    키 마스크(모듈 끝 "키 마스크" 참고):
+    key_mask: HBM [B, Tk] fp32(1 유효, 0 채움) 또는 None(마스크 없음: 마스크 이전과 같은 명령열). 실행 중 입력이라 유효
+        길이가 바뀌어도 다시 컴파일하지 않는다. G = B x head이고 head g는 샘플 g // (G // B)의 마스크를 쓴다.
+        꼬리 구간 [Tk - mask_tail, Tk) 밖의 마스크 값은 읽지 않는다(유효로 본다). 샘플마다 유효 키가 하나 이상 있어야 한다.
+        계약: 마스크가 0인 키의 k_T 열과 v 행은 호출자(k·v를 만드는 쪽)가 정확히 0으로 둔다. 이 커널은 K·V 값을 고치지
+        않고 분모 열만 마스크로 바꾼다. 계약이 깨지면(채운 k·v가 0이 아니면) 그 키가 분자에 들어가 결과가 틀린다.
     mask_tail: 마스크가 걸릴 수 있는 꼬리 key 수(컴파일 시점 값, None이면 Tk). 이 구간에 걸치는 key 타일만 처리한다.
-    mask_mode: "bias"(가) 꼬리 타일을 exp 묶음에서 떼어 타일마다 bias (m-1)*BIG - C'.
-               "vcol"(나) 꼬리 타일의 [V|1]을 [V*m | m]으로, K 열을 K*m으로(head마다 K/V를 실은 뒤 VectorE로).
-                   일반 경로에서는 꼬리 타일의 오프셋 행렬곱 stationary도 -m으로 바꾼다(채운 키는 오프셋 없이 점수 0).
-               두 방식 모두 일반 경로의 query별 최대값(q-major 점수)에는 (m-1)*BIG를 rank-1 행렬곱으로 더해 채운 키를 뺀다.
-    mask_lead: (나)에서 K/V를 고치는 일을 그 head의 첫 꼬리 MM1보다 몇 슬롯 앞에 낼지.
+    mask_lead: 샘플이 여럿일 때 분모 열을 바꾸는 일을 꼬리 타일을 읽는 첫 MM2보다 몇 슬롯 앞에 낼지.
     """
     GD, Tq = q_T.shape
     GD_k, Tk = k_T.shape
@@ -823,7 +768,6 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
 
     masked = key_mask is not None
     if masked:
-        assert mask_mode in ("bias", "vcol"), "mask_mode must be 'bias' or 'vcol'"
         m_B, m_tk = key_mask.shape
         assert m_tk == Tk and G % m_B == 0, "key_mask must be [B, Tk] with heads = B x heads_per_sample"
         m_hs = G // m_B                                   # 샘플당 head 수
@@ -842,8 +786,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     qb = min(q_block, _cdiv(Tq, 128) * 128)
     s = A2Shape(dh, Tk, qb, egroup=egroup, n_oaug=n_oaug, kblock=kblock, gp_cols=gp_cols, exp_lag=exp_lag,
                 gp_lag=gp_lag, mm2_cap=mm2_cap, n_spare=2 if general else 0, copy_lag=copy_lag,
-                gp_batch=gp_batch, oaug_pack=oaug_pack, te_tr=te_tr,
-                solo_from=m_t0 if (masked and mask_mode == "bias") else None)
+                gp_batch=gp_batch, oaug_pack=oaug_pack, te_tr=te_tr)
     P, nkt = s.P, s.nkt
     MOV = s.MOV
 
@@ -858,27 +801,22 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     def dma(dst, src):
         nisa.dma_copy(dst=dst, src=src, **dma_kw)
 
-    def prep_mask(bufs, units):
-        """키 마스크 준비(구간마다 한 번, 파이프라인 앞). 반환 dict: "a2mask"(가), "mcol"·"mrowk"(나), "ones1"·"mrowq"(일반 경로).
+    def prep_mask(bufs):
+        """키 마스크 준비(구간마다 한 번, 파이프라인 앞). 반환 dict: "mcol"(분모 열), 일반 경로면 "negm", "ones1", "mrowq".
 
         마스크 행을 [꼬리 타일, 128 key]로 촘촘히 실은 뒤(꼬리 밖은 1로 둔다) Tensor Engine으로 전치해 key가 partition인
-        열 [128, 샘플 x 꼬리 타일]을 만든다(4바이트 원소를 흩어 읽는 DMA는 큐를 오래 막는다). 전치는 점수 bank 0을 잠깐
+        열 mcol [128, 샘플 x 꼬리 타일]을 만든다(4바이트 원소를 흩어 읽는 DMA는 큐를 오래 막는다). 전치는 점수 bank 0을 잠깐
         쓴다. 첫 MM1보다 프로그램 순서가 앞이고 같은 텐서라 컴파일러가 순서를 지킨다. 마스크 DMA는 소프트웨어 DGE 큐로
         내서 Sync 큐의 첫 K/Q 적재 앞에 서지 않게 한다.
         """
         def mdma(dst, src):
             nisa.dma_copy(dst=dst, src=src, dge_mode=nisa.dge_mode.swdge)
 
-        out = {"a2mask": None}
-        neg_c = -float(0.0 if general else score_max)     # 파이프라인의 exp 상수 bias와 같은 값
+        out = {}
         ncol = m_B * m_nt
         per = max(1, P // m_nt)                            # 전치 한 번에 넣는 샘플 수
         f0, f1 = m_ts - m_km0, Tk - m_km0                  # 꼬리 구간의 꼬리 타일 안 위치
-        if mask_mode == "bias":
-            bias_g = nl.ndarray((P, ncol), dtype=nl.float32, buffer=nl.sbuf)
-            bias_a = nl.ndarray((P, ncol), dtype=nl.float32, buffer=nl.sbuf)
-        else:
-            mcol = nl.ndarray((P, ncol, 1), dtype=nl.float32, buffer=nl.sbuf)
+        mcol = nl.ndarray((P, ncol, 1), dtype=nl.float32, buffer=nl.sbuf)
         for b0 in range(0, m_B, per):
             b1 = min(m_B, b0 + per)
             nr = (b1 - b0) * m_nt
@@ -902,34 +840,20 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
             nisa.tensor_copy(dst=rows_bf, src=rows, engine=nisa.engine.vector)      # 0/1은 bf16에서 정확하다
             tp = bufs.s_buf[0][0:P, 0, 0:nr]
             nisa.nc_matmul(dst=tp, stationary=rows_bf[0:nr, 0:P], moving=bufs.ident[0:nr, 0:nr], accumulate=False)
-            c0 = b0 * m_nt
-            if mask_mode == "bias":
-                # (m - 1) * BIG: 유효 키는 정확히 0이라 bias_a = -C'가 상수 bias와 비트까지 같다
-                nisa.tensor_scalar(dst=bias_g[0:P, c0:c0 + nr], data=tp, op0=nl.subtract, operand0=1.0,
-                                   op1=nl.multiply, operand1=MASK_BIG, engine=nisa.engine.vector)
-                nisa.tensor_scalar(dst=bias_a[0:P, c0:c0 + nr], data=bias_g[0:P, c0:c0 + nr], op0=nl.add,
-                                   operand0=neg_c, engine=nisa.engine.vector)
-            else:
-                nisa.tensor_copy(dst=mcol.ap(pattern=[[ncol, P], [1, nr]], offset=c0), src=tp,
-                                 engine=nisa.engine.vector)
-        if mask_mode == "bias":
-            out["a2mask"] = A2Mask(m_t0, m_nt, [un.tag[0] // m_hs for un in units], bias_a,
-                                   bias_g if s.gp_cols > 0 else None)
-        else:
-            # K 열 마스크: key 축이 free라 dh partition 모두에 같은 행이 필요하다(HBM에서 partition 보폭 0으로 펼쳐 싣는다).
-            # 일반 경로의 오프셋 stationary(-m)에도 쓰므로 partition 128개 모두에 싣는다.
+            nisa.tensor_copy(dst=mcol.ap(pattern=[[ncol, P], [1, nr]], offset=b0 * m_nt), src=tp,
+                             engine=nisa.engine.vector)
+        out["mcol"] = mcol
+        if general:
+            # 오프셋 행렬곱의 꼬리 타일 stationary -m: key 축이 free라 partition 128개 모두에 같은 행이 필요하다
+            # (HBM에서 partition 보폭 0으로 펼쳐 싣는다)
             mrowk = nl.ndarray((P, m_B * m_nk), dtype=nl.float32, buffer=nl.sbuf)
             nisa.memset(dst=mrowk, value=1.0)
             for b in range(m_B):
                 mdma(mrowk[0:P, b * m_nk + f0:(b + 1) * m_nk],
                      key_mask.ap(pattern=[[0, P], [1, Tk - m_ts]], offset=b * Tk + m_ts))
-            out["mcol"] = mcol
-            out["mrowk"] = mrowk
-            if general:
-                negm = nl.ndarray((P, m_B * m_nk), dtype=nl.bfloat16, buffer=nl.sbuf)
-                nisa.tensor_scalar(dst=negm, data=mrowk, op0=nl.multiply, operand0=-1.0, engine=nisa.engine.vector)
-                out["negm"] = negm
-        if general:
+            negm = nl.ndarray((P, m_B * m_nk), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=negm, data=mrowk, op0=nl.multiply, operand0=-1.0, engine=nisa.engine.vector)
+            out["negm"] = negm
             # query별 최대값(q-major 점수)에서 채운 키를 뺀다: 꼬리에 걸치는 점수 묶음에 ones^T x [(m-1)*BIG] 를 누산
             ones1 = nl.ndarray((1, P), dtype=nl.bfloat16, buffer=nl.sbuf)
             nisa.memset(dst=ones1, value=1.0)
@@ -965,6 +889,20 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         cmax = max(c[2] - c[1] for c in chunks)
         n_qc = 2
         nkv = n_kv if n_kv is not None else (2 if len(work) // max(1, len(head_order)) * nkt >= 24 else 3)
+        if n_kv is None:
+            # 기본 벌 수로 K/V 버퍼를 돌려 쓸 수 없으면(앞 head의 마지막 MM2가 다음 사용자의 첫 MM1 뒤에 온다) 늘린다.
+            # head가 작고 많으면 생긴다(head 24, Tk <= 128에서 3벌이 "K/V buffer reuse" assert였다). 계획은 unit의
+            # query 너비만 보므로 버퍼 없이 먼저 세운다. 기본값이 맞는 구성은 그대로다.
+            pplan = A2Plan([A2Unit(None, None, None, None, min(qb, Tq - work[i][1] * qb), work[i])
+                            for c_ in chunks for i in c_[3]], s)
+            f_h, l_h = {}, {}
+            for u, h in enumerate([c_[0] for c_ in chunks for _ in c_[3]]):
+                f = pplan.unit_first[u]
+                f_h.setdefault(h, f)
+                l_h[h] = max(l_h.get(h, 0), pplan.unit_last_mm2[u], f + nkt - 1)
+            while nkv < len(head_order) and any(l_h[head_order[j - nkv]] + 1 > f_h[head_order[j]]
+                                                for j in range(nkv, len(head_order))):
+                nkv += 1
 
         q_sb = [nl.ndarray((dh, cmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_qc)]
         o_sb = [nl.ndarray((dh, cmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_qc)]
@@ -989,16 +927,16 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         npg = n_pg if n_pg is not None else need
         npg = _cdiv(max(npg, 2), s.gp_batch) * s.gp_batch    # GpSimd 묶음이 링 경계를 넘지 않게
         n_raw = 2 if nkt > 4 else 3
-        mb = a2_mask_bytes(mask_mode, m_B, m_nt, m_nk, m_nq, general) if masked else 0
+        mb = a2_mask_bytes(m_B, m_nt, m_nk, m_nq, general) if masked else 0
         sb = a2_sbuf_bytes(s, npg, n_raw, nkv, n_qc, cmax, general, extra=mb)
-        assert sb <= nl.tile_size.sbuf_fmax_bytes, (
-            f"attention2 SBUF per partition ~{sb} B > {nl.tile_size.sbuf_fmax_bytes}; lower kblock or chunk_q")
+        budget = sbuf_budget()
+        assert sb <= budget, f"attention2 SBUF per partition ~{sb} B > {budget}; lower kblock or chunk_q"
         gp_bias = None
         if s.gp_cols > 0:
             gp_bias = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.memset(dst=gp_bias, value=0.0 if general else -float(score_max))
         bufs = A2Buffers(s, npg, n_raw=n_raw, gp_bias=gp_bias)
-        mk = prep_mask(bufs, units) if masked else None
+        mk = prep_mask(bufs) if masked else None
 
         hooks = {}
 
@@ -1110,8 +1048,8 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                 return steps_
 
             q_offset = (neg, lambda u: d_off[0:P, u % n_d, 0:qb])
-            if masked and mask_mode == "vcol":
-                # (나)의 채운 키는 K가 0이라 점수가 0이다. 여기에 query별 오프셋 -m_q를 그대로 빼면 실제 최대 점수가
+            if masked:
+                # 채운 키는 K가 0이라(계약) 점수가 0이다. 여기에 query별 오프셋 -m_q를 그대로 빼면 실제 최대 점수가
                 # 아주 낮은 query(scale x m_q < -88)에서 exp(-scale x m_q)가 넘쳐 inf x 0 = NaN이 된다(adv100 경우에서
                 # 시뮬레이터 확인). 꼬리 타일은 stationary를 -m(유효 -1, 채운 키 0)으로 바꿔 채운 키는 exp(0) = 1로 둔다.
                 negm = mk["negm"]
@@ -1177,62 +1115,29 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                 for i, fn in enumerate(fns):
                     at(lo_ + (i * nwin) // len(fns), fn)
 
-        if masked and mask_mode == "vcol":
-            # 키 마스크 (나): head마다 K/V를 실은 뒤 꼬리 타일의 K 열 x m(첫 꼬리 MM1보다 mask_lead 슬롯 앞),
-            # V 행 x m과 분모 열 = m(꼬리 타일을 읽는 첫 MM2보다 mask_lead 슬롯 앞). VectorE 큐는 순서대로 돌므로
-            # DMA가 끝났을 즈음에 낸다.
-            mcol, mrowk = mk["mcol"], mk["mrowk"]
-            ncol = m_B * m_nt
-            nfull = Tk // P
+        if masked:
+            # 분모 열: 꼬리 타일의 [V|1]에서 1 열을 그 head 샘플의 마스크 m으로 둔다(V 행은 계약상 이미 0이다).
+            # 열은 K/V 버퍼마다 있고 V 적재가 건드리지 않으므로 버퍼의 샘플이 바뀔 때만 다시 쓴다(B=1이면 파이프라인 앞에서
+            # 버퍼마다 한 번). 바꾸는 일은 그 버퍼를 쓰던 head가 끝난 뒤(적재 슬롯 이후), 꼬리 타일을 읽는 첫 MM2 전에 낸다.
+            mcol = mk["mcol"]
 
-            def mask_k(h, slot):
+            def set_den(h, slot):
                 bsm = h // m_hs
-                nisa.tensor_tensor(dst=k_sb[slot][0:dh, m_km0:Tk], data1=k_sb[slot][0:dh, m_km0:Tk],
-                                   data2=mrowk[0:dh, bsm * m_nk:(bsm + 1) * m_nk], op=nl.multiply,
-                                   engine=nisa.engine.vector)
-
-            def mask_v(h, slot):
-                bsm = h // m_hs
-                if nfull > m_t0:
-                    nisa.tensor_tensor(dst=v_sb[slot][0:P, m_t0:nfull, 0:dh], data1=v_sb[slot][0:P, m_t0:nfull, 0:dh],
-                                       data2=mcol.ap(pattern=[[ncol, P], [1, nfull - m_t0], [0, dh]],
-                                                     offset=bsm * m_nt),
-                                       op=nl.multiply, engine=nisa.engine.vector)
-                if nkt > nfull:
-                    kr = Tk - nfull * P
-                    nisa.tensor_tensor(dst=v_sb[slot][0:kr, nfull, 0:dh], data1=v_sb[slot][0:kr, nfull, 0:dh],
-                                       data2=mcol.ap(pattern=[[ncol, kr], [0, dh]], offset=bsm * m_nt + nfull - m_t0),
-                                       op=nl.multiply, engine=nisa.engine.vector)
                 nisa.tensor_copy(dst=v_sb[slot][0:P, m_t0:nkt, dh:dh + 1],
                                  src=mcol[0:P, bsm * m_nt:(bsm + 1) * m_nt, 0:1], engine=nisa.engine.vector)
 
-            # K/V 적재 훅의 마지막 슬롯(위의 적재 시점과 같은 규칙). 고치는 일은 적재 뒤(같은 슬롯이면 목록 순서로 뒤)에,
-            # K는 그 head의 첫 꼬리 MM1 전에, V·분모 열은 꼬리 타일을 읽는 첫 MM2 전에 낸다(짧은 key에서는 첫 head의
-            # 꼬리 V가 첫 꼬리 MM1보다 늦게 실린다: Tk 512, 꼬리 512에서 V를 고친 뒤 적재가 덮어써 오차 1.6 %였다).
-            chunk_slots = [min(c, first_h[h0] + rng[0]) for c, rng in enumerate(first_ranges[1:], start=1)]
             first_mm2 = {}
             for m, (u, i, t, c) in enumerate(plan.mm2):
                 if t >= m_t0:
                     h = units[u].tag[0]
                     first_mm2[h] = min(first_mm2.get(h, plan.n_emit), plan.mm2_slot[m])
             for j, h in enumerate(head_order):
-                if j > 0:
-                    ks = vs = g_kv[h]
-                elif general:
-                    ks = vs = 0
-                else:
-                    vs = max([0] + chunk_slots)
-                    ks = 0 if (k_first and nkt > kv_first) else vs
-                ftk = first_h[h] + m_t0
-                ftv = first_mm2[h]
-                assert ks <= ftk and vs <= ftv, "key mask: K/V load is scheduled after its first use"
-                hk = min(ftk, max(ks, ftk - mask_lead))
-                hv = min(ftv, max(vs, ftv - mask_lead))
-                if hk == hv:
-                    at(hk, lambda h=h, slot=j % nkv: (mask_k(h, slot), mask_v(h, slot)))
-                else:
-                    at(hk, lambda h=h, slot=j % nkv: mask_k(h, slot))
-                    at(hv, lambda h=h, slot=j % nkv: mask_v(h, slot))
+                if j < nkv:
+                    set_den(h, j)                           # 버퍼의 첫 사용자: 파이프라인 앞
+                elif h // m_hs != head_order[j - nkv] // m_hs:
+                    ftv = first_mm2[h]
+                    assert g_kv[h] <= ftv, "key mask: buffer reuse is scheduled after its first tail MM2"
+                    at(min(ftv, max(g_kv[h], ftv - mask_lead)), lambda h=h, slot=j % nkv: set_den(h, slot))
 
         def after_unit(u):
             un = units[u]
@@ -1254,8 +1159,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
 
         attention2_pipeline(units, s, bufs, plan, scale, 0.0 if general else score_max, hooks=hooks,
                             after_unit=after_unit, q_offset=q_offset, on_group_done=on_done, tail_te=tail_te,
-                            direct_norm=direct_norm, tr_defer=tr_defer, norm_gp=norm_gp,
-                            mask=mk["a2mask"] if masked else None)
+                            direct_norm=direct_norm, tr_defer=tr_defer, norm_gp=norm_gp)
 
     # attention_fm과 같은 이유로 코어당 key 타일 슬롯이 많으면 head를 구간으로 나눠 물리 코어 장벽을 둔다
     # (attention_fm 측정: 9216x9216, head 16개에서 15.65 -> 4.83 ms. 원인은 모듈 끝 주석).
