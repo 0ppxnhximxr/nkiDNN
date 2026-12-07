@@ -45,9 +45,39 @@ import nki.isa as nisa
 import nki.language as nl
 import nki.lnc as lnc
 
+from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget  # noqa: F401  (SBUF_BYTES_TRN2: 호스트 미리 보기)
+
 
 def _cdiv(a, b):
     return (a + b - 1) // b
+
+
+def attention_sbuf_bytes(dh, tk, lmax, q_block, kgroup=2, depth=2, general=False, bias_ap=False, P=128, MOV=512,
+                         STAT=128):
+    """attention_fm 구간 하나(run_heads 한 번)의 partition당 SBUF 사용량 추정(바이트). 커널이 잡는 버퍼를 그대로 센다.
+
+    lmax: 이 코어가 head 하나에서 맡는 query 구간의 최대 길이(q와 출력을 head 구간 단위로 한 번에 옮긴다. head를
+    다른 코어와 나누지 않으면 Tq다). tk: key 수. q_block: 커널의 qb(= min(q_block, Tq를 128 배수로 올림)).
+    general이면 kgroup은 1이다(커널이 그렇게 부른다). 넘치면 칩 컴파일이 NCC_INLA001로 죽는다. 긴 시퀀스(L이
+    약 1만 이상)는 Q·출력을 묶음으로 옮기는 attention2_fm을 쓴다.
+    """
+    nkt = _cdiv(tk, P)
+    kr_last = tk - (nkt - 1) * P
+    nfull = nkt if kr_last == P else nkt - 1
+    ng = _cdiv(nfull, kgroup) + (1 if nfull < nkt else 0)
+    nsub = _cdiv(q_block, STAT)
+    n_kv = 2 if ng >= depth else depth + 1
+    n_raw = 2 if ng > 4 else 3
+    v_row = _cdiv(dh + 1, 16) * 16
+    b = (n_kv * (2 * lmax * 2 + nkt * P * 2 + nkt * v_row * 2)   # q, 출력, K, [V|1] (bf16, head마다 n_kv벌)
+         + (depth + 1) * kgroup * q_block * 2                       # P^T 링 (bf16)
+         + n_raw * nsub * ((dh + 1) * 4 + 4 + dh * 2)               # O_raw, 역수, 정규화 출력
+         + P * 4 + P * 2)                                           # iota, 단위 행렬
+    if general:
+        b += n_kv * lmax * 2 + P * 2 + 4 * _cdiv(tk, MOV) + 8       # 오프셋 행렬 D, -1 행렬, 최대값 조각
+    if bias_ap:
+        b += 4
+    return b
 
 
 class AttentionShape:
@@ -350,6 +380,7 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
     nqb = _cdiv(Tq, qb)
     n_prog = nl.num_programs()
     pid = nl.program_id(0)
+    budget = sbuf_budget()
     if check:
         den = nl.ndarray((G, Tq), dtype=nl.float32, buffer=nl.shared_hbm)
 
@@ -374,6 +405,10 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
             seg[h][1] = min(Tq, q0 + qb)
         head_order = list(seg)
         lmax = max([hi_ - lo_ for lo_, hi_ in seg.values()] or [qb])
+        need = attention_sbuf_bytes(dh, Tk, lmax, qb, s.kgroup, depth, general, bias_ap, P, s.MOV, s.STAT)
+        assert need <= budget, (
+            f"attention_fm SBUF per partition: need ~{need} B > {budget} B (query span {lmax}, keys {Tk}); "
+            "long sequences need attention2_fm (chunked Q/output)")
 
         # SBUF 버퍼: q·K·V·출력 모두 head마다 n_kv벌 돌려 쓴다.
         q_sb = [nl.ndarray((dh, lmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]

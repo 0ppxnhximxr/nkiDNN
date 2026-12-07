@@ -101,19 +101,22 @@ def ffn_sbuf_bytes(D, H, B, tok_block, ln_chunk, ln_keep_d, w_ring, out_bytes=2,
 
 
 def ffn_plan(D, H, B, tok_block=None, ln_keep_d=None, w_ring=4, budget=SBUF_BYTES_TRN2, out_bytes=2,
-             ln_presum=True, x_bytes=2):
+             ln_presum=True, x_bytes=2, pin_out_bytes=None):
     """(tok_block, ln_chunk, ln_keep_d, bytes). 지정하지 않은 값은 SBUF에 들어가는 가장 빠른 쪽으로 고른다.
 
     토큰 블록이 클수록 가중치를 덜 다시 읽는다. Anima(D=2048, H=8192)는 512, 평균 뺀 값 보관이 들어간다.
+    pin_out_bytes: 계획 고정. 주면 (tok_block, ln_keep_d)는 출력 원소가 이 크기일 때(실제 구성)의 값으로 고르고,
+    돌려주는 바이트는 out_bytes(실제로 잡는 출력 스테이징)로 센다. 검증용 fp32 출력(out_dtype)이 실제 구성과 다른
+    계획을 고르지 않게 한다. 그 계획에 fp32 출력이 들어가지 않으면 바이트가 예산을 넘고 커널이 assert로 멈춘다.
     """
+    pb = out_bytes if pin_out_bytes is None else pin_out_bytes
     blocks = [tok_block] if tok_block is not None else [512, 384, 256, 128]
     keeps = [ln_keep_d] if ln_keep_d is not None else [True, False]
     for tb in blocks:
         for keep in keeps:
             c = min(LN_CHUNK, tb)
-            need = ffn_sbuf_bytes(D, H, B, tb, c, keep, w_ring, out_bytes, ln_presum, x_bytes)
-            if need <= budget:
-                return tb, c, keep, need
+            if ffn_sbuf_bytes(D, H, B, tb, c, keep, w_ring, pb, ln_presum, x_bytes) <= budget:
+                return tb, c, keep, ffn_sbuf_bytes(D, H, B, tb, c, keep, w_ring, out_bytes, ln_presum, x_bytes)
     tb, keep = blocks[-1], keeps[-1]
     c = min(LN_CHUNK, tb)
     return tb, c, keep, ffn_sbuf_bytes(D, H, B, tb, c, keep, w_ring, out_bytes, ln_presum, x_bytes)
@@ -209,7 +212,8 @@ def _linear_fm(w_hbm, ring, n_out, n_k, mov_sb, tok_tiles, evac, before_out=None
 @nki.jit
 def ffn_half_fm(x_T, scale1p, shift, gate, w1_t, w2_t, b1=None, b2=None,
                 act="gelu", eps=1e-6, tok_block=None, w_ring="auto", out_dtype=None, w_dma=None, mod_dma=None,
-                ln_keep_d=None, x_dma_split=4, ln_presum=True, ln_first_fp32=True, x_dma="auto", io_dma="auto"):
+                ln_keep_d=None, x_dma_split=4, ln_presum=True, ln_first_fp32=True, x_dma="auto", io_dma="auto",
+                pin_plan=True):
     """DiT feed-forward 반쪽. 반환: 갱신된 residual [D, T], x_T와 같은 dtype.
 
     x_T:     [D, T] HBM bf16 또는 fp32. T = B * (샘플당 토큰), 샘플마다 토큰이 연속 구간이다. fp32면 잔차를
@@ -239,6 +243,9 @@ def ffn_half_fm(x_T, scale1p, shift, gate, w1_t, w2_t, b1=None, b2=None,
              bf16 반올림 없이 드러낸다(residual이 크면 bf16 출력에서는 갱신항이 반올림에 묻힌다).
     x_dma, io_dma: LN x 적재, residual 재적재·출력 저장의 DMA 경로(_dma_kw). "auto"는 bf16 잔차면 None(컴파일러 기본,
              가중치와 같은 software DGE 큐), fp32 잔차면 X32_DMA다.
+    pin_plan: 계획 고정(ffn_plan의 pin_out_bytes). True면 out_dtype을 줘도 SBUF 계획(tok_block, ln_keep_d)은 출력이
+             잔차 dtype일 때(실제 구성)의 것이다. 검증 변형이 실제 구성과 다른 커널을 시험하지 않게 한다. 그 계획에
+             검증용 출력 스테이징이 들어가지 않으면 assert로 멈춘다. False면 실제 출력 dtype으로 계획을 고른다.
 
     D와 H는 128의 배수, T >= 1. LNC=1/2 모두 된다.
     """
@@ -274,11 +281,13 @@ def ffn_half_fm(x_T, scale1p, shift, gate, w1_t, w2_t, b1=None, b2=None,
 
     # ---- SBUF 계획. 넘치면 컴파일러 할당기가 NCC_INLA001로 죽고 시뮬레이터는 잡지 못하므로 여기서 먼저 막는다.
     budget = sbuf_budget()
+    x_bytes = 4 if x32 else 2
     tok_block, ln_chunk, ln_keep_d, sbuf_need = ffn_plan(
         D, H, B, tok_block, ln_keep_d, w_ring, budget,
-        4 if (out_dtype is not None or x32) else 2, ln_presum, 4 if x32 else 2)
+        4 if (out_dtype is not None or x32) else 2, ln_presum, x_bytes, pin_out_bytes=x_bytes if pin_plan else None)
     assert sbuf_need <= budget, (
-        f"SBUF per partition: need ~{sbuf_need} B > {budget} B; lower tok_block or w_ring")
+        f"SBUF per partition: need ~{sbuf_need} B > {budget} B; lower tok_block or w_ring"
+        + ("" if out_dtype is None else " (the out_dtype validation variant keeps the production plan: pin_plan)"))
 
     # 코어마다 토큰을 연속 구간으로 나눈다. 64 단위로 맞춰 moving 타일이 너무 잘게 쪼개지지 않게 한다.
     n_prog = nl.num_programs()

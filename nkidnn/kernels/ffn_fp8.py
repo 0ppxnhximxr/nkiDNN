@@ -348,17 +348,21 @@ def ffn_fp8_sbuf_bytes(D, H, B, tok_block, ln_chunk, ln_keep_d, w_ring, w_chunk=
 
 
 def ffn_fp8_plan(D, H, B, tok_block=None, ln_keep_d=None, w_ring=8, w_chunk=W_CHUNK, budget=SBUF_BYTES_TRN2,
-                 out_bytes=2, ln_presum=True, n_prot1=0, n_prot2=0, x_bytes=2):
-    """(tok_block, ln_chunk, ln_keep_d, bytes). 지정하지 않은 값은 SBUF에 들어가는 가장 빠른 쪽으로 고른다."""
+                 out_bytes=2, ln_presum=True, n_prot1=0, n_prot2=0, x_bytes=2, pin_out_bytes=None):
+    """(tok_block, ln_chunk, ln_keep_d, bytes). 지정하지 않은 값은 SBUF에 들어가는 가장 빠른 쪽으로 고른다.
+
+    pin_out_bytes: 계획 고정(ffn.ffn_plan과 같다). 계획은 출력 원소가 이 크기일 때의 것, 바이트는 out_bytes로 센다.
+    """
+    pb = out_bytes if pin_out_bytes is None else pin_out_bytes
     blocks = [tok_block] if tok_block is not None else [512, 384, 256, 128]
     keeps = [ln_keep_d] if ln_keep_d is not None else [True, False]
     for tb in blocks:
         for keep in keeps:
             c = min(LN_CHUNK, tb)
-            need = ffn_fp8_sbuf_bytes(D, H, B, tb, c, keep, w_ring, w_chunk, out_bytes, ln_presum, n_prot1, n_prot2,
-                                      x_bytes)
-            if need <= budget:
-                return tb, c, keep, need
+            if ffn_fp8_sbuf_bytes(D, H, B, tb, c, keep, w_ring, w_chunk, pb, ln_presum, n_prot1, n_prot2,
+                                  x_bytes) <= budget:
+                return tb, c, keep, ffn_fp8_sbuf_bytes(D, H, B, tb, c, keep, w_ring, w_chunk, out_bytes, ln_presum,
+                                                       n_prot1, n_prot2, x_bytes)
     tb, keep = blocks[-1], keeps[-1]
     c = min(LN_CHUNK, tb)
     return tb, c, keep, ffn_fp8_sbuf_bytes(D, H, B, tb, c, keep, w_ring, w_chunk, out_bytes, ln_presum,
@@ -446,7 +450,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
                     has_a2_sub=False, has_o2_bias=False, act="gelu", eps=1e-6, fmt="e4m3", n_prot1=0, n_prot2=0,
                     tok_block=None, w_ring=8, w_chunk=W_CHUNK, out_dtype=None, x_dma_split=4, x_dma_spread=8,
                     ln_keep_d=None, ln_presum=True, ln_first_fp32=True, ln_sched=(2, 6, 7, 11), w_dma=None,
-                    lead=0, sums=False, x_dma=None, prot_mode="both"):
+                    lead=0, sums=False, x_dma=None, prot_mode="both", pin_plan=True):
     """DiT feed-forward 반쪽(FP8 행렬곱). 반환: 갱신된 residual [D, T], x_T와 같은 dtype(bf16).
 
     x_T:   [D, T] HBM bf16 또는 fp32. T = batch * (샘플당 토큰), 샘플마다 토큰이 연속 구간이다. fp32면 잔차를
@@ -477,6 +481,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     ln_sched: 다음 블록 LN 단계의 위치(둘째 행렬곱 출력 타일 16분의 몇): (s1 행렬곱, s2 행렬곱, rstd, 정규화 끝).
              presum은 0..s1, 제곱은 s1..s2, 정규화는 rstd..끝에 고르게 퍼진다.
     out_dtype: None이면 x_T와 같다. float32를 주면 out - x가 갱신항을 bf16 반올림 없이 드러낸다(검증용).
+    pin_plan: 계획 고정(ffn_half_fm과 같다). True면 out_dtype을 줘도 SBUF 계획은 출력이 잔차 dtype일 때의 것이다.
 
     D, H는 128의 배수, T >= 1. LNC=1/2 모두 된다.
     """
@@ -526,11 +531,14 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
 
     # ---- SBUF 계획. 넘치면 컴파일러 할당기가 NCC_INLA001로 죽고 시뮬레이터는 잡지 못하므로 여기서 먼저 막는다.
     budget = sbuf_budget()
+    x_bytes = 4 if x32 else 2
     tok_block, ln_chunk, ln_keep_d, sbuf_need = ffn_fp8_plan(
         D, H, B, tok_block, ln_keep_d, w_ring, w_chunk, budget,
-        4 if (out_dtype is not None or x32) else 2, ln_presum, n_prot1, n_prot2, 4 if x32 else 2)
+        4 if (out_dtype is not None or x32) else 2, ln_presum, n_prot1, n_prot2, x_bytes,
+        pin_out_bytes=x_bytes if pin_plan else None)
     assert sbuf_need <= budget, (
-        f"SBUF per partition: need ~{sbuf_need} B > {budget} B; lower tok_block or w_ring")
+        f"SBUF per partition: need ~{sbuf_need} B > {budget} B; lower tok_block or w_ring"
+        + ("" if out_dtype is None else " (the out_dtype validation variant keeps the production plan: pin_plan)"))
     TB = tok_block
 
     n_prog = nl.num_programs()

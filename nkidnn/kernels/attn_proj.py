@@ -483,10 +483,36 @@ def attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, keep_d, presum, w_ring, rop
             + 4 * 4 * F // P)                                    # 정규화 가중치, 변조 벡터
 
 
+FRONT_TOK_BLOCKS = (512, 384, 256, 128)   # 자동 계획이 고르는 토큰 블록 후보(선호 값보다 작은 것만 차례로)
+
+
+def attn_front_plan(D, F, rope, v_token, x_bytes=2, tok_block=None, ln_keep_d=None, w_ring=4, ln_presum=True,
+                    budget=SBUF_BYTES_TRN2, pref=512):
+    """attn_front_fm의 SBUF 계획 -> (tok_block, ln_chunk, ln_keep_d, bytes). 커널이 추적 단계에서 같은 함수를 부른다.
+
+    지정하지 않은 값(None)은 SBUF(budget)에 들어가는 것 가운데 고른다: 토큰 블록은 pref부터 FRONT_TOK_BLOCKS의
+    더 작은 값 순서, 같은 블록 안에서는 평균 뺀 값 보관(ln_keep_d)을 켠 쪽을 먼저(ffn_plan과 같은 순서: 블록이 클수록
+    가중치를 덜 다시 읽는다). 하나도 들어가지 않으면 가장 작은 조합과 그 바이트를 돌려준다(커널이 assert로 멈춘다).
+    Anima(D=F=2048)는 bf16·fp32 잔차 모두 (512, 512, True)로 예전 고정값과 같다. MOSS 폭(D=F=3072, q·k·v + RoPE,
+    bf16 잔차)은 (512, 512, False, 192,896 B)다.
+    """
+    blocks = [tok_block] if tok_block is not None else [pref] + [t for t in FRONT_TOK_BLOCKS if t < pref]
+    keeps = [ln_keep_d] if ln_keep_d is not None else [True, False]
+    for tb in blocks:
+        for keep in keeps:
+            c = min(LN_CHUNK, tb)
+            need = attn_front_sbuf_bytes(D, F, tb, c, keep, ln_presum, w_ring, rope, v_token, x_bytes)
+            if need <= budget:
+                return tb, c, keep, need
+    tb, keep = blocks[-1], keeps[-1]
+    c = min(LN_CHUNK, tb)
+    return tb, c, keep, attn_front_sbuf_bytes(D, F, tb, c, keep, ln_presum, w_ring, rope, v_token, x_bytes)
+
+
 @nki.jit
 def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w=None, k_norm_w=None,
                   rope_T=None, head_dim=128, eps=1e-6, norm_eps=1e-6, layout="sample", v_layout="token",
-                  tok_block="auto", w_ring="auto", x_dma_split="auto", ln_presum=True, ln_keep_d=True, rsqrt_engine="scalar",
+                  tok_block="auto", w_ring="auto", x_dma_split="auto", ln_presum=True, ln_keep_d=None, rsqrt_engine="scalar",
                   store_dma="qk_sw", w_dma=None, store_merge=True, qk_stat="pe", ln_sum_on_pe=False,
                   ln_presum_engine="vector", ln_spread=1.0, psum_ring=False, v_last=True, qk_defer=None,
                   qk_store=None, first_block=None, x_dma="auto"):
@@ -509,6 +535,8 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
     tok_block, w_ring, x_dma_split의 "auto": bf16 잔차면 512, 4, 4(예전 값 그대로), fp32 잔차면 X32_FRONT의 값이다.
              fp32 잔차는 블록마다 실을 x가 두 배라, x DMA가 몰리는 동안 가중치 링이 비지 않게 링을 깊게 하고 x를 잘게
              나눈다. q/k 없이 특징 우선 v만 내는 호출(마지막 층)은 LayerNorm이 시간을 정하므로 블록을 키운다.
+             tok_block "auto"의 값은 선호 값이고, SBUF에 들어가지 않으면 attn_front_plan이 더 작은 블록을 고른다.
+    ln_keep_d: 평균 뺀 값(fp32)을 SBUF에 남길지. None이면 attn_front_plan이 SBUF가 허락할 때 켠다(Anima는 켜진다).
     first_block: 첫 블록 크기(None이면 tok_block). 첫 LayerNorm이 끝나야 행렬곱이 시작하므로 작게 둘 수 있다.
     rsqrt_engine: "scalar"(기본) 또는 "gpsimd".
     store_dma, w_dma: 출력 저장/가중치 DMA 발행 경로("sync" = Sync 엔진의 하드웨어 DGE, None = 컴파일러 기본인
@@ -571,16 +599,21 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
     bf16, fp32 = nl.bfloat16, nl.float32          # bf16: hn, q/k/v 출력. 잔차 x_T는 bf16 또는 fp32
     assert x_T.dtype in (bf16, fp32), "x_T must be bf16 or fp32"
     x_bytes = 4 if x_T.dtype == fp32 else 2
+    pref = None
     if tok_block == "auto":
         v_only = len(qk) == 0 and not v_token
-        tok_block = X32_FRONT["tok_block_v_only" if v_only else "tok_block"] if x_bytes == 4 else 512
+        pref = X32_FRONT["tok_block_v_only" if v_only else "tok_block"] if x_bytes == 4 else 512
+        tok_block = None
     if w_ring == "auto":
         w_ring = X32_FRONT["w_ring"] if x_bytes == 4 else 4
     if x_dma_split == "auto":
         x_dma_split = X32_FRONT["x_dma_split"] if x_bytes == 4 else 4
-    ln_chunk = min(LN_CHUNK, tok_block)
-    need = attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, ln_keep_d, ln_presum, w_ring, rope, v_token, x_bytes)
-    assert need <= sbuf_budget(), f"SBUF per partition: need ~{need} B; lower tok_block"
+    budget = sbuf_budget()
+    tok_block, ln_chunk, ln_keep_d, need = attn_front_plan(D, F, rope, v_token, x_bytes, tok_block, ln_keep_d, w_ring,
+                                                           ln_presum, budget, pref or 512)
+    assert need <= budget, (
+        f"attn_front_fm SBUF per partition: need ~{need} B > {budget} B (tok_block {tok_block}, ln_keep_d {ln_keep_d}); "
+        "lower tok_block")
 
     outs = {}
     for nm, _, _ in qk:
@@ -920,9 +953,45 @@ def _qk_pair(nm, g, acc_a, acc_b, tiles, norm, rope, cols, cs, blk_ones, inv_hd,
 # attn_back_fm
 # ---------------------------------------------------------------------------
 
+BACK_TOK_BLOCKS = (1024, 768, 512, 384, 256, 128)   # tok_block="auto"의 후보(큰 것부터)
+
+
+def attn_back_sbuf_bytes(D, F, B, tok_block, w_ring, x_bytes=2, out_bytes=2, n_obuf=2):
+    """attn_back_fm의 partition당 SBUF 사용량 추정(바이트). 커널이 잡는 버퍼를 그대로 센다.
+
+    tok_block은 실제로 잡는 블록 길이(코어의 블록 가운데 가장 긴 것, 첫 블록 포함)다. n_obuf: o 블록 벌 수(블록이
+    하나면 1). residual 재적재와 출력 스테이징은 블록 루프 안에서 잡으므로 두 벌씩 센다(ffn_sbuf_bytes와 같은 관례).
+    """
+    Dt, Ft = D // P, F // P
+    return (n_obuf * 2 * Ft * tok_block                   # o 블록 (bf16)
+            + 2 * w_ring * W_CHUNK_TILES * P              # 가중치 링 (bf16)
+            + 2 * (x_bytes + out_bytes) * tok_block       # residual 재적재, 출력 스테이징
+            + 4 * B * Dt)                                 # gate 벡터 (fp32)
+
+
+def attn_back_plan(D, F, B, tok_block=None, first_block=512, w_ring=4, x_bytes=2, out_bytes=2,
+                   budget=SBUF_BYTES_TRN2, pin_out_bytes=None):
+    """attn_back_fm의 SBUF 계획 -> (tok_block, bytes). 커널이 추적 단계에서 같은 함수를 부른다(tok_block="auto"일 때).
+
+    tok_block이 None이면 BACK_TOK_BLOCKS에서 들어가는 가장 큰 값을 고른다(가중치를 블록마다 다시 읽으므로 클수록
+    좋다). 바이트는 첫 블록과 큰 블록 가운데 긴 쪽, o 두 벌로 센다(토큰이 충분히 많을 때의 상한).
+    pin_out_bytes: 계획 고정. 주면 블록은 출력 원소가 이 크기일 때(실제 구성)의 값으로 고르고, 돌려주는 바이트는
+    out_bytes(검증 변형의 실제 출력)로 센다. 검증용 fp32 출력이 실제 구성과 다른 블록을 고르지 않게 한다.
+    Anima(D=F=2048)는 기본 tok_block 1024로 약 94 KiB, Krea 폭(D=F=6144)은 1024에서 221,376 B로 넘쳐 768을 고른다.
+    """
+    pb = out_bytes if pin_out_bytes is None else pin_out_bytes
+    blocks = [tok_block] if tok_block is not None else list(BACK_TOK_BLOCKS)
+    tb = blocks[-1]
+    for cand in blocks:
+        if attn_back_sbuf_bytes(D, F, B, max(cand, first_block or 0), w_ring, x_bytes, pb) <= budget:
+            tb = cand
+            break
+    return tb, attn_back_sbuf_bytes(D, F, B, max(tb, first_block or 0), w_ring, x_bytes, out_bytes)
+
+
 @nki.jit
 def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_block=512, w_ring="auto",
-                 o_dma_split=4, out_dtype=None, x_dma="auto", out_dma="auto"):
+                 o_dma_split=4, out_dtype=None, x_dma="auto", out_dma="auto", pin_plan=True):
     """out = x + gate * (W_o o). 반환: [D, T], x_T와 같은 dtype(out_dtype로 바꿀 수 있다, 검증용).
 
     x_T:   [D, T] HBM bf16 또는 fp32 (T = B * L). fp32면 residual 덧셈을 반올림하지 않은 잔차로 하고 fp32로 쓴다.
@@ -931,9 +1000,12 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
     gate:  [B, D] float32 권장.
     wo_t:  attn_tile_weight(output_proj.weight) [D/128, 128, F/128, 128] bf16.
     tok_block: 코어 안 토큰 블록. first_block: 첫 블록만 작게 해서 첫 행렬곱까지의 적재 지연을 줄인다.
+             "auto"면 attn_back_plan이 SBUF에 들어가는 가장 큰 블록을 고른다. 실제로 잡는 버퍼가 SBUF를 넘으면 추적
+             단계에서 assert로 멈춘다(넘친 채 컴파일하면 NCC_INLA001).
     x_dma, out_dma: residual 재적재와 출력 저장의 DMA 경로(_dma_kw). "auto"는 bf16 잔차면 None(컴파일러 기본),
              fp32 잔차면 X32_BACK_DMA다(칩에서 sync/act/static 조합이 모두 기본보다 느렸다).
     w_ring:  가중치 링 깊이. "auto"는 bf16 잔차면 4, fp32 잔차면 X32_BACK_W_RING(잔차 DMA가 두 배라 링을 깊게 한다).
+    pin_plan: 계획 고정(tok_block="auto"일 때). True면 블록을 출력이 잔차 dtype일 때(실제 구성)의 값으로 고른다.
     """
     D, T = x_T.shape
     B = gate.shape[0]
@@ -960,6 +1032,14 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
     xr_kw, out_kw = _dma_kw(x_dma), _dma_kw(out_dma)
     out = nl.ndarray((D, T), dtype=o_dt, buffer=nl.shared_hbm)
 
+    # ---- SBUF 계획(넘치면 시뮬레이터는 통과하고 칩 컴파일이 NCC_INLA001로 죽으므로 추적 단계에서 막는다)
+    budget = sbuf_budget()
+    x_bytes = 4 if xdt == fp32 else 2
+    out_bytes = 4 if o_dt == fp32 else 2
+    if tok_block == "auto":
+        tok_block, _ = attn_back_plan(D, F, B, None, first_block, w_ring, x_bytes, out_bytes, budget,
+                                      pin_out_bytes=x_bytes if pin_plan else None)
+
     # 첫 블록은 작게(o 적재를 빨리 끝내 행렬곱을 일찍 시작), 나머지는 크게(가중치 재적재를 줄인다)
     n_prog = nl.num_programs()
     pid = nl.program_id(0)
@@ -973,6 +1053,10 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
         blocks.append((t, sz))
         t += sz
     tb_max = max([n for _, n in blocks] + [1])
+    need = attn_back_sbuf_bytes(D, F, B, tb_max, w_ring, x_bytes, out_bytes, min(2, len(blocks)) or 1)
+    assert need <= budget, (
+        f"attn_back_fm SBUF per partition: need ~{need} B > {budget} B (F {F}, block {tb_max}); "
+        "lower tok_block/first_block or pass tok_block='auto'")
 
     gate_sb = nl.ndarray((P, B, Dt), dtype=fp32, buffer=nl.sbuf)
     # o 블록은 두 벌: 이번 블록을 읽는 동안 다음 블록을 싣는다.
