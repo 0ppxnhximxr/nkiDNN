@@ -19,6 +19,7 @@ head). 그래서 한 코어가 읽을 HBM 구간을 다른 코어가 쓰고, 한
 """
 
 import nki
+import nki.language as nl
 import nki.lnc as lnc
 
 from nkidnn.kernels.attention import attention_fm
@@ -27,6 +28,7 @@ from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
 from nkidnn.kernels.cross_half import cross_half_fm
 from nkidnn.kernels.ffn import ffn_half_fm
 from nkidnn.kernels.ffn_fp8 import ffn_half_fp8_fm
+from nkidnn.kernels.gemm import gemm_fm
 
 
 def _one(t):
@@ -144,3 +146,12 @@ def dit_block_fused_fp8_fm(x_T,
                            n_prot1=ff_n_prot1, n_prot2=ff_n_prot2, prot_mode=ff_prot_mode,
                            has_o1_bias=ff_center, has_a2_sub=ff_center, has_o2_bias=ff_center,
                            a2_min=(-ff_a2_max if ff_center else None), sums=ff_center)
+
+
+@nki.jit
+def embed_fp32_fm(x_T, w):
+    """패치 임베딩(gemm_fm)의 출력을 fp32로 쓴다. 잔차 스트림을 fp32로 둘 때의 첫 값이다.
+
+    PyTorch에서 부를 때 dtype을 인자로 넘기지 않으려고 감싼 것이다. x_T [d_in, T] bf16, w [d_in, d_out] bf16.
+    """
+    return gemm_fm(x_T, w, out_dtype=nl.float32)

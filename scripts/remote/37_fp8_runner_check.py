@@ -19,7 +19,7 @@ import torch
 import torch_neuronx
 from safetensors.torch import load_file
 
-sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
+sys.path.insert(0, os.path.expanduser(os.environ.get("NKIDNN_SRC", "~/nkidnn/src")))
 from nkidnn.models import cosmos_predict2 as cp2  # noqa: E402
 from nkidnn.models.runner import KernelDiT  # noqa: E402
 from nkidnn.quant.permute import apply_orders, orders_from_importance  # noqa: E402
@@ -48,6 +48,7 @@ def main():
     p.add_argument("--center", action="store_true",
                    help="fp8: 토큰 평균을 뺀다. 같은 입력을 한 번 돌려 토큰 합을 얻고, 그 평균을 빼는 두 번째 통과를 잰다")
     p.add_argument("--attention", choices=["fm", "a2"], default="fm", help="블록 커널 안의 셀프 어텐션 커널")
+    p.add_argument("--residual", choices=["bf16", "fp32"], default="bf16", help="잔차 스트림의 dtype")
     p.add_argument("--tag", default="")
     args = p.parse_args()
 
@@ -62,7 +63,8 @@ def main():
     result = {"latent": args.latent, "batch": args.batch, "permuted": bool(args.importance),
               "n_prot": [args.n_prot1, args.n_prot2]}
     outs = {}
-    base = dict(chain="block", fused_cross=True, compile_edges=True, kernel_edges=True, attention=args.attention)
+    base = dict(chain="block", fused_cross=True, compile_edges=True, kernel_edges=True, attention=args.attention,
+                residual=args.residual)
 
     with torch.inference_mode():
         for name in args.variants.split(","):

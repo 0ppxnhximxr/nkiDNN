@@ -22,7 +22,7 @@ from torch import nn
 from nkidnn.kernels.attention import attention_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm, attn_qk_row_order, attn_v_group
 from nkidnn.kernels.block import (cross_half_chain_fm, dit_block_fm, dit_block_fused_fm, dit_block_fused_fp8_fm,
-                                  self_half_fm)
+                                  embed_fp32_fm, self_half_fm)
 from nkidnn.kernels.cross_half import cross_half_fits, cross_half_fm, cross_round_score_max
 from nkidnn.kernels.ffn import ffn_half_fm
 from nkidnn.kernels.ffn_fp8 import (FP8_MAX, ffn_fp8_unpack_sums, ffn_half_fp8_fm, fp8_quantize, fp8_tile_weight,
@@ -84,8 +84,15 @@ class KernelDiT(nn.Module):
 
     def __init__(self, ref: nn.Module, window: float = 59.0, constants: str = "block", chain: str = "none",
                  compile_edges: bool = False, fused_cross: bool = False, kernel_edges: bool = False,
-                 fp8_ffn=None, attention: str = "fm"):
+                 fp8_ffn=None, attention: str = "fm", residual: str = "bf16"):
         super().__init__()
+        if residual not in ("bf16", "fp32"):
+            raise ValueError("residual must be 'bf16' or 'fp32'")
+        # 잔차 스트림을 HBM에 어떤 dtype으로 둘지. "fp32"면 커널들이 잔차를 반올림 없이 읽고 쓴다(커널은 x_T의
+        # dtype을 따른다). 잔차 값이 커서 bf16 저장의 반올림이 통과 오차의 절반을 만든다. forward_cpu 경로에서만 된다.
+        self.residual = residual
+        if residual == "fp32" and not kernel_edges:
+            raise NotImplementedError("residual='fp32' is wired to kernel_edges=True (forward_cpu) only")
         if attention not in ("fm", "a2"):
             raise ValueError("attention must be 'fm' or 'a2'")
         # 블록 커널 안의 셀프 어텐션: "fm"(attention_fm) 또는 "a2"(attention2_fm). 융합 블록 커널에서만 바뀐다.
@@ -548,7 +555,10 @@ class KernelDiT(nn.Module):
             raise RuntimeError("forward_cpu needs the runner on a neuron device")
         with neuron.device(dev.index or 0):
             scale1p, shift, gate, f_s1p, f_shift = self.timestep_modulation(timesteps)
-            x_T = gemm_fm(patches_T.to(dev, dtype).contiguous(), self.edge_embed_w)           # [D, B*L]
+            embed = embed_fp32_fm if self.residual == "fp32" else gemm_fm
+            x_T = embed(patches_T.to(dev, dtype).contiguous(), self.edge_embed_w)             # [D, B*L]
+            if isinstance(x_T, (tuple, list)):
+                x_T = x_T[0]
             x_T = self._blocks(x_T, B, grid, scale1p, shift, gate, context_kv,
                                tkey=tuple(float(t) for t in timesteps))
             y_T = attn_front_fm(x_T, f_s1p, f_shift, wv_t=self.edge_final_w, layout="global", v_layout="feature",
