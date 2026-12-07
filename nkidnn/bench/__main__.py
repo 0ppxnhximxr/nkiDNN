@@ -1,8 +1,10 @@
 """python -m nkidnn.bench <명령>
 
-    run "<문제>" [--mode sim|chip|perf] [--expect auto|pass|fail|assert] [--out 파일] [--no-record] [--json]
+    run "<문제>" [--mode sim|chip|perf|neff] [--stage prep|run|judge|all] [--expect auto|pass|fail|assert] [--out 파일]
+        [--no-record] [--json]
         [--torch-check] [--prepare] [--force] [--warmup N] [--iters N] [--rounds N] [--profile]
-    gate <묶음 이름|파일> [--mode ...] [-j N] [--timeout 초] [--out 파일] [--filter 문자열] [--part K/N]
+    gate <묶음 이름|파일> [--mode sim|chip|perf|neff] [--stage ...] [-j N] [--timeout 초] [--out 파일] [--filter 문자열]
+        [--part K/N]
         [--torch-check auto|none|first|all] [--prepare] [--force] [--warmup N] [--iters N] [--rounds N] [--profile]
         [--golden-save [이름]] [--golden 이름] [--golden-overwrite] [--skip-golden-only]
     list <묶음 이름|파일> [--part K/N]   묶음의 문제(정규형)와 기대를 출력한다(실행하지 않는다)
@@ -31,6 +33,13 @@
     조각 규칙을 따른다. 2026-12-08 칩 측정으로 edges(LNC 2 사례)는 4조각이면 조각마다 몇 분이다.
   - 성능 확정은 nkidnn/bench/perf.py의 순서대로: --prepare(NEFF 만들기·검증)를 일반 잠금으로, 시간만
     `corerun.sh --perf <코어>`로 한 번에. --perf는 다음 측정 창까지 기다리므로 `trn2.sh job`으로 걸어 둔다.
+  - 큰 문제(호출 하나가 잠금 안에서 10분을 넘는 것)는 --mode neff로 걸음을 나눈다(nkidnn/bench/staged.py). 잠금을 쥐는
+    것은 칩 실행 걸음뿐이다(세 걸음에 같은 --out을 쓴다. scripts/remote/bench_staged.sh가 차례로 부른다):
+        bash ~/nkidnn/remote/run.sh ~/nkidnn/bench/remote/bench.py gate moss --mode neff --stage prep      # 잠금 없이
+        NKIDNN_SRC=... bash ~/nkidnn/remote/corerun.sh 0 bash ~/nkidnn/remote/run.sh \\
+            ~/nkidnn/bench/remote/bench.py gate moss --mode neff --stage run                             # 잠금 안
+        bash ~/nkidnn/remote/run.sh ~/nkidnn/bench/remote/bench.py gate moss --mode neff --stage judge     # 잠금 없이
+    prep·run 걸음의 종료 코드는 0(모두 준비·실행, 커널 assert 포함), 1(오류), 3(문제 없음)이고 게이트 판정은 judge다.
 종료 코드: run은 결과가 기대와 맞으면 0, 아니면 1, 사용법 오류 2.
   gate(자세한 조건은 nkidnn/bench/gate.py의 "종료 코드"):
     0 통과(SKIP이 아닌 줄이 하나 이상이고 실패 없음)   1 실패(GATE_FAIL 꼬리표, UNJUDGED 포함)   2 사용법 오류
@@ -97,6 +106,8 @@ def _opts(a, **extra):
     for k in ("golden_save", "golden"):
         if getattr(a, k, None) is not None:
             o[k] = getattr(a, k)
+    if getattr(a, "stage", None):
+        o["stage"] = a.stage
     for k in ("golden_overwrite", "skip_golden_only"):
         if getattr(a, k, False):
             o[k] = True
@@ -252,16 +263,18 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("problem")
-    r.add_argument("--mode", default="sim", choices=["sim", "chip", "perf"])
+    r.add_argument("--mode", default="sim", choices=["sim", "chip", "perf", "neff"])
     r.add_argument("--expect", default="auto", choices=["auto", "pass", "fail", "assert"])
     r.add_argument("--out", default=None, help="결과 JSONL 파일(기본: results.default_path())")
     r.add_argument("--no-record", action="store_true")
     r.add_argument("--json", action="store_true", help="마지막 줄에 'RESULT <json>'")
     r.add_argument("--torch-check", action="store_true", help="분모 대조(실제 torch BF16, 인스턴스 CPU)를 함께")
     _perf_args(r)
+    r.add_argument("--stage", default=None, choices=["prep", "run", "judge", "all"],
+                   help="neff 모드의 걸음(nkidnn/bench/staged.py). 기본 all")
     g = sub.add_parser("gate")
     g.add_argument("suite")
-    g.add_argument("--mode", default="sim", choices=["sim", "chip", "perf"])
+    g.add_argument("--mode", default="sim", choices=["sim", "chip", "perf", "neff"])
     g.add_argument("-j", "--jobs", type=int, default=1, help="sim 모드의 병렬 수(chip·perf는 한 프로세스에서 차례로)")
     g.add_argument("--timeout", type=int, default=3600, help="sim 모드에서 문제 하나의 제한 시간(초)")
     g.add_argument("--out", default=None)
@@ -278,6 +291,8 @@ def main(argv=None):
     g.add_argument("--torch-check", default="auto", choices=["auto", "none", "first", "all"],
                    help="분모 대조: auto(chip이면 드라이버마다 첫 큰 문제, 아니면 안 함), first, all, none")
     _perf_args(g)
+    g.add_argument("--stage", default=None, choices=["prep", "run", "judge", "all"],
+                   help="neff 모드의 걸음: prep(컴파일, 잠금 없이), run(칩 실행, 잠금 안), judge(판정, 잠금 없이), all")
     li = sub.add_parser("list")
     li.add_argument("suite")
     li.add_argument("--part", default=None, help="K/N: 그 조각만 출력")
@@ -289,7 +304,7 @@ def main(argv=None):
     de.add_argument("--out", default=None, help="결과 JSONL 파일(주면 기록한다)")
     co = sub.add_parser("compare")
     co.add_argument("--suite", required=True)
-    co.add_argument("--mode", default="chip", choices=["sim", "chip", "perf"])
+    co.add_argument("--mode", default="chip", choices=["sim", "chip", "perf", "neff"])
     co.add_argument("--old", default=None, help="old 기록의 커밋 앞자리(없으면 커널 소스가 다른 직전 기록)")
     co.add_argument("--new", default=None, help="new 기록의 커밋 앞자리(없으면 가장 최근)")
     co.add_argument("--results", default=None, help="결과 JSONL 파일(기본: results.default_path())")

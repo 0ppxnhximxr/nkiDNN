@@ -136,10 +136,54 @@ def _perf_run(p, m, x, rec, opts, out_path):
     return apply_post(call, outs)
 
 
+STAGES = ("prep", "run", "judge", "all")
+_COPY = ("status", "exc", "msg", "where", "where_inner", "wrapped", "wrapper_msg")
+
+
+def _neff_stage(p, m, x, rec, opts, out_path):
+    """mode neff(staged.py). -> 판정할 출력 목록, 또는 None(이 걸음에서 끝: rec에 상태가 들어 있다)."""
+    from nkidnn.bench import staged
+    from nkidnn.bench.drivers._common import apply_post, build_call
+    stage = opts.get("stage") or "all"
+    call = build_call(m, p, x)
+    info = rec.setdefault("neff", {"stage": stage})
+    if stage in ("prep", "all"):
+        ps = staged.prep(p, call, rec["code"], out_path, force=opts.get("force"))
+        info["prep"] = {k: ps.get(k) for k in ("status", "neff_key", "reused", "sec_compile")}
+        if stage == "prep" or ps.get("status") != "ok":
+            rec.update({k: ps[k] for k in _COPY if k in ps})
+            rec["verdict"] = None
+            return None
+    if stage in ("run", "all"):
+        rs = staged.run(p, call, out_path)
+        info["run"] = {k: rs.get(k) for k in ("status", "lock", "sec_load", "sec_exec", "sec_total", "msg")}
+        if stage == "run" or rs.get("status") != "ok":
+            rec.update({k: rs[k] for k in _COPY if k in rs})
+            rec["verdict"] = None
+            return None
+    ps, rs, outs = staged.load(p, out_path)
+    info.update(prep_status=(ps or {}).get("status"), run_status=(rs or {}).get("status"),
+                neff_key=(ps or {}).get("neff_key"), lock=(rs or {}).get("lock"),
+                sec_compile=(ps or {}).get("sec_compile"), sec_exec=(rs or {}).get("sec_exec"))
+    if ps is None:
+        rec.update(status="error", msg="not prepared (stage prep)", verdict=None)
+        return None
+    if ps.get("status") != "ok":                    # 커널 assert 등: 준비 걸음의 상태를 그대로(expect_assert, todo 판정용)
+        rec.update({k: ps[k] for k in _COPY if k in ps})
+        rec["verdict"] = None
+        return None
+    if rs is None or rs.get("status") != "ok":
+        rec.update(status="error", msg=f"not run on the chip (stage run): {(rs or {}).get('msg') or (rs or {}).get('status')}",
+                   verdict=None)
+        return None
+    return apply_post(call, outs)
+
+
 def run_problem(p, mode="sim", out_path=None, opts=None):
     """-> 기록(dict). 예외를 밖으로 내지 않는다.
 
-    mode: sim(nki.simulate), chip(TorchNeuron eager 호출), perf(NEFF + nrtpy device 시간, perf.py).
+    mode: sim(nki.simulate), chip(TorchNeuron eager 호출), perf(NEFF + nrtpy device 시간, perf.py),
+          neff(컴파일·칩 실행·판정을 걸음으로 나눈 실행, staged.py. opts["stage"]: prep, run, judge, all).
     opts: torch_check(분모 대조를 함께, 인스턴스 CPU torch), prepare(perf: NEFF 준비·검증만), force(perf: NEFF 다시 만들기),
           warmup·iters·rounds·profile(perf).
     """
@@ -154,6 +198,11 @@ def run_problem(p, mode="sim", out_path=None, opts=None):
         t1 = time.time()
         if mode == "perf":
             outs = _perf_run(p, m, x, rec, opts, out_path)
+        elif mode == "neff":
+            outs = _neff_stage(p, m, x, rec, opts, out_path)
+            if outs is None:
+                rec["sec_total"] = round(time.time() - t0, 2)
+                return rec
         else:
             outs = m.run(p, x, mode)
         t2 = time.time()
@@ -243,6 +292,16 @@ def outcome(rec):
 def summary_line(rec):
     """사람이 읽는 한 줄."""
     oc = outcome(rec)
+    nf = rec.get("neff") or {}
+    if nf.get("stage") in ("prep", "run") and rec.get("status") == "ok":
+        s = f"{nf['stage'].upper():7s} {rec['problem']}"
+        if nf.get("prep"):
+            pr = nf["prep"]
+            s += f"  | NEFF {pr.get('neff_key')} {'reused' if pr.get('reused') else 'built'} {pr.get('sec_compile')}s"
+        if nf.get("run"):
+            r = nf["run"]
+            s += f"  | ran on the chip: load {r.get('sec_load')}s, exec {r.get('sec_exec')}s, lock {r.get('lock')}"
+        return s + f"  {rec.get('sec_total', 0):.1f}s"
     s = f"{oc.upper():7s} {rec['problem']}"
     if rec.get("status") == "ok":
         j = rec["judge"]

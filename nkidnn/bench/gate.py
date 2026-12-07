@@ -28,7 +28,9 @@ golden(회귀 비교, golden.py): --golden-save [이름]은 상태 ok인 문제�
 - chip, perf: 한 프로세스에서 차례로 돈다(잠금 래퍼가 준 논리 코어 하나를 쓰고, eager 호출의 캐시를 프로세스 안에서
   같이 쓴다). 런타임의 LNC(run.sh가 정한 NEURON_LOGICAL_NC_CONFIG)와 다른 문제는 SKIP으로 남긴다(게이트 실패가
   아니다). -j와 --timeout은 쓰지 않는다.
-- 분모 대조(chip 모드 기본): 드라이버마다 묶음 순서로 첫 문제(기대 PASS, 출력 원소 10^6개 이상, LNC가 맞는 것)에서
+- neff: 같은 한 프로세스 실행이지만 문제마다 걸음을 나눈다(--stage prep|run|judge|all, staged.py). prep·run 걸음은
+  판정하지 않고 상태만 출력한다(_gate_stage). judge(또는 all) 걸음이 chip과 같은 꼬리표와 기록을 낸다.
+- 분모 대조(chip 모드와 neff의 judge 걸음 기본): 드라이버마다 묶음 순서로 첫 문제(기대 PASS, 출력 원소 10^6개 이상, LNC가 맞는 것)에서
   실제 torch BF16(인스턴스 CPU)을 같이 돌려 모사 분모와 대조한다. |e_모사/e_torch - 1| > 0.05면 그 줄이 DENOM으로
   게이트 실패(스펙 판정 5).
 기록은 부모 하나가 JSONL에 쓴다. 줄의 결과가 다 모이는 대로 바로 쓴다(중간에 끊겨도 끝난 줄은 남는다).
@@ -356,6 +358,34 @@ def select_part(entries, k, n):
     return [e for i, g in enumerate(groups) if i % n == k - 1 for e in g]
 
 
+def _gate_stage(name, part, path, entries, probs, stage, out_path, opts, log):
+    """mode neff의 prep·run 걸음: 문제마다 컴파일 또는 칩 실행만 하고 판정하지 않는다(판정은 judge 걸음).
+
+    결과 기록(JSONL)에는 쓰지 않는다(걸음의 상태는 staged.py의 폴더에 남는다). 종료 코드: 0(모든 문제가 ok, 커널
+    assert, 또는 run에서 준비 실패로 건너뜀. todo 줄만 있는 문제는 오류여도 된다), 1(그 밖의 오류), 3(고른 문제 없음)."""
+    from nkidnn.bench import staged
+    log(f"gate {name}{f' part {part}' if part else ''} ({path}), mode neff, stage {stage}, {len(probs)} problems "
+        f"-> {staged.root(out_path)}")
+    t0 = time.time()
+    counts, bad = {}, []
+    todo_only = {c for c in probs if all(e.kind == "todo" for e in entries if e.problem.canon() == c)}
+    for i, (c, p) in enumerate(probs.items(), 1):
+        rec = run_inproc(p, "neff", out_path, dict(opts, stage=stage, torch_check=False))
+        st = rec.get("status") or "crash"
+        counts[st] = counts.get(st, 0) + 1
+        log(f"[{i:3d}/{len(probs)}] {core.summary_line(rec)}" + ("  [todo]" if c in todo_only else ""))
+        if st not in ("ok", "assert", "skip") and c not in todo_only:     # todo 줄은 아직 없는 기능이라 오류도 된다
+            bad.append(rec)
+    code = EXIT_NOTHING if not probs else (EXIT_FAIL if bad else EXIT_PASS)
+    log("")
+    log(f"gate {name}{f' part {part}' if part else ''} stage {stage}: "
+        f"{'DONE' if code == EXIT_PASS else VERDICT[code]}  problems {len(probs)}  wall {time.time() - t0:.0f}s")
+    log("  " + ("  ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "(no problems)"))
+    for r in bad:
+        log(f"  failed: {core.summary_line(r)}")
+    return code, []
+
+
 def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=print, opts=None, part=None):
     """-> (종료 코드 EXIT_*, 줄 목록 [(Entry, 기록, 꼬리표)]).
 
@@ -400,16 +430,23 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
                  "base": "[base of wrong]", "todo": f"[todo {e.note}]"}[e.kind])
         if e.expect_ms is not None:
             tags.setdefault(e.problem.canon(), []).append(f"[expect {e.expect_ms} ms +-{100 * e.ms_tol:g}%]")
+    stage = opts.get("stage") or ("all" if mode == "neff" else None)
+    if stage is not None and mode != "neff":
+        raise ValueError("--stage is for --mode neff")
     tc = opts.pop("torch_check", "auto")
     if tc == "auto":
-        tc = "first" if mode == "chip" else "none"
+        tc = "first" if mode == "chip" or (mode == "neff" and stage in ("judge", "all")) else "none"
+    if mode == "neff" and stage in ("prep", "run"):
+        tc = "none"
     targets = {}
     if tc == "first":
         targets = {c: d for d, c in denom_targets(entries, mode).items()}
     elif tc == "all":
         targets = {c: probs[c].driver for c in probs}
     out_path = Path(out_path) if out_path else results.default_path()
-    inproc = mode in ("chip", "perf")
+    inproc = mode in ("chip", "perf", "neff")
+    if mode == "neff" and stage in ("prep", "run"):
+        return _gate_stage(name, part, path, entries, probs, stage, out_path, opts, log)
     gold_have = None
     if gsave:                                           # 다른 코드의 기록을 덮어쓰려 하면 실행 전에 거부
         keys = {golden.key(e.problem, mode) for e in entries if e.kind != "wrong"}

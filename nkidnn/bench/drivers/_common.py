@@ -84,6 +84,7 @@ def run_call(call, mode, art_dir=None, post=True):
     post: call.post(틀린 변형의 출력 바꾸기)를 건다. perf 모드는 NEFF 출력과 대조한 뒤 따로 건다(post=False).
     """
     import nki
+    check_signature(call)
     args = list(call.args.values())
     if mode == "sim":
         r = nki.simulate(call.kernel)(*args, **call.kw)
@@ -105,6 +106,21 @@ def run_call(call, mode, art_dir=None, post=True):
     outs = r if isinstance(r, (tuple, list)) else (r,)
     outs = [np.asarray(o) for o in outs]
     return apply_post(call, outs) if post else outs
+
+
+def check_signature(call):
+    """커널 함수의 서명에 인자가 맞는지 본다(맞지 않으면 TypeError). TorchNeuron eager 호출은 커널에 없는 키워드 인자를
+    오류 없이 버린다(2026-12-08 칩: norm=, key_mask=가 조용히 빠져 결과만 틀렸다). 모든 모드가 같게 거부하게 한다."""
+    import inspect
+    f = getattr(call.kernel, "func", call.kernel)
+    try:
+        sig = inspect.signature(f)
+    except (TypeError, ValueError):
+        return
+    try:
+        sig.bind(*call.args.values(), **call.kw)
+    except TypeError as e:
+        raise TypeError(f"{getattr(f, '__name__', f)}(): {e}") from None
 
 
 def apply_post(call, outs):
