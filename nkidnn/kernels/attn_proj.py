@@ -51,6 +51,7 @@ import nki.language as nl
 
 from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget  # noqa: F401  (SBUF_BYTES_TRN2: 호스트 미리 보기)
 from nkidnn.kernels.norm import KINDS, PhaseNorm
+from nkidnn.kernels.split import core_token_range
 
 P = 128            # partition 수, 행렬곱 수축 타일
 F_MOV = 512        # moving free 한도 = PSUM bank 하나의 fp32 원소 수
@@ -155,15 +156,12 @@ def _load_vec_pk(dst, src, n_tiles, b_idx=None):
 
 
 def _core_blocks(T, tok_block, first_block=None):
-    """LNC 코어마다 토큰을 연속 구간으로 나누고 토큰 블록 목록을 만든다(64 단위로 나눈다).
+    """LNC 코어마다 토큰을 연속 구간으로 나누고(split.core_token_range) 토큰 블록 목록을 만든다.
 
     first_block을 주면 첫 블록만 그 크기다(첫 LayerNorm은 앞에 숨길 일이 없어 짧을수록 좋다).
     """
-    n_prog = nl.num_programs()
-    pid = nl.program_id(0)
-    per_core = _cdiv(_cdiv(T, n_prog), 64) * 64
-    t_lo = min(T, pid * per_core)
-    t_hi = min(T, t_lo + per_core)
+    t_lo, n_tok = core_token_range(T, nl.num_programs(), nl.program_id(0))
+    t_hi = t_lo + n_tok
     blocks = []
     t = t_lo
     while t < t_hi:
@@ -914,11 +912,8 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
                                       pin_out_bytes=x_bytes if pin_plan else None)
 
     # 첫 블록은 작게(o 적재를 빨리 끝내 행렬곱을 일찍 시작), 나머지는 크게(가중치 재적재를 줄인다)
-    n_prog = nl.num_programs()
-    pid = nl.program_id(0)
-    per_core = _cdiv(_cdiv(T, n_prog), 64) * 64
-    t_lo = min(T, pid * per_core)
-    t_hi = min(T, t_lo + per_core)
+    t_lo, n_tok = core_token_range(T, nl.num_programs(), nl.program_id(0))
+    t_hi = t_lo + n_tok
     blocks = []
     t = t_lo
     while t < t_hi:

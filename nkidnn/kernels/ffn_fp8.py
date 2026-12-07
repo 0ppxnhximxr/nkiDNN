@@ -68,6 +68,7 @@ import nki.language as nl
 from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
 from nkidnn.kernels.ffn import ACTIVATIONS, F_MOV, LN_CHUNK, P, _cdiv, _dma_kw, _segments, _tok_tiles
 from nkidnn.kernels.norm import KINDS, STAGES, StageNorm
+from nkidnn.kernels.split import core_token_range
 
 LN_STAGES = STAGES      # ("load", "presum", "s1", "sq", "s2", "rstd", "norm"): 정규화 조각 norm.StageNorm의 단계
 W_CHUNK = 32           # 가중치 DMA 한 번에 싣는 수축 타일 수(fp8에서 partition당 4 KiB). 짝수여야 한다
@@ -548,9 +549,8 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
 
     n_prog = nl.num_programs()
     pid = nl.program_id(0)
-    per_core = _cdiv(_cdiv(T, n_prog), 64) * 64
-    t_lo = min(T, pid * per_core)
-    t_hi = min(T, t_lo + per_core)
+    t_lo, n_tok = core_token_range(T, n_prog, pid)       # 토큰을 나누는 커널이 모두 같은 경계(split.py)
+    t_hi = t_lo + n_tok
     blocks = [(t0, min(TB, t_hi - t0)) for t0 in range(t_lo, t_hi, TB)]
 
     # ---- 토큰 합(sums): 값을 만드는 ScalarE 명령마다 [128, 1] 부분합 칸 하나. 칸 색인은 토큰 구간 시작으로 찾는다.

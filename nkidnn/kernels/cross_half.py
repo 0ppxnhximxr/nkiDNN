@@ -103,6 +103,7 @@ from nkidnn.kernels.attn_proj import F_MOV, P, W_CHUNK_TILES, _cdiv, _dma_kw, _s
 from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
 from nkidnn.kernels.norm import KINDS, StepNorm
 from nkidnn.kernels.norm import rstd as _rstd  # noqa: F401  (block_tail.py가 여기서 가져간다)
+from nkidnn.kernels.split import core_token_range
 
 LN2 = math.log(2.0)
 QU = 128                  # 어텐션 unit 하나의 query 수(O_aug 누산 그룹 하나 = bank 하나)
@@ -218,16 +219,13 @@ def cross_half_fits(D, F, head_dim, n_ctx, batch, tok_block=512, w_ring=4, cores
 
 
 def _cross_blocks(T, tok_block, first_block):
-    """코어마다 토큰을 연속 구간으로 나누고(64 단위) 토큰 블록 목록을 만든다.
+    """코어마다 토큰을 연속 구간으로 나누고(split.core_token_range) 토큰 블록 목록을 만든다.
 
     first_block: None이면 모두 tok_block. 정수면 첫 블록만 그 크기. 튜플이면 앞 블록들이 차례로 그 크기다(예:
     (256, 256): 첫 LN이 짧아 Tensor Engine이 일찍 시작하고, 둘째 블록도 작아 Q(0)만 있는 주기에 LN(1)이 숨는다).
     """
-    n_prog = nl.num_programs()
-    pid = nl.program_id(0)
-    per_core = _cdiv(_cdiv(T, n_prog), 64) * 64
-    t_lo = min(T, pid * per_core)
-    t_hi = min(T, t_lo + per_core)
+    t_lo, n_tok = core_token_range(T, nl.num_programs(), nl.program_id(0))
+    t_hi = t_lo + n_tok
     if first_block is None:
         heads = ()
     elif isinstance(first_block, (tuple, list)):

@@ -48,6 +48,7 @@ import nki.language as nl
 
 from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
 from nkidnn.kernels.norm import KINDS, PhaseNorm
+from nkidnn.kernels.split import core_token_range
 
 P = 128            # partition 수, 행렬곱 수축 타일
 F_MOV = 512        # moving free 한도 = PSUM bank 하나의 fp32 원소 수
@@ -296,12 +297,9 @@ def ffn_half_fm(x_T, scale1p, shift, gate, w1_t, w2_t, b1=None, b2=None,
         f"SBUF per partition: need ~{sbuf_need} B > {budget} B; lower tok_block or w_ring"
         + ("" if out_dtype is None else " (the out_dtype validation variant keeps the production plan: pin_plan)"))
 
-    # 코어마다 토큰을 연속 구간으로 나눈다. 64 단위로 맞춰 moving 타일이 너무 잘게 쪼개지지 않게 한다.
-    n_prog = nl.num_programs()
-    pid = nl.program_id(0)
-    per_core = _cdiv(_cdiv(T, n_prog), 64) * 64
-    t_lo = min(T, pid * per_core)
-    t_hi = min(T, t_lo + per_core)
+    # 코어마다 토큰을 연속 구간으로 나눈다(split.core_token_range: 64 단위, 토큰을 나누는 커널이 모두 같은 경계).
+    t_lo, n_tok = core_token_range(T, nl.num_programs(), nl.program_id(0))
+    t_hi = t_lo + n_tok
     blocks = [(t0, min(tok_block, t_hi - t0)) for t0 in range(t_lo, t_hi, tok_block)]
 
     # ---- 상수와 변조 벡터(샘플별, 특징별 -> partition별 스칼라)
