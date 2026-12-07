@@ -52,16 +52,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("path")
     ap.add_argument("--gdn", default=None, help="이 GDN 경로의 행만(ours|nkilib)")
+    ap.add_argument("--impl", default=None,
+                    help="이 번갈아 재기 이름의 행만(te_time의 impl: ours, nkilib, fused, compiler)")
     a = ap.parse_args()
     d = json.load(open(a.path, encoding="utf-8"))
     for r in d["rows"]:
         if a.gdn and r.get("gdn") != a.gdn:
             continue
+        if a.impl and r.get("impl", r.get("gdn")) != a.impl:
+            continue
         L, best = r["L"], r["best_ms"]
         bd = r["breakdown_ms"]
         tot = sum(bd.values())
         o = (tot - best) / sum(n_calls(k) for k in bd)
-        print(f"== gdn {r.get('gdn')} L {L}: best {best:.1f} ms, util {r['util_best'] * 100:.1f}%"
+        print(f"== {r.get('impl', r.get('gdn'))} (gdn {r.get('gdn')}, proj {r.get('proj_norm', 'compiler')}) L {L}:"
+              f" best {best:.1f} ms, util {r['util_best'] * 100:.1f}%"
               f" (synced sum {tot:.1f} ms, per-call sync cost {o:.3f} ms)")
         rows = []
         for k, v in bd.items():

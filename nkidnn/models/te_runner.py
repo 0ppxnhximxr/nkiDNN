@@ -12,8 +12,11 @@
 층 하나 = 호출 묶음 하나(커널과 컴파일러 경로 함수를 차례로 부른다)
 
     단계                                   부품
-    입력·FFN 앞 RMSNorm(1+w)               컴파일러 경로(torch.compile, 정규화 조각이 아직 없다)
-    투영 GDN [qkv|z|a|b], attn [q|gate|k|v]  우리 gemm_fm(특징 우선 입출력, 행을 128의 배수로 채움)
+    입력 RMSNorm(1+w)                      컴파일러 경로
+    투영 GDN [qkv|z|a|b], attn [q|gate|k|v]  우리 gemm_fm(특징 우선 입출력, 행을 128의 배수로 채움).
+                                             proj_norm="fused"면 정규화와 투영을 attn_front_fm(x_norm="rms", 특징 우선
+                                             v만, 행을 256의 배수로 채움) 하나로(T-T5a, 기본 아님)
+    FFN 앞 RMSNorm(1+w)                    컴파일러 경로(nkilib mlp가 토큰 우선 입력을 받는다)
     conv1d + SiLU, q·k L2 정규화, β, g,     우리 gdn_fused_fm 하나(특징 우선 입출력, 핵심은 fp32 청크 계산, T-T6).
       채운 토큰, GDN 핵심,                   gdn_conv="nkilib"이면 conv1d만 nkilib gdn_conv1d_prefill로.
       gated RMSNorm × silu(z)                gdn="nkilib"이면 예전 경로: nkilib conv1d + 컴파일러 경로 앞 단계(전치
@@ -37,6 +40,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections import OrderedDict
 from typing import Optional, Sequence
 
 import numpy as np
@@ -77,6 +81,30 @@ def gemm_tiles(w: torch.Tensor) -> torch.Tensor:
     if pad:
         w = torch.cat([w, w.new_zeros(pad, d_in)], 0)
     return _bf16(arrange_weight(_i16(w.t().contiguous())))
+
+
+def one_thread(fn):
+    """fn()을 torch 스레드 하나로 부른다(스레드 수는 프로세스 설정이라 이 호출 동안만 1로 둔다).
+
+    T-T5a 측정: 호스트가 붐비면(부하 평균 24~32, vCPU 12) torch의 여러 스레드 CPU 연산(색인, 복사)은 1~32 MiB에서
+    7~19 ms를 스레드끼리 기다렸고, 한 스레드면 0.01~3.7 ms였다(새 메모리를 처음 만지는 시간은 따로다)."""
+    nt = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        return fn()
+    finally:
+        torch.set_num_threads(nt)
+
+
+def front_tiles(w: torch.Tensor) -> torch.Tensor:
+    """입력 투영 weight [d_out, d_in] bf16 -> attn_front_fm v(특징 우선)의 타일 배치(attn_tile_weight).
+    d_out은 256의 배수로 0 채움(attn_front_fm은 출력 타일 수가 짝수여야 한다)."""
+    from nkidnn.kernels.attn_proj import attn_tile_weight
+    d_out, d_in = w.shape
+    pad = (-d_out) % (2 * P)
+    if pad:
+        w = torch.cat([w, w.new_zeros(pad, d_in)], 0)
+    return _bf16(attn_tile_weight(_i16(w.contiguous())))
 
 
 def back_tiles(w: torch.Tensor) -> torch.Tensor:
@@ -195,12 +223,19 @@ class TeRunner:
     gdn: "ours"(gdn_fused_fm) 또는 "nkilib"(예전 경로). 올린 뒤에도 gdn_impl을 바꿔 같은 가중치로 번갈아 잴 수 있다.
     gdn_conv: "fused"(conv1d도 gdn_fused_fm 안에서) 또는 "nkilib"(gdn_conv1d_prefill). gdn="ours"일 때만 뜻이 있다.
     gdn_rstd: gdn_fused_fm의 rsqrt 방식("lnexp": ScalarE ln·exp, "gpsimd": GpSimd rsqrt 1 ULP).
-    gdn_kernel은 부를 커널 객체다(검사가 소스를 고친 변형으로 바꿔 끼운다)."""
+    gdn_kernel은 부를 커널 객체다(검사가 소스를 고친 변형으로 바꿔 끼운다).
+    proj_norm: 층 입력 RMSNorm과 투영. "compiler"(기본: 컴파일러 경로 RMSNorm + gemm_fm), "fused"(attn_front_fm
+    x_norm="rms", T-T5a에서 재 보고 채택하지 않았다: 128토큰에서 느리고 긴 프롬프트 품질 구간이 나빠졌다), "both"(두
+    가중치 배치를 다 올리고 proj_norm_impl로 고른다. 같은 세션 번갈아 재기용, 처음은 compiler).
+    cache_size: 결과 캐시(토큰 열과 버킷 -> last_hidden_state) 최근 몇 개. 0이면 끈다. 캐시는 forward를 기본
+    인자로 부를 때만 쓰고, 키에 경로 선택(gdn, proj_norm 등)과 커널 객체가 들어간다.
+    warm_ids: 적재 때 한 번 계산해 캐시에 고정해 둘 토큰 열들(예: 기본 부정 프롬프트). 밀려나지 않는다."""
 
     def __init__(self, path, device: str = "neuron", buckets: Sequence[int] = DEFAULT_BUCKETS,
                  compile_glue: bool = True, state: Optional[dict] = None, cfg: Optional[qt.Qwen35TextConfig] = None,
                  only_layers: Optional[Sequence[int]] = None, gdn: str = "ours", gdn_conv: str = "fused",
-                 gdn_rstd: str = "lnexp"):
+                 gdn_rstd: str = "lnexp", proj_norm: str = "compiler", cache_size: int = 8,
+                 warm_ids: Optional[Sequence[Sequence[int]]] = None):
         import torch_neuronx  # noqa: F401  (neuron 장치 등록)
         from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
         from nkidnn.kernels.gdn import gdn_consts, gdn_fused_fm
@@ -211,6 +246,8 @@ class TeRunner:
         if gdn not in ("ours", "nkilib") or gdn_conv not in ("fused", "nkilib") or gdn_rstd not in ("lnexp", "gpsimd"):
             raise ValueError(f"bad GDN options: gdn={gdn!r} (ours|nkilib), gdn_conv={gdn_conv!r} (fused|nkilib), "
                              f"gdn_rstd={gdn_rstd!r} (lnexp|gpsimd)")
+        if proj_norm not in ("fused", "compiler", "both"):
+            raise ValueError(f"proj_norm must be fused|compiler|both, got {proj_norm!r}")
         self.cfg = cfg
         self.device = torch.device(device)
         self.buckets = tuple(sorted(buckets))
@@ -219,8 +256,15 @@ class TeRunner:
         self.gdn_conv = gdn_conv
         self.gdn_rstd = gdn_rstd
         self.gdn_kernel = gdn_fused_fm
+        self.proj_norm = proj_norm
+        self.proj_norm_impl = "fused" if proj_norm == "fused" else "compiler"
+        self.cache_size = int(cache_size)
+        self._cache = OrderedDict()
+        self._pinned = {}
+        self.cache_hits = 0
         self._glue = {}
         self.embed_table = state["embed_tokens.weight"]           # 호스트(판정 20)
+        self._embed_bufs = {}                                     # 버킷 -> 호스트 행 버퍼 [T, D]
         dev = self.device
         c = cfg
         if c.lin_k_dim > P or c.lin_v_dim > P:
@@ -229,6 +273,9 @@ class TeRunner:
         self.ones_gate = torch.ones(1, c.hidden, dtype=torch.float32).to(dev)
         self.mask_pack = torch.from_numpy(np.ascontiguousarray(build_mask_pack(), dtype=np.float32)).to(dev)
         self.gdn_consts = torch.from_numpy(gdn_consts()).to(dev)
+        self.zero_row = torch.zeros(1, c.hidden, dtype=torch.float32).to(dev)    # attn_front_fm shift(없음)
+        want_front = proj_norm in ("fused", "both")
+        want_gemm = proj_norm in ("compiler", "both")
         self.layers = []
         nbytes = 0
         for i in range(c.layers):
@@ -238,6 +285,7 @@ class TeRunner:
             p = f"layers.{i}."
             d = {"type": c.layer_types[i],
                  "n1": 1.0 + state[p + "input_layernorm.weight"].float(),
+                 "n1_row": (1.0 + state[p + "input_layernorm.weight"].float()).reshape(1, -1).contiguous(),
                  "n2": 1.0 + state[p + "post_attention_layernorm.weight"].float(),
                  "wg": state[p + "mlp.gate_proj.weight"].t().contiguous(),
                  "wu": state[p + "mlp.up_proj.weight"].t().contiguous(),
@@ -246,7 +294,10 @@ class TeRunner:
                 a = p + "linear_attn."
                 w_in = torch.cat([state[a + "in_proj_qkv.weight"], state[a + "in_proj_z.weight"],
                                   state[a + "in_proj_a.weight"], state[a + "in_proj_b.weight"]], 0)
-                d["w_in"] = gemm_tiles(w_in)
+                if want_gemm:
+                    d["w_in"] = gemm_tiles(w_in)
+                if want_front:
+                    d["w_in_front"] = front_tiles(w_in)
                 d["conv"] = state[a + "conv1d.weight"].reshape(state[a + "conv1d.weight"].shape[0], -1).contiguous()
                 d["a_log"] = state[a + "A_log"].float()
                 d["dt_bias"] = state[a + "dt_bias"].float()
@@ -259,7 +310,10 @@ class TeRunner:
                 a = p + "self_attn."
                 wq, wgate = qt.split_q_gate_rows(state[a + "q_proj.weight"], c.heads, c.head_dim)
                 w_in = torch.cat([wq, wgate, state[a + "k_proj.weight"], state[a + "v_proj.weight"]], 0)
-                d["w_in"] = gemm_tiles(w_in)
+                if want_gemm:
+                    d["w_in"] = gemm_tiles(w_in)
+                if want_front:
+                    d["w_in_front"] = front_tiles(w_in)
                 d["q_scale"] = 1.0 + state[a + "q_norm.weight"].float()
                 d["k_scale"] = 1.0 + state[a + "k_norm.weight"].float()
                 d["w_o"] = back_tiles(state[a + "o_proj.weight"])
@@ -275,6 +329,11 @@ class TeRunner:
         vd = c.lin_v_heads * c.lin_v_dim
         self._gdn_rows = (2 * kd + vd, vd, c.lin_v_heads)        # qkv 행 수, z 행 수, a·b 행 수
         self._attn_rows = (c.heads * c.head_dim, c.kv_heads * c.head_dim)
+        for w_ids in (warm_ids or ()):
+            key = self._cache_key(torch.as_tensor(w_ids).reshape(-1), None)
+            t = self.forward(w_ids, use_cache=False)
+            self._pinned[key] = (t, t._version)
+        self.warm_seconds = time.time() - t0 - self.load_seconds
 
     # ---------------------------------------------------------------- 도우미
 
@@ -297,6 +356,43 @@ class TeRunner:
     def _sync(self):
         torch.neuron.synchronize()
 
+    def _cache_key(self, ids: torch.Tensor, bucket: Optional[int]):
+        T = bucket or bucket_for(ids.shape[0], self.buckets)
+        return (T, tuple(int(t) for t in ids.tolist()), self.gdn_impl, self.gdn_conv, self.gdn_rstd,
+                self.proj_norm_impl, id(self.gdn_kernel))
+
+    def clear_cache(self, pinned: bool = False):
+        self._cache.clear()
+        if pinned:
+            self._pinned.clear()
+
+    def gather_rows(self, ids_p: torch.Tensor) -> torch.Tensor:
+        """임베딩 표에서 토큰 행 [T, D] bf16을 꺼낸다(호스트 색인, 판정 20). 버킷마다 잡아 둔 버퍼에 한 스레드로 쓴다.
+
+        T-T5a 측정(4096토큰, 32 MiB): 새 출력 텐서는 첫 접촉 page fault만 약 15 ms였고, torch의 여러 스레드 색인은
+        호스트가 붐비면(부하 평균 29, vCPU 12) 128토큰에서도 4~19 ms를 기다렸다. 한 스레드로 버퍼에 쓰면 128토큰
+        0.05 ms, 512토큰 0.24 ms, 4096토큰 2.4~3.7 ms다(one_thread). 돌려준 버퍼는 다음 호출이 덮어쓴다. forward는
+        올리기가 끝난 뒤(내려받기에서 기다린다) 돌아오므로 괜찮다."""
+        T = ids_p.shape[0]
+        buf = self._embed_bufs.get(T)
+        if buf is None:
+            buf = self._embed_bufs[T] = torch.empty(T, self.embed_table.shape[1], dtype=self.embed_table.dtype)
+        return one_thread(lambda: torch.index_select(self.embed_table, 0, ids_p, out=buf))
+
+    def _proj(self, lw, src, tm, name):
+        """층 입력 -> 투영 [F, T] bf16. proj_norm_impl "fused"면 src는 잔차 x(fp32)이고 RMSNorm(1+w)까지 한 커널,
+        "compiler"면 src는 이미 정규화한 bf16 xn이다."""
+        if self.proj_norm_impl == "fused":
+            from nkidnn.kernels.attn_proj import attn_front_fm
+
+            def run():
+                out = attn_front_fm(src, lw["n1_row"], self.zero_row, wv_t=lw["w_in_front"], v_layout="feature",
+                                    layout="global", x_norm="rms", eps=self.cfg.eps)
+                return out[0] if isinstance(out, (list, tuple)) else out
+            return tm(f"{name}(attn_front_fm rms)", run)
+        from nkidnn.kernels.gemm import gemm_fm
+        return tm(f"{name}(gemm_fm)", lambda: gemm_fm(src, lw["w_in"], w_layout="tiles"))
+
     # ---------------------------------------------------------------- 층
 
     def _gdn_mixer(self, lw, xn, valid, tm):
@@ -305,7 +401,7 @@ class TeRunner:
         from nkilib.experimental.gdn.gdn_cte import gdn_cte
         c = self.cfg
         nqkv, nz, nab = self._gdn_rows
-        proj = tm("gdn_proj(gemm_fm)", lambda: gemm_fm(xn, lw["w_in"], w_layout="tiles"))
+        proj = self._proj(lw, xn, tm, "gdn_proj")
         z = proj[nqkv:nqkv + nz]
         a = proj[nqkv + nz:nqkv + nz + nab]
         b = proj[nqkv + nz + nab:nqkv + nz + 2 * nab]
@@ -332,7 +428,7 @@ class TeRunner:
         from nkilib.core.attention.attention_cte import attention_cte
         c = self.cfg
         nq, nkv = self._attn_rows
-        proj = tm("attn_proj(gemm_fm)", lambda: gemm_fm(xn, lw["w_in"], w_layout="tiles"))
+        proj = self._proj(lw, xn, tm, "attn_proj")
         q, gate = proj[:nq], proj[nq:2 * nq]
         k, v = proj[2 * nq:2 * nq + nkv], proj[2 * nq + nkv:2 * nq + 2 * nkv]
         cos, sin = self.rope(T)
@@ -356,8 +452,13 @@ class TeRunner:
     @torch.inference_mode()
     def forward(self, ids, bucket: Optional[int] = None, layer_outputs: bool = False, timing: Optional[dict] = None,
                 layers: Optional[int] = None, x_in: Optional[torch.Tensor] = None, start: int = 0,
-                pad_ids=0, neutral_pad: bool = True, capture: Optional[dict] = None):
+                pad_ids=0, neutral_pad: bool = True, capture: Optional[dict] = None, use_cache: bool = True):
         """ids [L] -> last_hidden_state [L, D] bf16(CPU).
+
+        결과 캐시: 나머지 인자가 기본값일 때만 쓴다(use_cache=False면 건너뛴다). 처음 계산한 출력은 그 텐서 자체를
+        캐시에 넣고(복사 없음), 적중하면 저장해 둔 텐서의 복사본을 돌려준다. 돌려받은 텐서를 torch 연산으로 제자리에서
+        고치면 버전 번호로 알아채고 그 항목을 버린다(.numpy() 뷰로 쓰는 것은 알아채지 못한다). 적중한 복사본은
+        새로 계산한 출력과 바이트 단위로 같다.
 
         bucket: 채울 길이(None이면 bucket_for). layer_outputs면 (출력, [임베딩, 층별 잔차] CPU fp32 [n, L, D]).
         timing(dict)을 주면 부품마다 동기화하고 호스트 시간을 더해 넣는다(동기화가 시간을 늘린다).
@@ -373,6 +474,23 @@ class TeRunner:
         T = bucket or bucket_for(L, self.buckets)
         if T < L or T % P:
             raise ValueError(f"bucket {T} for length {L}")
+        plain = (use_cache and not layer_outputs and timing is None and layers is None and x_in is None and start == 0
+                 and isinstance(pad_ids, int) and pad_ids == 0 and neutral_pad and capture is None)
+        key = self._cache_key(ids, bucket) if plain else None
+        if plain:
+            ent = self._pinned.get(key)
+            if ent is None and key in self._cache:
+                self._cache.move_to_end(key)
+                ent = self._cache[key]
+            if ent is not None and ent[0]._version != ent[1]:
+                # 호출자가 돌려받은 텐서를 제자리에서 고쳤다(torch 연산은 버전 번호를 올린다): 버리고 다시 계산한다
+                self._cache.pop(key, None)
+                self._pinned.pop(key, None)
+                ent = None
+            if ent is not None:
+                self.cache_hits += 1
+                with torch.inference_mode(False):            # 보통 텐서로 돌려준다(아래 내려받기와 같게)
+                    return one_thread(ent[0].clone)          # 붐비는 호스트에서 여러 스레드 복사는 7~11 ms를 기다렸다
 
         def tm(name, fn):
             if timing is None:
@@ -404,14 +522,16 @@ class TeRunner:
                 x0 = torch.zeros(T, c.hidden, dtype=torch.float32)
                 x0[:L] = x_in.float()
                 return x0.t().contiguous().to(dev), valid.to(dev)
-            rows = self.embed_table[ids_p].to(dev)                # 호스트 색인(판정 20), bf16 행을 올린다
-            return self.glue("embed")(rows), valid.to(dev)
+            return self.glue("embed")(self.gather_rows(ids_p).to(dev)), valid.to(dev)
         x, valid_d = tm("embed+upload(host)", upload)
         outs = [x.t()[:L].float().cpu()] if layer_outputs else None
         stop = c.layers if layers is None else start + layers
         for i in range(start, stop):
             lw = self.layers[i]
-            xn = tm("norm1(compiler)", lambda: self.glue("rms_fm")(x, lw["n1"], c.eps))
+            if self.proj_norm_impl == "fused":
+                xn = x                                   # RMSNorm은 투영 커널(attn_front_fm) 안에서
+            else:
+                xn = tm("norm1(compiler)", lambda: self.glue("rms_fm")(x, lw["n1"], c.eps))
             if lw["type"] == "linear_attention":
                 y, wk = self._gdn_mixer(lw, xn, valid_d, tm)
             else:
@@ -427,7 +547,21 @@ class TeRunner:
             out = x.t()[:L].float().cpu()
             return (out, torch.stack(outs)) if layer_outputs else out
         y = tm("final_norm(compiler)", lambda: self.glue("final")(x, self.final_scale, c.eps))
-        out = tm("download(host)", lambda: y[:L].cpu())
+
+        def download():
+            # inference_mode 밖에서 내려받아 보통 텐서로 만든다: 버전 번호가 있어야 캐시가 호출자의 제자리 수정을
+            # 알아챈다(inference 텐서는 버전 번호가 없다).
+            ys = y[:L]                                       # 뷰는 inference_mode 안에서 만든다
+            with torch.inference_mode(False):
+                o = ys.cpu()
+                return o.clone() if o.is_inference() else o    # 장치가 CPU면 .cpu()가 복사하지 않는다
+        out = tm("download(host)", download)
+        if plain and self.cache_size > 0 and key not in self._pinned:
+            # 복사하지 않고 돌려줄 텐서 자체를 넣는다(4096토큰 32 MiB 복사는 새 메모리의 첫 접촉만 약 15 ms).
+            # 호출자가 그것을 torch 연산으로 제자리에서 고치면 버전 번호로 알아채고 버린다.
+            self._cache[key] = (out, out._version)
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
         return (out, torch.stack(outs)) if layer_outputs else out
 
     __call__ = forward

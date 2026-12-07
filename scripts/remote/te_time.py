@@ -5,6 +5,8 @@
     (확정 수치는 --perf 잠금 안에서: corerun.sh --perf 2 ...)
 
 --gdn both: 같은 실행기(같은 올린 가중치)에서 GDN 경로를 바꿔 가며(ours, nkilib, ours, nkilib, ...) 잰다.
+--proj both: 같은 실행기에서 층 입력 RMSNorm + 투영 경로를 바꿔 가며(fused, compiler, ...) 잰다(GDN은 --gdn 값).
+결과 캐시는 끈다(같은 토큰 열을 되풀이해 재므로).
 
 버킷마다(입력은 p4096의 앞 L토큰, L = 버킷 길이):
 - 첫 호출 시간(컴파일 포함, 캐시가 차 있으면 적재만),
@@ -80,22 +82,30 @@ def main():
     p.add_argument("--src-id", default="p4096")
     p.add_argument("--tag", default="")
     p.add_argument("--gdn", default="ours", choices=("ours", "nkilib", "both"))
-    p.add_argument("--rounds", type=int, default=2, help="--gdn both: 번갈아 재는 횟수")
+    p.add_argument("--proj", default="compiler", choices=("fused", "compiler", "both"))
+    p.add_argument("--rounds", type=int, default=2, help="both: 번갈아 재는 횟수")
     args = p.parse_args()
-    impls = ["ours", "nkilib"] if args.gdn == "both" else [args.gdn]
+    if args.gdn == "both" and args.proj == "both":
+        raise SystemExit("--gdn both and --proj both cannot be combined")
+    if args.proj == "both":
+        impls = [("proj_norm_impl", "fused"), ("proj_norm_impl", "compiler")]
+    elif args.gdn == "both":
+        impls = [("gdn_impl", "ours"), ("gdn_impl", "nkilib")]
+    else:
+        impls = [("gdn_impl", args.gdn)]
     buckets = [int(b) for b in args.buckets.split(",")]
     prompts = {r["id"]: r for r in json.loads((OUT / "prompts.json").read_text())["prompts"]}
     src = prompts[args.src_id]["ids"]
     t0 = time.time()
     cfg, state = qt.load_weights(MODEL / "text_encoder", torch.bfloat16)
     runner = tr.TeRunner(MODEL / "text_encoder", cfg=cfg, state=state, buckets=tuple(sorted(set(buckets))),
-                         gdn=impls[0])
+                         gdn="ours" if args.gdn == "both" else args.gdn, proj_norm=args.proj, cache_size=0)
     log(f"load {time.time() - t0:.1f}s (runner {runner.load_seconds:.1f}s), device weights "
         f"{runner.device_weight_bytes / 2 ** 30:.2f} GiB")
     res = {"env": {"visible_cores": os.environ.get("NEURON_RT_VISIBLE_CORES"),
                    "perf_lock": os.environ.get("NKIDNN_PERF_LOCK", ""), "time_utc":
                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "load_seconds": round(time.time() - t0, 1),
-                   "gdn": args.gdn},
+                   "gdn": args.gdn, "proj": args.proj},
            "rows": []}
     for b in buckets:
         ids = src[:b]
@@ -103,21 +113,21 @@ def main():
         hw0 = hw()
         first, times = {}, {m: [] for m in impls}
         for m in impls:
-            runner.gdn_impl = m
+            setattr(runner, *m)
             t1 = time.time()
             runner.forward(ids, bucket=b)
             first[m] = time.time() - t1
         for _ in range(args.rounds if len(impls) > 1 else 1):
             for m in impls:
-                runner.gdn_impl = m
+                setattr(runner, *m)
                 for _ in range(args.reps):
                     t1 = time.perf_counter()
                     runner.forward(ids, bucket=b)
                     times[m].append(time.perf_counter() - t1)
         hw1 = hw()
         for m in impls:
-            runner.gdn_impl = m
-            row_for(res, runner, m, ids, b, L, first[m], times[m], hw0, hw1)
+            setattr(runner, *m)
+            row_for(res, runner, m[1], ids, b, L, first[m], times[m], hw0, hw1)
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / f"time{args.tag}.json"
     path.write_text(json.dumps(res, indent=1))
@@ -132,7 +142,8 @@ def row_for(res, runner, impl, ids, b, L, first, times, hw0, hw1):
     synced = time.perf_counter() - t1
     best = min(times)
     f = flops(L)
-    row = {"L": L, "bucket": b, "gdn": impl, "first_call_s": round(first, 2),
+    row = {"L": L, "bucket": b, "impl": impl, "gdn": runner.gdn_impl, "proj_norm": runner.proj_norm_impl,
+           "first_call_s": round(first, 2),
            "times_ms": [round(t * 1e3, 2) for t in times],
            "best_ms": round(best * 1e3, 2), "mean_ms": round(sum(times) / len(times) * 1e3, 2),
            "gflop": round(f / 1e9, 1), "util_best": f / best / PEAK, "weight_floor_ms": round(WEIGHT_FLOOR_S * 1e3, 1),

@@ -14,7 +14,8 @@
            0.1 × C16의 C32 대비 오차. 채운 토큰 출력이 유한한지도 본다.
   wrong    일부러 틀린 실행기(RoPE 방향 반대, attention causal 끔, conv 탭 역순, q·gate 뒤바꿈, 그리고 GDN 경로에
            맞춘 변형: --gdn ours면 커널 소스 변형(청크 사이 상태 감쇠 누락, causal 마스크 열기, head 공유 방향,
-           β = 1), --gdn nkilib이면 β = 1)가 full 판정에서 걸러지는지.
+           β = 1), --gdn nkilib이면 β = 1. --proj-norm fused면 투영 앞 RMSNorm에 (1+w) 대신 w)가 full 판정에서
+           걸러지는지.
 모든 명령은 --gdn ours|nkilib(기본 ours, T-T6)로 GDN 경로를 고른다.
 
 입력(TE_OUT, 기본 ~/nkidnn/out/te): prompts.json(T-T1), c32/(C32), c32_layers/, c16cpu_layers/(CPU BF16 층별),
@@ -112,7 +113,7 @@ def env(runner=None) -> dict:
     if runner is not None:
         d.update(device_weight_gib=runner.device_weight_bytes / 2 ** 30, load_seconds=round(runner.load_seconds, 1),
                  buckets=list(runner.buckets), gdn=runner.gdn_impl, gdn_conv=runner.gdn_conv,
-                 gdn_rstd=runner.gdn_rstd)
+                 gdn_rstd=runner.gdn_rstd, proj_norm=runner.proj_norm_impl)
         try:
             from nkidnn.kernels import gdn as gk
             d["gdn_kernel_sha256"] = h(gk.__file__)
@@ -121,12 +122,14 @@ def env(runner=None) -> dict:
     return d
 
 
-GDN_OPTS = {}      # main()이 --gdn-conv, --gdn-rstd를 넣는다
+GDN_OPTS = {}      # main()이 --gdn-conv, --gdn-rstd, --proj-norm을 넣는다
 
 
 def make_runner(only_layers=None, buckets=tr.DEFAULT_BUCKETS, gdn="ours"):
+    """검사용 실행기. 결과 캐시는 끈다(틀린 변형이 가중치를 제자리에서 바꾸므로 캐시가 예전 출력을 돌려줄 수 있다)."""
     cfg, state = qt.load_weights(TE_DIR, torch.bfloat16)
-    r = tr.TeRunner(TE_DIR, cfg=cfg, state=state, only_layers=only_layers, buckets=buckets, gdn=gdn, **GDN_OPTS)
+    r = tr.TeRunner(TE_DIR, cfg=cfg, state=state, only_layers=only_layers, buckets=buckets, gdn=gdn, cache_size=0,
+                    **GDN_OPTS)
     log(f"runner loaded in {r.load_seconds:.1f}s, device weights {r.device_weight_bytes / 2 ** 30:.2f} GiB, gdn {gdn}"
         f" {GDN_OPTS}")
     return r, cfg, state
@@ -303,7 +306,7 @@ def cmd_bucket(args):
 TOKEN_AXIS = {
     "norm1(compiler)": 1, "gdn_proj(gemm_fm)": 1, "gdn_conv1d(nkilib)": 2, "gdn_prep(compiler)": (2, 2, 2, 2, 2),
     "gdn_core(nkilib gdn_cte)": 2, "gdn_post(compiler)": 1, "gdn(ours gdn_fused_fm)": 1, "gdn(ours gdn_fused_fm, conv fused)": 1,
-    "attn_proj(gemm_fm)": 1,
+    "attn_proj(gemm_fm)": 1, "gdn_proj(attn_front_fm rms)": 1, "attn_proj(attn_front_fm rms)": 1,
     "attn_prep(compiler)": (2, 2, 1), "attention(nkilib attention_cte)": 2, "attn_post(compiler)": 1,
     "out_proj+residual(attn_back_fm)": 1, "norm2+transpose(compiler)": 1, "ffn(nkilib mlp)": 1,
     "ffn_residual+transpose(compiler)": 1,
@@ -428,8 +431,23 @@ def cmd_wrong(args):
     def undo_conv():
         m_conv_reversed()
 
+    saved_n1 = [lw["n1_row"] if lw is not None else None for lw in runner.layers]
+
+    def m_proj_norm_w_not_1p():
+        """투영 앞 RMSNorm에 (1 + w) 대신 w를 넘긴다(0 중심 가중치를 그대로 쓰는 실수)."""
+        for lw in runner.layers:
+            if lw is not None:
+                lw["n1_row"] = lw["n1_row"] - 1.0
+
+    def undo_n1():
+        for lw, v in zip(runner.layers, saved_n1):
+            if lw is not None:
+                lw["n1_row"] = v
+
     mutants = [("rope_direction", m_rope_direction, None), ("attention_causal_off", m_causal_off, None),
                ("attn_gate_uses_attention_output", m_gate_is_q, None), ("conv_taps_reversed", m_conv_reversed, undo_conv)]
+    if runner.proj_norm_impl == "fused":
+        mutants.append(("proj_rmsnorm_w_instead_of_1p_w", m_proj_norm_w_not_1p, undo_n1))
     if args.gdn == "nkilib":
         mutants.insert(2, ("gdn_beta_one", m_beta_one, None))
     else:
@@ -500,8 +518,11 @@ def main():
                        help="GDN 경로: ours(gdn_fused_fm) 또는 nkilib(예전 경로)")
         a.add_argument("--gdn-conv", default="fused", choices=("fused", "nkilib"))
         a.add_argument("--gdn-rstd", default="lnexp", choices=("lnexp", "gpsimd"))
+        a.add_argument("--proj-norm", default="compiler", choices=("fused", "compiler"),
+                       help="층 입력 RMSNorm과 투영: compiler(기본, 컴파일러 RMSNorm + gemm_fm) "
+                            "또는 fused(attn_front_fm x_norm=rms)")
     args = p.parse_args()
-    GDN_OPTS.update(gdn_conv=args.gdn_conv, gdn_rstd=args.gdn_rstd)
+    GDN_OPTS.update(gdn_conv=args.gdn_conv, gdn_rstd=args.gdn_rstd, proj_norm=args.proj_norm)
     OUT.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     log(f"== te_check {args.cmd}")
