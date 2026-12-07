@@ -110,7 +110,12 @@ def official():
         spec = importlib.util.spec_from_file_location("pipeline_moss_image", path)
         mod = importlib.util.module_from_spec(spec)
         sys.modules["pipeline_moss_image"] = mod
-        spec.loader.exec_module(mod)
+        keep = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True  # 모델 폴더에 __pycache__를 만들지 않는다
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = keep
         mod.__nkidnn_sha256__ = file_sha256(path)
         _OFFICIAL = mod
     return _OFFICIAL
@@ -192,14 +197,19 @@ def file_sha256(path) -> str:
     return h.hexdigest()
 
 
-def save_cond(path, embeds: torch.Tensor, mask: torch.Tensor, prompt: str) -> dict:
-    """텍스트 조건 하나(배치 1). embeds [1, L, 4096](텍스트 인코더 출력 dtype), mask [1, L] bool."""
+def save_cond(path, embeds: torch.Tensor, mask: torch.Tensor, prompt: str, **extra) -> dict:
+    """텍스트 조건 하나(배치 1). embeds [1, L, 4096](텍스트 인코더 출력 dtype), mask [1, L] bool.
+
+    파일은 dict: embeds, mask, prompt, L, content_sha256(embeds·mask 바이트의 SHA-256) + extra
+    (token_sha256, kind 등). 읽을 때 load_cond가 content_sha256을 다시 확인한다."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     rec = {"embeds": embeds.detach().cpu(), "mask": mask.detach().cpu(), "prompt": prompt,
            "L": int(mask.sum()), "content_sha256": tensor_sha256(embeds, mask)}
+    rec.update(extra)
     torch.save(rec, path)
     rec_info = {k: rec[k] for k in ("L", "content_sha256")}
+    rec_info.update({k: v for k, v in extra.items() if isinstance(v, (str, int, float))})
     rec_info.update(path=str(path), file_sha256=file_sha256(path), dtype=str(embeds.dtype),
                     shape=list(embeds.shape))
     return rec_info
@@ -280,6 +290,9 @@ def decode_to_pil(vae, latents: torch.Tensor):
     BN 통계로 역정규화 -> 2x2 이웃을 채널에서 공간으로 펼침 -> VAE 복호 -> [-1, 1]로 자르기 -> 후처리.
     """
     from diffusers.image_processor import VaeImageProcessor
+    # 합성곱 알고리즘 선택이 실행마다(남은 메모리에 따라) 달라지면 PNG가 1 LSB씩 달라진다. 고정한다.
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
     z = latents.to(device=vae.device, dtype=vae.dtype)
     bn = vae.bn
     eps = vae.config.batch_norm_eps
@@ -290,6 +303,74 @@ def decode_to_pil(vae, latents: torch.Tensor):
     z = z.reshape(b, c // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 4, 2 * h, 2 * w)
     img = vae.decode(z, return_dict=False)[0].clamp(-1, 1)
     return VaeImageProcessor(vae_scale_factor=16).postprocess(img, output_type="pil")[0]
+
+
+# --------------------------------------------------------------------------- FP32 DiT 메모리
+
+
+class BlockOffload:
+    """고른 블록의 가중치를 CPU(고정 메모리)에 두고, 그 블록을 부르기 직전에 GPU로 올렸다가 끝나면 놓는다.
+
+    계산 장치와 값은 그대로라 결과가 바뀌지 않는다(GPU 메모리만 준다). 나머지 모듈은 GPU로 옮긴다.
+    """
+
+    def __init__(self, model, indices, device="cuda"):
+        self.hooks = []
+        self.indices = sorted(indices)
+        off = set(self.indices)
+        for i, layer in enumerate(model.layers):
+            if i in off:
+                pairs = []
+                for p in layer.parameters():
+                    p.data = p.data.cpu().pin_memory()
+                    pairs.append((p, p.data))
+
+                def pre(mod, args, pairs=pairs):
+                    for p, cpu in pairs:
+                        p.data = cpu.to(device, non_blocking=True)
+
+                def post(mod, args, out, pairs=pairs):
+                    for p, cpu in pairs:
+                        p.data = cpu
+
+                self.hooks.append(layer.register_forward_pre_hook(pre))
+                self.hooks.append(layer.register_forward_hook(post))
+            else:
+                layer.to(device)
+        for name, child in model.named_children():
+            if name != "layers":
+                child.to(device)  # _RoPE의 _apply가 주파수를 다시 만든다(공식 .to()와 같다)
+
+    def remove(self):
+        for h in self.hooks:
+            h.remove()
+
+
+def fp32_offload_blocks(height: int, width: int) -> int:
+    """A10(22 GiB)에서 FP32 DiT 통과가 들어가게 CPU에 둘 블록 수(R-T1 memory 단계의 측정, L=4096까지).
+
+    1024²: 0(L=4096에서 최대 20.8 GiB), 1456²: 4(L=4096에서 20.5 GiB), 2048²: 8(L=4096에서 20.6 GiB).
+    """
+    n = height * width
+    if n <= 1024 * 1024:
+        return 0
+    if n <= 1456 * 1456:
+        return 4
+    if n <= 2048 * 2048:
+        return 8
+    raise ValueError(f"no measured offload policy for {height}x{width}")
+
+
+def load_official_fp32_for(height: int, width: int):
+    """해상도에 맞춰 일부 블록을 CPU에 둔 FP32 공식 트랜스포머. (model, offload)."""
+    n_off = fp32_offload_blocks(height, width)
+    if n_off == 0:
+        return load_official_transformer(torch.float32), None
+    model = load_official_transformer(torch.float32, device=None)
+    nl = len(model.layers)
+    off = BlockOffload(model, list(range(nl - n_off, nl)))
+    log(f"FP32 DiT with blocks {off.indices} offloaded to CPU")
+    return model, off
 
 
 # --------------------------------------------------------------------------- 지표
