@@ -1,0 +1,246 @@
+"""계획기: 블록 명세 + shape + 측정 자료 -> 블록 일정(BlockSchedule). 스펙 6.3.
+
+일정은 구간(Segment)의 열이다. 구간 하나는 생성기 호출 하나(kind="kernel", 부분 명세와 BlockPlan)이거나 컴파일러
+경로로 도는 절반 하나(kind="compiler", 이유)다. 대부분의 블록은 구간 하나(블록 하나 = 커널 하나)다.
+
+규칙(위에서부터 적용한다):
+
+1. 절반마다 명세가 허용하는 커널을 고른다.
+   - 셀프 어텐션: attention2_fm. 상수(score_max)가 창(WINDOW) 안이면 빠른 경로, 넘거나 None이면 일반 경로.
+   - 크로스 어텐션: 명세가 fused면 융합 커널(cross_half_fm). 프롬프트 K/V가 SBUF에 들어가지 않으면(cross_half_fits)
+     세 커널(앞단 q만 -> attention2_fm -> 뒷단)로 바꾼다. 이것은 커널 경로라 폴백이 아니다(기록만 한다).
+   - FFN: plain이면 ffn_half_fm. gate형은 ffn_glu_fm(아직 없다).
+2. 단계마다 일정 인자를 SBUF 계획 함수로 걸러 고른다. 커널의 기본값·자동 계획이 들어가면 인자를 주지 않는다(Anima는
+   지금 KernelDiT와 같은 선택이어야 한다). 들어가지 않으면 계획 함수가 고르는 값을 인자로 준다(attn_back_fm의
+   tok_block). 측정 자료(measured.STAGE_PARAMS)에 값이 있으면 그것을 쓴다. attention2_fm은 호스트 미리 보기가 없어
+   길이별로 추적해 둔 표(measured.ATTENTION2_SBUF: 경로와 key 길이 -> 들어가는 인자)로 고른다.
+3. 들어가는 후보가 없거나 커널이 없는 명세 값이면 그 절반은 컴파일러 경로(기준 구현의 절반을 torch.compile)로
+   돌리고 이유를 기록한다(폴백). CPU로 넘기지 않는다. 그 블록은 구간 여럿으로 나뉜다.
+4. 한 커널로 컴파일되지 않는 것으로 알려진 구성(measured.KNOWN_SINGLE_KERNEL_FAILURES)은 블록을 생성기 호출 여럿으로
+   나눈다(폴백, 이유 기록).
+5. 장벽: 기본은 나누는 축이 바뀌는 경계에만("split"). "all"이면 모든 단계 경계(block.py와 같다).
+
+Anima·MOSS 1024²에서 폴백(규칙 3, 4)이 생기면 실패다(판정 12). 호출 쪽이 schedule.fallbacks를 보고 판정한다.
+"""
+
+import dataclasses
+
+from nkidnn.kernels.attn_proj import (BACK_TOK_BLOCKS, X32_BACK_W_RING, X32_FRONT, attn_back_plan,
+                                      attn_back_sbuf_bytes, attn_front_plan)
+from nkidnn.kernels.block_gen import (MAX_HALVES, _unsupported, check_plan, half_stages, simple_plan,
+                                      split_changes)
+from nkidnn.kernels.budget import SBUF_BYTES_TRN2
+from nkidnn.kernels.cross_half import cross_half_fits
+from nkidnn.kernels.ffn import X32_W_RING, ffn_plan
+from nkidnn.spec import measured as _measured
+from nkidnn.spec.blockspec import AttnHalf, BlockSpec, FfnHalf
+
+WINDOW = 59.0                    # attention 빠른 경로 창(attention.choose_score_max와 같다)
+SELF_KERNEL = "attention2_fm"    # 생성기의 셀프 어텐션 커널
+BACK_DEFAULT_TOK_BLOCK = 1024    # attn_back_fm 기본값
+BACK_FIRST_BLOCK = 512
+
+
+@dataclasses.dataclass(frozen=True)
+class PlanInput:
+    """블록 호출 하나의 shape. tokens: 샘플당 토큰 수(버킷 포함), batch: 샘플 수, lnc: 논리 코어의 물리 코어 수,
+    n_ctx: 크로스 어텐션 context 길이(크로스 절반이 없으면 0), mask_tail: 키 마스크 꼬리 길이."""
+
+    tokens: int
+    batch: int
+    lnc: int = 2
+    n_ctx: int = 0
+    mask_tail: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class Segment:
+    kind: str                    # "kernel" | "compiler"
+    halves: tuple                # 원래 명세의 절반 번호
+    spec: object = None          # kernel: 부분 명세(BlockSpec). halves 순서대로
+    plan: object = None          # kernel: BlockPlan
+    reason: str = ""             # compiler: 이유
+
+
+@dataclasses.dataclass(frozen=True)
+class BlockSchedule:
+    segments: tuple
+    fallbacks: tuple             # ((종류, 절반 번호들, 이유), ...). 종류: "compiler" | "split"
+    notes: tuple                 # 폴백이 아닌 기록(크로스 세 커널 등)
+
+    @property
+    def single_kernel(self):
+        return len(self.segments) == 1 and self.segments[0].kind == "kernel"
+
+    def describe(self):
+        segs = []
+        for s in self.segments:
+            if s.kind == "kernel":
+                st = [(st.kernel, dict(st.params)) for st in s.plan.stages]
+                segs.append({"kernel": list(s.halves), "stages": st, "barriers": list(s.plan.barriers)})
+            else:
+                segs.append({"compiler": list(s.halves), "reason": s.reason})
+        return {"segments": segs, "fallbacks": [list(f) for f in self.fallbacks], "notes": list(self.notes)}
+
+
+# ---------------------------------------------------------------- 단계별 SBUF 미리 보기
+
+def _x_bytes(spec):
+    return 4 if spec.residual == "fp32" else 2
+
+
+def _front_fits(spec, h, budget):
+    """attn_front_fm의 자동 계획(커널이 tok_block="auto"로 부르는 것과 같은 인자)이 들어가는가."""
+    xb = _x_bytes(spec)
+    F = h.heads * h.head_dim
+    self_qkv = h.kind == "self"
+    rope = self_qkv and h.rope == "split_half"
+    pref = X32_FRONT["tok_block"] if xb == 4 else 512
+    w_ring = X32_FRONT["w_ring"] if xb == 4 else 4
+    tb, _, keep, need = attn_front_plan(spec.dim, F, rope, self_qkv, xb, None, None, w_ring, True, budget, pref,
+                                        h.norm)
+    return need <= budget, f"attn_front_fm tok_block {tb} keep_d {keep}: {need} B"
+
+
+def _back_params(spec, h, inp, budget):
+    """attn_back_fm: 기본 tok_block(1024)이 들어가면 인자 없음, 아니면 계획 함수가 고른 tok_block. 안 되면 None."""
+    xb = _x_bytes(spec)
+    F = h.heads * h.head_dim
+    w_ring = X32_BACK_W_RING if xb == 4 else 4
+    need = attn_back_sbuf_bytes(spec.dim, F, inp.batch, max(BACK_DEFAULT_TOK_BLOCK, BACK_FIRST_BLOCK), w_ring, xb, xb)
+    if need <= budget:
+        return {}, f"attn_back_fm default tok_block {BACK_DEFAULT_TOK_BLOCK}: {need} B"
+    tb, need = attn_back_plan(spec.dim, F, inp.batch, None, BACK_FIRST_BLOCK, w_ring, xb, xb, budget)
+    if need <= budget:
+        return {"tok_block": tb}, f"attn_back_fm tok_block {tb}: {need} B"
+    return None, f"attn_back_fm: smallest tok_block {BACK_TOK_BLOCKS[-1]} needs {need} B > {budget} B"
+
+
+def _attention2_params(path, key_len, table):
+    """attention2_fm의 SBUF 인자(측정 표 measured.ATTENTION2_SBUF). -> (인자 dict, 기록할 말 또는 None)."""
+    rows = [(kw, n) for p, kw, n in table.ATTENTION2_SBUF if p == path]
+    for kw, n in rows:
+        if key_len <= n:
+            return dict(kw), (f"attention2_fm {path} path, key length {key_len}: {kw} (SBUF table)" if kw else None)
+    kw = dict(rows[-1][0]) if rows else {}
+    return kw, (f"attention2_fm {path} path, key length {key_len} is longer than the SBUF table "
+                f"({rows[-1][1] if rows else 0}); using {kw}, unverified")
+
+
+def _ffn_fits(spec, h, inp, budget):
+    xb = _x_bytes(spec)
+    w_ring = X32_W_RING if xb == 4 else 4
+    tb, _, keep, need = ffn_plan(spec.dim, h.hidden, inp.batch, None, None, w_ring, budget, xb, True, xb)
+    return need <= budget, f"ffn_half_fm tok_block {tb} keep_d {keep}: {need} B"
+
+
+# ---------------------------------------------------------------- 계획
+
+def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="split", budget=SBUF_BYTES_TRN2,
+               table=_measured):
+    """블록 하나의 일정. self_score_max / cross_score_max: 이 블록의 셀프 / 비융합 크로스 어텐션 상수(None이면 일반
+    경로). 같은 블록 안에 셀프 절반이 여럿이면 같은 상수를 쓴다."""
+    if type(spec) is not BlockSpec:
+        raise TypeError("spec must be BlockSpec")
+    if len(spec.halves) > MAX_HALVES:
+        raise ValueError(f"the generator has slots for {MAX_HALVES} halves")
+    notes, fallbacks = [], []
+    halves = list(spec.halves)
+    compiler = {}                # 절반 번호 -> 이유
+    params = {}                  # 절반 번호 -> {커널: {인자: 값}}
+
+    def const(c, what):
+        if c is not None and float(c) > WINDOW:
+            notes.append(f"{what}: score_max {float(c):.3f} > window {WINDOW} -> general path")
+            return None
+        return c
+
+    s_max = const(self_score_max, "self attention")
+    c_max = const(cross_score_max, "cross attention")
+
+    for i, h in enumerate(halves):
+        why = _unsupported(h)
+        if why is not None:
+            compiler[i] = f"no kernel yet: {why}"
+            continue
+        if type(h) is AttnHalf:
+            if h.kind == "cross" and h.fused:
+                F = h.heads * h.head_dim
+                if not cross_half_fits(spec.dim, F, h.head_dim, inp.n_ctx, inp.batch, cores=inp.lnc,
+                                       x_bytes=_x_bytes(spec)):
+                    h = dataclasses.replace(h, fused=False)
+                    halves[i] = h
+                    notes.append(f"half {i}: cross_half_fm does not fit (context {inp.n_ctx}, batch {inp.batch}) "
+                                 "-> attn_front_fm(q) + attention2_fm + attn_back_fm")
+            if h.kind == "cross" and h.fused:
+                continue                 # 융합 커널은 자기 계획 함수로 자동(cross_half_fits가 본 것과 같다)
+            ok, msg = _front_fits(spec, h, budget)
+            if not ok:
+                compiler[i] = f"SBUF: {msg} > {budget} B"
+                continue
+            bp, msg = _back_params(spec, h, inp, budget)
+            if bp is None:
+                compiler[i] = f"SBUF: {msg}"
+                continue
+            if bp:
+                params.setdefault(i, {})["attn_back_fm"] = bp
+                notes.append(f"half {i}: {msg}")
+        elif type(h) is FfnHalf:
+            ok, msg = _ffn_fits(spec, h, inp, budget)
+            if not ok:
+                compiler[i] = f"SBUF: {msg} > {budget} B"
+    # 측정으로 고른 일정 인자(table.STAGE_PARAMS)는 지금 비어 있다. 생기면 여기서 조건을 보고 params에 넣는다.
+
+    # 커널로 도는 절반의 묶음: 컴파일러 절반에서 끊고, 알려진 한-커널 실패면 그 표의 묶음으로 더 나눈다
+    groups, cur = [], []
+    for i in range(len(halves)):
+        if i in compiler:
+            if cur:
+                groups.append(tuple(cur))
+                cur = []
+            groups.append(("compiler", i))
+        else:
+            cur.append(i)
+    if cur:
+        groups.append(tuple(cur))
+    eff = dataclasses.replace(spec, halves=tuple(halves))
+    for entry in table.KNOWN_SINGLE_KERNEL_FAILURES:
+        if not compiler and entry["match"](eff, inp, SELF_KERNEL):
+            groups = list(entry["split"](eff))
+            fallbacks.append(("split", tuple(tuple(g) for g in groups),
+                              f"known single-kernel compile failure '{entry['name']}': {entry['error']}"))
+            break
+    for i, why in sorted(compiler.items()):
+        fallbacks.append(("compiler", (i,), why))
+
+    segments = []
+    for g in groups:
+        if g and g[0] == "compiler":
+            segments.append(Segment(kind="compiler", halves=(g[1],), reason=compiler[g[1]]))
+            continue
+        sub = dataclasses.replace(eff, halves=tuple(halves[i] for i in g))
+        sm = {}
+        pr = {}
+        for j, i in enumerate(g):
+            h = halves[i]
+            if type(h) is AttnHalf and "attention2_fm" in half_stages(h):
+                c = s_max if h.kind == "self" else c_max
+                if c is not None:
+                    sm[j] = c
+                tk = inp.tokens if h.kind == "self" else inp.n_ctx
+                kw, note = _attention2_params("fast" if c is not None else "general", tk, table)
+                if kw:
+                    pr[(j, "attention2_fm")] = kw
+                if note:
+                    notes.append(f"half {i}: {note}")
+            for kname, kw in params.get(i, {}).items():
+                pr[(j, kname)] = kw
+        plan = simple_plan(sub, score_max=sm, barriers=barriers, params=pr, mask_tail=inp.mask_tail)
+        check_plan(sub, plan)
+        segments.append(Segment(kind="kernel", halves=tuple(g), spec=sub, plan=plan))
+    return BlockSchedule(segments=tuple(segments), fallbacks=tuple(fallbacks), notes=tuple(notes))
+
+
+def required_barriers(plan):
+    """계획에서 꼭 있어야 하는 장벽(나누는 축이 바뀌는 경계)."""
+    return split_changes([s.kernel for s in plan.stages])

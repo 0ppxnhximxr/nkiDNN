@@ -1,0 +1,252 @@
+"""L-T3 검증: 계획기(nkidnn/spec/planner.py). WSL 시뮬레이터 환경(nki, numpy)이나 인스턴스에서 돈다.
+
+    rules   계획 규칙 시험(호스트, 빠름): Anima 1024² 배치 1은 커널 하나(폴백 없음, 일정 인자 없음, 장벽 0·1),
+            bf16 배치 2와 고르게 안 나뉘는 토큰 수는 알려진 실패 표로 나뉨(폴백 기록), fp32는 나뉘지 않음, 긴 context는
+            크로스 세 커널(폴백 아님), 안 들어가는 shape는 assert가 아니라 컴파일러 경로와 이유, barriers="all",
+            KernelDiT의 선택 규칙(cross_half_fits, 셀프 상수)과 같은지. MOSS 결합·텍스트 블록의 일정과 폴백 이유.
+    trace   MOSS 폭(D 3072, head 24)의 단계 커널을 추적해(compile to BIR, 실행 없음) SBUF assert가 없는지 본다:
+            해상도 {1024², 1456², 2048²} x 텍스트 버킷 {128, 512, 4096}. 단계 인자는 계획기가 그 길이에 고른 것이다.
+            attention2_fm은 head를 줄여(SBUF는 head 수와 무관) 빠른·일반 경로 둘 다. gate형 FFN 커널은 아직 없어 빠진다.
+
+  wsl.exe -d Ubuntu -- bash -lc "cd /mnt/d/Claude_Project/nkiDNN-wt/link && NKIDNN_SRC=. NEURON_LOGICAL_NC_CONFIG=2 \\
+      bash scripts/sim.sh scripts/remote/spec_plan_check.py rules"
+종료 코드 0이면 통과.
+"""
+
+import argparse
+import dataclasses
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+SRC = os.path.abspath(os.path.expanduser(os.environ.get("NKIDNN_SRC", "~/nkidnn/src")))
+sys.path.insert(0, SRC)
+
+from nkidnn.kernels.cross_half import cross_half_fits  # noqa: E402
+from nkidnn.models.specs.anima import ANIMA_NUM_BLOCKS, anima_block  # noqa: E402
+from nkidnn.spec import AttnHalf, BlockSpec, FfnHalf  # noqa: E402
+from nkidnn.spec.planner import PlanInput, plan_block  # noqa: E402
+
+MOSS_HW = {"1024": 4096, "1456": 8281, "2048": 16384}
+BUCKETS = (128, 512, 4096)
+
+
+def moss_specs():
+    joint = BlockSpec(dim=3072, residual="fp32", halves=(
+        AttnHalf(kind="self", heads=24, kv_heads=24, head_dim=128, norm="rms", norm_eps=1e-6, qk_norm="rms",
+                 qk_norm_eps=1e-6, rope="split_half", qkv_bias=False, out_bias=False, key_mask=True,
+                 softmax_scale=None, fused=False),
+        FfnHalf(norm="rms", norm_eps=1e-6, hidden=8192, kind="glu", act="situ", act_params=(4.0, 25.0), bias=False),
+    ))
+    text = dataclasses.replace(joint, halves=(
+        dataclasses.replace(joint.halves[0], qkv_bias=True, out_bias=True),
+        dataclasses.replace(joint.halves[1], bias=True)))
+    return joint, text
+
+
+class Checks:
+    def __init__(self):
+        self.items = []
+
+    def __call__(self, name, ok, detail=""):
+        self.items.append({"name": name, "ok": bool(ok), "detail": detail})
+        print(("PASS " if ok else "FAIL ") + name + (f"  {detail}" if detail else ""), flush=True)
+
+    @property
+    def failed(self):
+        return [c["name"] for c in self.items if not c["ok"]]
+
+
+def kerneldit_choice(spec, inp, c_self):
+    """지금 KernelDiT(chain=block, fused_cross=True, attention=a2)가 블록 하나에 고르는 것(runner.py _blocks와 같은 규칙):
+    크로스 융합 여부 = cross_half_fits(D, F, dh, n_ctx, B, cores=lnc, x_bytes), 셀프 상수 = 블록 상수(창은 상수
+    계산에서 이미 걸렀다), 일정 인자 없음(커널 기본값)."""
+    h = spec.halves[1]
+    F = h.heads * h.head_dim
+    xb = 4 if spec.residual == "fp32" else 2
+    fused = cross_half_fits(spec.dim, F, h.head_dim, inp.n_ctx, inp.batch, cores=inp.lnc, x_bytes=xb)
+    return {"cross_fused": fused, "self_score_max": c_self, "params": {}}
+
+
+def plan_choice(sched):
+    """일정에서 같은 항목을 뽑는다(구간 하나일 때). 셀프 상수는 절반 0의 attention2_fm 단계에서."""
+    seg = sched.segments[0]
+    params = {(s.half, s.kernel): dict(s.params) for s in seg.plan.stages
+              if s.params and set(dict(s.params)) - {"score_max"}}
+    self_attn = [dict(s.params) for s in seg.plan.stages if s.half == 0 and s.kernel == "attention2_fm"]
+    return {"cross_fused": any(s.kernel == "cross_half_fm" for s in seg.plan.stages),
+            "self_score_max": self_attn[0].get("score_max") if self_attn else None, "params": params}
+
+
+def cmd_rules(a):
+    ck = Checks()
+    out = {}
+    # ---- Anima 1024² 배치 1: 커널 하나, 폴백 없음. KernelDiT와 같은 선택
+    for res in ("bf16", "fp32"):
+        spec = anima_block(res)
+        for c in (27.725887222397812, 44.36141955583649, None):
+            inp = PlanInput(tokens=4096, batch=1, lnc=2, n_ctx=512)
+            s = plan_block(spec, inp, c, 16.6, barriers="split")
+            tag = f"anima_{res}_c{None if c is None else round(c, 2)}"
+            ck(f"{tag}:single_kernel", s.single_kernel and not s.fallbacks, json.dumps(s.describe())[:300])
+            seg = s.segments[0]
+            kern = [st.kernel for st in seg.plan.stages]
+            ck(f"{tag}:stages", kern == ["attn_front_fm", "attention2_fm", "attn_back_fm", "cross_half_fm",
+                                         "ffn_half_fm"], str(kern))
+            ck(f"{tag}:barriers_split", seg.plan.barriers == (0, 1), str(seg.plan.barriers))
+            ck(f"{tag}:same_as_kerneldit", plan_choice(s) == kerneldit_choice(spec, inp, c),
+               f"{plan_choice(s)} vs {kerneldit_choice(spec, inp, c)}")
+            out[tag] = s.describe()
+        s_all = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 27.7, 16.6, barriers="all")
+        ck(f"anima_{res}:barriers_all", s_all.segments[0].plan.barriers == (0, 1, 2, 3))
+    # ---- 알려진 한-커널 실패: bf16 배치 2, 고르게 안 나뉘는 토큰 수 -> 나눔(폴백 기록). fp32는 나누지 않는다
+    for res, B, L, want_split in (("bf16", 2, 4096, True), ("bf16", 1, 4160, True), ("bf16", 1, 3952, True),
+                                  ("fp32", 2, 4096, False), ("fp32", 1, 4160, False), ("bf16", 1, 9216, False)):
+        s = plan_block(anima_block(res), PlanInput(tokens=L, batch=B, n_ctx=512), 27.7, 16.6)
+        split = any(f[0] == "split" for f in s.fallbacks)
+        ck(f"anima_{res}_B{B}_L{L}:split=={want_split}", split == want_split and
+           (len(s.segments) == (2 if want_split else 1)), json.dumps(s.describe()["fallbacks"])[:300])
+        if want_split:
+            ck(f"anima_{res}_B{B}_L{L}:segments", [seg.halves for seg in s.segments] == [(0,), (1, 2)] and
+               all(seg.kind == "kernel" for seg in s.segments))
+    # ---- 긴 context: 크로스 세 커널(폴백 아님), KernelDiT의 규칙과 같다
+    inp = PlanInput(tokens=4096, batch=4, n_ctx=640)
+    s = plan_block(anima_block("fp32"), inp, 27.7, 16.6)
+    ck("anima_ctx640_B4:cross_three_kernel", plan_choice(s)["cross_fused"] is False and not s.fallbacks
+       and s.single_kernel, json.dumps(s.describe())[:300])
+    # KernelDiT는 이때 dit_block_fm(셀프·크로스 모두 attention_fm)으로 간다. 생성기는 attention2_fm이라 이 경우는
+    # 비트 대조가 아니라 기준 대조 대상이다(스펙 8.3). 나머지 선택(융합 여부, 셀프 상수, 일정 인자)은 같아야 한다.
+    ck("anima_ctx640_B4:same_as_kerneldit", plan_choice(s) == kerneldit_choice(anima_block("fp32"), inp, 27.7),
+       f"{plan_choice(s)} vs {kerneldit_choice(anima_block('fp32'), inp, 27.7)}")
+    st = {x.kernel: dict(x.params) for x in s.segments[0].plan.stages if x.half == 1}
+    ck("anima_ctx640_B4:cross_constant", st.get("attention2_fm", {}).get("score_max") == 16.6, str(st))
+    # ---- 창을 넘는 상수 -> 일반 경로
+    s = plan_block(anima_block("bf16"), PlanInput(tokens=4096, batch=1, n_ctx=512), 70.0, 16.6)
+    ck("anima_c70:general_path", plan_choice(s)["self_score_max"] is None and s.notes, str(s.notes))
+    # ---- 안 들어가는 shape: assert가 아니라 컴파일러 경로와 이유
+    huge = BlockSpec(dim=12288, residual="bf16", halves=(
+        AttnHalf(kind="self", heads=96, kv_heads=96, head_dim=128, norm="layer", norm_eps=1e-6, qk_norm="rms",
+                 qk_norm_eps=1e-6, rope="split_half", qkv_bias=False, out_bias=False, key_mask=False,
+                 softmax_scale=None, fused=False),
+        FfnHalf(norm="layer", norm_eps=1e-6, hidden=65536, kind="plain", act="gelu", act_params=(), bias=False)))
+    try:
+        s = plan_block(huge, PlanInput(tokens=4096, batch=1), 27.7, None)
+        kinds = [seg.kind for seg in s.segments]
+        ck("unfit:compiler_path_with_reason", "compiler" in kinds and all("SBUF" in f[2] for f in s.fallbacks
+                                                                           if f[0] == "compiler"),
+           json.dumps(s.describe())[:400])
+        out["unfit"] = s.describe()
+    except Exception as e:  # noqa: BLE001
+        ck("unfit:compiler_path_with_reason", False, f"raised {type(e).__name__}: {e}")
+    # ---- MOSS: 결합·텍스트 블록 일정(지금은 키 마스크·gate형 FFN·bias 커널이 없어 컴파일러 폴백)
+    joint, text = moss_specs()
+    for name, spec in (("moss_joint", joint), ("moss_text", text)):
+        for res_key, hw in MOSS_HW.items():
+            for b in BUCKETS:
+                if name == "moss_text" and res_key != "1024":
+                    continue
+                n = b if name == "moss_text" else hw + b
+                s = plan_block(spec, PlanInput(tokens=n, batch=1, n_ctx=0, mask_tail=b), 41.6, None)
+                out[f"{name}_{res_key}_b{b}"] = s.describe()
+        s = plan_block(spec, PlanInput(tokens=4096 + 128, batch=1, mask_tail=128), 41.6, None)
+        reasons = sorted({f[2] for f in s.fallbacks})
+        ck(f"{name}:fallback_reasons_recorded", s.fallbacks and all(r.startswith("no kernel yet") for r in reasons),
+           "; ".join(reasons))
+    # MOSS 폭에서 커널이 있는 단계(앞단, 뒷단)의 SBUF 미리 보기: 키 마스크·gate형 FFN을 뺀 같은 폭의 명세로 본다
+    probe = dataclasses.replace(joint, halves=(dataclasses.replace(joint.halves[0], key_mask=False),
+                                               FfnHalf(norm="rms", norm_eps=1e-6, hidden=8192, kind="plain",
+                                                       act="silu", act_params=(), bias=False)))
+    for res_key, hw in MOSS_HW.items():
+        for b in BUCKETS:
+            s = plan_block(probe, PlanInput(tokens=hw + b, batch=1), 41.6, None)
+            ck(f"moss_width_{res_key}_b{b}:kernels_fit", s.single_kernel and not s.fallbacks,
+               json.dumps(s.describe())[:200])
+    print(json.dumps({"checks": len(ck.items), "failed": ck.failed}))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump({"checks": ck.items, "plans": out}, f, indent=1)
+    return 0 if not ck.failed else 1
+
+
+def cmd_trace(a):
+    """MOSS 폭 단계 커널을 추적만 한다(compile to BIR). SBUF assert가 없으면 통과."""
+    import ml_dtypes
+    from nki.framework.compiled import StandaloneKernel
+
+    from nkidnn.kernels.attention2 import attention2_fm
+    from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+    bf = ml_dtypes.bfloat16
+    D = F = 3072
+    dh = 128
+    ck = Checks()
+    sizes = [(r, MOSS_HW[r] + b) for r in a.res.split(",") for b in BUCKETS]
+    xdt = np.float32 if a.residual == "fp32" else bf
+    joint, _ = moss_specs()
+    probe = dataclasses.replace(joint, residual=a.residual, halves=(
+        dataclasses.replace(joint.halves[0], key_mask=False),
+        FfnHalf(norm="rms", norm_eps=1e-6, hidden=8192, kind="plain", act="silu", act_params=(), bias=False)))
+    for r, N in sizes:
+        tag = f"{r}_N{N}"
+        # 계획기가 이 길이에 고른 단계 인자(빠른 경로 상수 41.6 / 일반 경로)로 추적한다
+        plan_kw = {}
+        for path, c in (("fast", 41.6), ("general", None)):
+            sch = plan_block(probe, PlanInput(tokens=N, batch=1), c, None)
+            for st in sch.segments[0].plan.stages:
+                kw_ = {k: v for k, v in st.params if k != "score_max"}
+                plan_kw[st.kernel if st.kernel != "attention2_fm" else f"attn_{path}"] = kw_
+        shapes = {
+            "front": lambda: (attn_front_fm, dict(
+                x_T=np.zeros((D, N), xdt), scale1p=np.zeros((1, D), np.float32), shift=np.zeros((1, D), np.float32),
+                wq_t=np.zeros((F // 128, 128, D // 128, 128), bf), wk_t=np.zeros((F // 128, 128, D // 128, 128), bf),
+                q_norm_w=np.zeros(dh, np.float32), k_norm_w=np.zeros(dh, np.float32),
+                rope_T=np.zeros((2, dh // 2, N), np.float32)), dict(head_dim=dh, x_norm="rms")),
+            "back": lambda: (attn_back_fm, dict(
+                x_T=np.zeros((D, N), xdt), o_T=np.zeros((F, N), bf), gate=np.zeros((1, D), np.float32),
+                wo_t=np.zeros((D // 128, 128, F // 128, 128), bf)), {}),
+        }
+        for heads, path in ((a.heads, "fast"), (a.heads, "general")):
+            shapes[f"attn_{path}"] = (lambda heads=heads, path=path: (attention2_fm, dict(
+                q_T=np.zeros((heads * dh, N), bf), k_T=np.zeros((heads * dh, N), bf), v=np.zeros((N, heads * dh), bf)),
+                dict(heads=heads, score_max=(41.6 if path == "fast" else None))))
+        for name, make in shapes.items():
+            kern, args, kw = make()
+            args = {k: v for k, v in args.items() if v is not None}
+            pk = plan_kw.get({"front": "attn_front_fm", "back": "attn_back_fm"}.get(name, name), {})
+            kw = {**kw, **pk}
+            if name == "front":
+                from nkidnn.kernels.attn_proj import attn_tile_v_weight_tm
+                args["wv_t"] = attn_tile_v_weight_tm(np.zeros((F, D), np.float32)).astype(bf)
+            t0 = time.time()
+            try:
+                kern._to_subclass(StandaloneKernel).compile(**args, **kw)
+                ck(f"{tag}:{name}", True, f"{time.time() - t0:.1f} s, plan params {pk}")
+            except AssertionError as e:
+                ck(f"{tag}:{name}", False, f"assert: {str(e)[:200]}")
+            except Exception as e:  # noqa: BLE001
+                ck(f"{tag}:{name}", False, f"{type(e).__name__}: {str(e)[:200]}")
+    print(json.dumps({"checks": len(ck.items), "failed": ck.failed}))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump({"checks": ck.items}, f, indent=1)
+    return 0 if not ck.failed else 1
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("rules")
+    r.add_argument("--out", default=None)
+    t = sub.add_parser("trace")
+    t.add_argument("--res", default="1024,1456,2048")
+    t.add_argument("--residual", default="fp32", choices=["bf16", "fp32"])
+    t.add_argument("--heads", type=int, default=2, help="attention2_fm 추적의 head 수(SBUF는 head 수와 무관)")
+    t.add_argument("--out", default=None)
+    a = p.parse_args()
+    return cmd_rules(a) if a.cmd == "rules" else cmd_trace(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
