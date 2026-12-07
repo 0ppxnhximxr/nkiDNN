@@ -11,6 +11,7 @@
 변조 벡터, RoPE 표, 프롬프트당 한 번 계산하는 크로스 어텐션 K/V, 마지막 층.
 """
 
+import os
 import threading
 
 import torch
@@ -19,7 +20,7 @@ from torch import nn
 from nkidnn.kernels.attention import attention_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm, attn_qk_row_order, attn_v_group
 from nkidnn.kernels.block import cross_half_chain_fm, dit_block_fm, dit_block_fused_fm, self_half_fm
-from nkidnn.kernels.cross_half import cross_half_fm, cross_round_score_max
+from nkidnn.kernels.cross_half import cross_half_fits, cross_half_fm, cross_round_score_max
 from nkidnn.kernels.ffn import ffn_half_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
 
@@ -36,6 +37,14 @@ def tile_v_weight_token_major(w: torch.Tensor) -> torch.Tensor:
     g = attn_v_group(f)
     assert d % P == 0, "d_in must be a multiple of 128"
     return w.reshape(f // g, g, d // P, P).permute(0, 3, 2, 1).contiguous()
+
+
+def permute_tiled_rows(w_t: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    """tile_weight(W) [F/128, 128, D/128, 128] -> tile_weight(W[order]). 가중치 행(출력 특징) 순서만 바꾼다."""
+    ft, p, kt, _ = w_t.shape
+    rows = w_t.permute(0, 3, 1, 2).reshape(ft * p, p, kt)          # [행 = o*128 + i, p, k]
+    rows = rows.index_select(0, order)
+    return rows.reshape(ft, p, p, kt).permute(0, 2, 3, 1).contiguous()
 
 
 class _ContextKV(nn.Module):
@@ -88,6 +97,9 @@ class KernelDiT(nn.Module):
         self.num_blocks = len(ref.blocks)
         feats = cfg.num_heads * cfg.head_dim
         order = torch.tensor(attn_qk_row_order(feats, cfg.head_dim))
+        self._qk_order = order
+        self._ca_wq_paired = {}     # 융합 커널이 못 받는 입력에서 세 커널 경로로 돌 때 쓰는 q 가중치(짝 배치)
+        self._lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 
         pick = block_score_max if constants == "block" else shared_score_max
         self.c_self = pick(_score_bounds([b.self_attn for b in ref.blocks], rope_split_half=True), window)
@@ -154,6 +166,13 @@ class KernelDiT(nn.Module):
         context = context.to(self.ref.dtype)
         return [kv(context) for kv in self.context_kv]
 
+    def _paired_cross_wq(self, i):
+        """블록 i의 크로스 q 가중치를 짝 배치(attn_front_fm이 받는 행 순서)로. 처음 쓸 때 만들어 둔다."""
+        if i not in self._ca_wq_paired:
+            w = getattr(self, f"b{i}_ca_wq")
+            self._ca_wq_paired[i] = permute_tiled_rows(w.cpu(), self._qk_order).to(w.device)
+        return self._ca_wq_paired[i]
+
     # ---- 본체
 
     def _head(self, x, timesteps):
@@ -216,6 +235,12 @@ class KernelDiT(nn.Module):
         if context_kv is None:
             context_kv = self.prepare_context(context)
         heads = B * self.num_heads
+        # 융합 크로스 커널은 프롬프트 K/V를 SBUF에 통째로 둔다. context가 길어 들어가지 않으면 이 호출은
+        # 세 커널 경로로 돈다(커널이 assert로 멈추게 두지 않는다).
+        n_ctx = context_kv[0][0].shape[1]
+        fused = self.fused_cross and cross_half_fits(x_T.shape[0], self.num_heads * self.head_dim, self.head_dim,
+                                                     n_ctx, B, cores=self._lnc)
+        self.last_cross_path = "fused" if fused else "three-kernel"
 
         for i in range(self.num_blocks):
             g = lambda name: getattr(self, f"b{i}_{name}")  # noqa: E731
@@ -225,15 +250,17 @@ class KernelDiT(nn.Module):
             ca = (scale1p[j + 1], shift[j + 1], gate[j + 1])
             ff = (scale1p[j + 2], shift[j + 2], gate[j + 2])
             hd = self.head_dim
+            # 세 커널 경로가 받는 q 가중치는 짝 배치다. 융합용(행 순서 그대로)으로 올려 둔 경우에만 바꿔 온다.
+            ca_wq = None if fused else (self._paired_cross_wq(i) if self.fused_cross else g("ca_wq"))
             if self.chain == "block":
                 self_args = (x_T, *sa, g("sa_wq"), g("sa_wk"), g("sa_wv"), g("sa_qn"), g("sa_kn"), rope_T, g("sa_wo"))
                 ffn_args = (*ff, g("ff_w1"), g("ff_w2"))
-                if self.fused_cross:
+                if fused:
                     x_T = dit_block_fused_fm(*self_args, *ca, g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t, g("ca_cb"),
                                              *ffn_args, heads, head_dim=hd, self_score_max=self.c_self[i],
                                              eps=self.eps)
                 else:
-                    x_T = dit_block_fm(*self_args, *ca, g("ca_wq"), g("ca_qn"), k_T, v_t, g("ca_wo"),
+                    x_T = dit_block_fm(*self_args, *ca, ca_wq, g("ca_qn"), k_T, v_t, g("ca_wo"),
                                        *ffn_args, heads, head_dim=hd, self_score_max=self.c_self[i],
                                        cross_score_max=self.c_cross[i], eps=self.eps)
                 continue
@@ -249,14 +276,14 @@ class KernelDiT(nn.Module):
                 x_T = attn_back_fm(x_T, o, sa[2], g("sa_wo"))
 
             # 크로스 어텐션 절반
-            if self.fused_cross:
+            if fused:
                 x_T = cross_half_fm(x_T, *ca, g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t, g("ca_cb"),
                                     head_dim=hd, eps=self.eps)
             elif self.chain == "half":
-                x_T = cross_half_chain_fm(x_T, *ca, g("ca_wq"), g("ca_qn"), k_T, v_t, g("ca_wo"), heads,
+                x_T = cross_half_chain_fm(x_T, *ca, ca_wq, g("ca_qn"), k_T, v_t, g("ca_wo"), heads,
                                           head_dim=hd, score_max=self.c_cross[i], eps=self.eps)
             else:
-                q = attn_front_fm(x_T, ca[0], ca[1], wq_t=g("ca_wq"), q_norm_w=g("ca_qn"), head_dim=hd, eps=self.eps)
+                q = attn_front_fm(x_T, ca[0], ca[1], wq_t=ca_wq, q_norm_w=g("ca_qn"), head_dim=hd, eps=self.eps)
                 # 출력이 하나뿐인 커널은 PyTorch 쪽에서 튜플이 아니라 텐서 하나로 돌아온다.
                 if isinstance(q, (tuple, list)):
                     q = q[0]

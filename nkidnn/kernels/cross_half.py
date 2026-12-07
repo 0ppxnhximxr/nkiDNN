@@ -170,6 +170,18 @@ def cross_half_plan(D, F, head_dim, n_ctx, n_samples, tok_block=512, keep_d=None
     return kd, nh, cross_half_sbuf_bytes(D, F, head_dim, n_ctx, n_samples, tok_block, kd, nh, w_ring, out_bytes)
 
 
+def cross_half_fits(D, F, head_dim, n_ctx, batch, tok_block=512, w_ring=4, cores=2, budget=SBUF_BYTES_TRN2):
+    """호스트에서 미리 본다: 이 크기를 cross_half_fm이 SBUF에 담을 수 있는가.
+
+    프롬프트 K/V를 커널 내내 SBUF에 두므로 context가 길면 넘친다(Anima 크기에서 512토큰은 들어가고
+    600토큰은 넘는다). 넘치면 커널이 assert로 멈추므로, 호출 쪽이 이 함수로 먼저 보고 세 커널 경로
+    (attn_front_fm -> attention_fm -> attn_back_fm)로 돌린다. cores는 통과를 나눠 맡는 물리 코어 수
+    (LNC)이고, 코어 하나가 맡는 샘플 수는 batch / cores를 올림한 값이다.
+    """
+    n_samples = max(1, -(-batch // cores))
+    return cross_half_plan(D, F, head_dim, n_ctx, n_samples, tok_block, w_ring=w_ring, budget=budget)[2] <= budget
+
+
 def _cross_blocks(T, tok_block, first_block):
     """코어마다 토큰을 연속 구간으로 나누고(64 단위) 토큰 블록 목록을 만든다.
 

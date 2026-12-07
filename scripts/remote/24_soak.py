@@ -34,7 +34,7 @@ _spec.loader.exec_module(ref04)
 
 sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
 from nkidnn.models import cosmos_predict2 as cp2  # noqa: E402
-from nkidnn.models.multicore import MultiCoreDiT  # noqa: E402
+from nkidnn.models.multicore import ContextCache, MultiCoreDiT  # noqa: E402
 from nkidnn.models.runner import KernelDiT  # noqa: E402
 
 MODEL = os.path.join(ref04.MODELS, "diffusion_models", ref04.UNET_NAME)
@@ -103,18 +103,15 @@ def main():
             devices = multi.select(args.pick)
             print(json.dumps({"calibration": calibration, "selected": devices}), flush=True)
 
-        state = {"key": None, "kv": None, "context_s": 0.0, "calls": [], "chip": None}
+        contexts = ContextCache(multi)
+        state = {"context_s": 0.0, "calls": [], "chip": None}
 
         def trn2_forward(x, timesteps, context=None, **kwargs):
+            t0 = time.time()
+            kv = contexts.get(context)
             t_call = time.time()
-            key = (tuple(context.shape), float(context.float().sum()), float(context.float().abs().max()))
-            if state["key"] != key:
-                t0 = time.time()
-                state["key"] = key
-                state["kv"] = multi.prepare_context(context)
-                state["context_s"] += time.time() - t0
-                t_call = time.time()
-            out = multi(x, timesteps, state["kv"])
+            state["context_s"] += t_call - t0
+            out = multi(x, timesteps, kv)
             state["calls"].append((time.time() - t_call) * 1000)
             if len(state["calls"]) == args.steps // 2:
                 state["chip"] = chip_state()

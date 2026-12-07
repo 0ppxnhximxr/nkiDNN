@@ -37,9 +37,17 @@ def main():
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--iters", type=int, default=10)
     p.add_argument("--repeat", type=int, default=100, help="커널 하나를 이어서 내는 횟수")
+    p.add_argument("--synthetic", action="store_true",
+                   help="기준 파일 없이 난수 입력으로 시간만 잰다(다른 해상도용). --latent는 한 변, --latent-w로 가로를 따로 준다")
+    p.add_argument("--latent-w", type=int, default=0)
     args = p.parse_args()
 
-    ref = torch.load(os.path.join(OUT, f"ref_{args.latent}_b{args.batch}.pt"))
+    if args.synthetic:
+        g = torch.Generator().manual_seed(0)
+        ref = {"x": torch.randn(args.batch, 16, 1, args.latent, args.latent_w or args.latent, generator=g),
+               "t": torch.full((args.batch,), 0.7), "ctx": torch.randn(args.batch, 512, 1024, generator=g)}
+    else:
+        ref = torch.load(os.path.join(OUT, f"ref_{args.latent}_b{args.batch}.pt"))
     sd = cp2.strip_state_dict_prefix(load_file(MODEL))
     bf = torch.bfloat16
     acc = defaultdict(list)
@@ -178,7 +186,8 @@ def main():
         "fallback_ops": sorted(str(op) for op in torch_neuronx.get_fallback_ops()),
     }
     print(json.dumps(result, indent=2))
-    with open(os.path.join(OUT, f"runner_breakdown_b{args.batch}.json"), "w") as f:
+    name = f"runner_breakdown_b{args.batch}" + (f"_{args.latent}x{args.latent_w or args.latent}" if args.synthetic else "")
+    with open(os.path.join(OUT, name + ".json"), "w") as f:
         json.dump(result, f, indent=2)
 
 

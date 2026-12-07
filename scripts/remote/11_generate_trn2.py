@@ -76,6 +76,8 @@ def main():
     p.add_argument("--images", type=int, default=1,
                    help="한 번에 뽑을 이미지 수. DiT 배치는 그 두 배다(CFG). 코어 넷에 통과를 하나씩 주려면 2")
     p.add_argument("--size", type=int, default=1024)
+    p.add_argument("--width", type=int, default=0, help="0이면 --size")
+    p.add_argument("--height", type=int, default=0, help="0이면 --size")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=30)
     p.add_argument("--cfg", type=float, default=4.5)
@@ -84,6 +86,8 @@ def main():
     p.add_argument("--out-root", default=os.path.expanduser("~/nkidnn/out"))
     args = p.parse_args()
 
+    args.width = args.width or args.size
+    args.height = args.height or args.size
     devices = args.devices.split(",")
     if len(devices) > 1 and not args.runner:
         p.error("--devices with more than one device needs --runner")
@@ -105,19 +109,21 @@ def main():
         neg_prompt = ref04.NEGATIVE if args.negative is None else args.negative
         (positive,) = nodes.CLIPTextEncode().encode(clip, prompt)
         (negative,) = nodes.CLIPTextEncode().encode(clip, neg_prompt)
-        (latent,) = nodes.EmptyLatentImage().generate(args.size, args.size, args.images)
+        (latent,) = nodes.EmptyLatentImage().generate(args.width, args.height, args.images)
 
         t0 = time.time()
         sd = cp2.strip_state_dict_prefix(load_file(MODEL))
         kernels = {}
         kv_cache = {}
         if args.runner:
-            from nkidnn.models.multicore import MultiCoreDiT
+            from nkidnn.models.multicore import ContextCache, MultiCoreDiT
             from nkidnn.models.runner import KernelDiT
             multi = MultiCoreDiT(lambda: KernelDiT(cp2.build_model(sd, dtype=torch.bfloat16), constants=args.constants,
                                                    window=args.window, chain=args.chain,
                                                    compile_edges=not args.no_compile_edges,
                                                    fused_cross=not args.no_fused_cross), devices)
+            contexts = ContextCache(multi)
+            cross_paths = set()
             kernels = {"runner": True, "devices": devices, "chain": args.chain,
                        "fused_cross": not args.no_fused_cross,
                        "compile_edges": not args.no_compile_edges, **multi.runners[0].summary()}
@@ -136,12 +142,9 @@ def main():
         def trn2_forward(x, timesteps, context=None, **kwargs):
             t_call = time.time()
             if args.runner:
-                # 크로스 어텐션의 K/V는 프롬프트에만 의존한다. context가 바뀔 때만 다시 계산한다.
-                key = (tuple(context.shape), float(context.float().sum()), float(context.float().abs().max()))
-                if kv_cache.get("key") != key:
-                    kv_cache["key"] = key
-                    kv_cache["kv"] = multi.prepare_context(context)
-                out = multi(x, timesteps, kv_cache["kv"])
+                # 크로스 어텐션의 K/V는 프롬프트에만 의존한다. context가 같으면 다시 만들지 않는다.
+                out = multi(x, timesteps, contexts.get(context))
+                cross_paths.add(getattr(multi.runners[multi.prefer[0]], "last_cross_path", None))
             else:
                 xn = x.to("neuron", torch.bfloat16).contiguous()
                 tn = timesteps.to("neuron", torch.float32).contiguous()
@@ -163,7 +166,7 @@ def main():
     final = all_samples[:1]          # 기준과 비교하는 것은 첫 이미지다(같은 seed의 첫 잡음)
     png = os.path.join(out_dir, f"anima_{tag}.png")
     how = f"kernel runner on {len(devices)} core(s)" if args.runner else args.mode
-    settings = {"dit": f"nkidnn on neuron, bf16, {how}", "width": args.size, "height": args.size,
+    settings = {"dit": f"nkidnn on neuron, bf16, {how}", "width": args.width, "height": args.height,
                 "seed": args.seed, "steps": args.steps, "cfg": args.cfg, "sampler": args.sampler,
                 "scheduler": args.scheduler}
     ref04.save_png(images[0], png, settings)
@@ -171,6 +174,11 @@ def main():
         ref04.save_png(images[i], os.path.join(out_dir, f"anima_{tag}_{i}.png"), settings)
     torch.save({"samples": all_samples, "settings": settings}, os.path.join(out_dir, f"anima_{tag}_latent.pt"))
 
+    if args.runner:
+        # context shape이 둘 이상이면 샘플러가 조건·비조건을 한 배치로 묶지 못해 따로 부른 것이다.
+        kernels["context_shapes"] = contexts.shapes
+        kernels["context_builds"] = contexts.misses
+        kernels["cross_paths"] = sorted(str(p) for p in cross_paths)
     result = {"tag": tag, "images": int(images.shape[0]), "settings": settings, "kernels": kernels, "times": times, "png": png,
               "dit_calls": len(call_ms), "dit_call_ms_first3": call_ms[:3],
               "dit_call_ms_steady_median": sorted(call_ms[3:])[len(call_ms[3:]) // 2] if len(call_ms) > 3 else None,

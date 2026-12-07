@@ -25,16 +25,22 @@ def main():
     p.add_argument("--only", default="", help="쉼표로 구분한 항목 이름. 비우면 전부")
     p.add_argument("--devices", default="neuron", help="trn2: 실행기가 쓸 장치 목록")
     p.add_argument("--tag", default="", help="trn2: 결과 이름. 비우면 11_generate_trn2.py의 기본값")
+    p.add_argument("--set", default="quality_set.json", help="프롬프트 묶음 파일(이 스크립트와 같은 폴더)")
+    p.add_argument("--width", type=int, default=1024)
+    p.add_argument("--height", type=int, default=1024)
     args = p.parse_args()
 
-    with open(os.path.join(HERE, "quality_set.json"), encoding="utf-8") as f:
+    with open(os.path.join(HERE, args.set), encoding="utf-8") as f:
         entries = json.load(f)
     only = {s for s in args.only.split(",") if s}
     for e in entries:
         if only and e["name"] not in only:
             continue
-        root = os.path.join(OUT, f"q_{e['name']}")
-        common = ["--out-root", root, "--prompt", e["prompt"], "--negative", e["negative"], "--seed", str(e["seed"])]
+        # 1024x1024가 아니면 폴더 이름에 크기를 붙인다(같은 프롬프트의 다른 크기와 섞이지 않게).
+        size = "" if (args.width, args.height) == (1024, 1024) else f"_{args.width}x{args.height}"
+        root = os.path.join(OUT, f"q_{e['name']}{size}")
+        common = ["--out-root", root, "--prompt", e["prompt"], "--negative", e["negative"], "--seed", str(e["seed"]),
+                  "--width", str(args.width), "--height", str(args.height)]
         if args.where == "gpu":
             for stage in ("fp32", "bf16"):
                 cmd = [sys.executable, os.path.join(HERE, "04_capture_reference.py"), "--device", "cuda",

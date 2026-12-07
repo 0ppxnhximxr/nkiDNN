@@ -43,6 +43,7 @@ import math
 import nki
 import nki.isa as nisa
 import nki.language as nl
+import nki.lnc as lnc
 
 
 def _cdiv(a, b):
@@ -278,26 +279,29 @@ def attention_pipeline(units, shape, bufs, scale, score_max, hooks=None, after_u
         if after_unit is not None:
             after_unit(u)
 
+    def step(g):
+        for fn in (hooks or {}).get(g, ()):
+            fn()
+        if g < n_steps:
+            mm1_exp(g)
+        gm = g - depth
+        if 0 <= gm < n_steps:
+            mm2(gm)
+            u, (kt0, nk) = steps[gm]
+            if kt0 + nk == s.nkt:
+                evacuate(u)
+                epilogue_at[gm + defer] = u
+        if (g - depth) in epilogue_at:
+            finish(epilogue_at.pop(g - depth), tail=(g >= n_steps))
+
     with nl.no_reorder():
         for g in range(n_steps + depth + defer + 1):
-            for fn in (hooks or {}).get(g, ()):
-                fn()
-            if g < n_steps:
-                mm1_exp(g)
-            gm = g - depth
-            if 0 <= gm < n_steps:
-                mm2(gm)
-                u, (kt0, nk) = steps[gm]
-                if kt0 + nk == s.nkt:
-                    evacuate(u)
-                    epilogue_at[gm + defer] = u
-            if (g - depth) in epilogue_at:
-                finish(epilogue_at.pop(g - depth), tail=(g >= n_steps))
+            step(g)
 
 
 @nki.jit
 def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layout="token", q_block=512,
-                 kgroup=2, kv_chunk=8, hwdge=True, depth=2, bias_ap=False, check=False):
+                 kgroup=2, kv_chunk=8, hwdge=True, depth=2, bias_ap=False, check=False, seg_steps=2304):
     """특징 우선 어텐션. 모듈 설명 참고.
 
     q_T [G*dh, Tq], k_T [G*dh, Tk] bf16. v는 v_layout에 따라 [Tk, G*dh] 또는 [G*dh, Tk].
@@ -314,6 +318,8 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
         행렬곱 두 번(최대값용, 오프셋 빼기용)과 Vector Engine 최대값 한 번이 더 든다.
     check: True면 (o_T, den)을 돌려준다. den [G, Tq] fp32는 query별 분모 sum_k exp(scale*s - C')다.
         check_denominators(den, ...)로 위 조건을 어긴 query를 잡는다(빠른 경로의 조용한 실패를 막는다).
+    seg_steps: head 구간 하나가 코어당 돌 최대 반복 수(반복 = key 타일 묶음 하나). 넘으면 head를 여러 구간으로
+        나눠 구간 사이에 물리 코어 장벽을 둔다. None이면 나누지 않는다.
     반환 o_T [G*dh, Tq] bf16.
     """
     GD, Tq = q_T.shape
@@ -341,219 +347,244 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
     o_T = nl.ndarray((GD, Tq), dtype=q_T.dtype, buffer=nl.shared_hbm)
     dma_kw = dict(dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync) if hwdge else {}
 
-    # (head, query 블록) 작업을 코어끼리 연속 구간으로 나눈다. 같은 head가 이어지면 K/V를 다시 읽지 않는다.
     nqb = _cdiv(Tq, qb)
-    work = [(h, b) for h in range(G) for b in range(nqb)]
     n_prog = nl.num_programs()
     pid = nl.program_id(0)
-    lo = (len(work) * pid) // n_prog
-    hi = (len(work) * (pid + 1)) // n_prog
-    work = work[lo:hi]
-
-    # K/V 버퍼 수: head 하나가 depth 반복 이상이면 2벌로 충분하다. 아니면 두 head 전 사용자의
-    # 마지막 MM2가 끝나기 전에 덮어쓰게 되므로 depth+1벌을 둔다.
-    n_kv = 2 if s.ng >= depth else depth + 1
-
-    # 이 코어가 맡은 head별 query 구간. q와 출력은 head 구간 단위로 한 번에 옮긴다(DMA 명령 수를
-    # 줄인다. key가 짧은 크로스 어텐션에서는 unit마다 DMA를 내면 DMA 발행이 병목이 된다).
-    seg = {}
-    for h, b in work:
-        q0 = b * qb
-        seg.setdefault(h, [q0, q0])
-        seg[h][1] = min(Tq, q0 + qb)
-    head_order = list(seg)
-    lmax = max([hi_ - lo_ for lo_, hi_ in seg.values()] or [qb])
-
-    # SBUF 버퍼: q·K·V·출력 모두 head마다 n_kv벌 돌려 쓴다.
-    q_sb = [nl.ndarray((dh, lmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
-    o_sb = [nl.ndarray((dh, lmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
-    k_sb = [nl.ndarray((dh, nkt * P), dtype=k_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
-    # [V | 1] 행 간격을 32 B 배수로 둔다(DMA 전치의 목적지 주소 조건, 정렬된 행렬곱 입력).
-    v_row = _cdiv(dh + 1, 16) * 16
-    v_sb = [nl.ndarray((P, nkt, v_row), dtype=k_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
-    for b in range(n_kv):
-        nisa.memset(dst=v_sb[b][:, :, dh:dh + 1], value=1.0)
-    bufs = AttentionBuffers(s, n_prob=depth + 1, n_spare=2 if general else 0)
-    MOV = s.MOV
-    nkc = _cdiv(Tk, MOV)
-    if general:
-        # 일반 경로 작업 공간: head 버퍼마다 오프셋 행렬 D(128 query마다 대각에 최대값), -1 행렬,
-        # key 조각별 최대값, 128 query 타일의 최대값.
-        d_off = nl.ndarray((P, n_kv, lmax), dtype=nl.bfloat16, buffer=nl.sbuf)
-        neg = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.sbuf)
-        mx = nl.ndarray((P, nkc), dtype=nl.float32, buffer=nl.sbuf)
-        mtile = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-        mpad = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.memset(dst=neg, value=-1.0)
-        nisa.memset(dst=mx, value=0.0)
-        nisa.memset(dst=mtile, value=0.0)
     if check:
         den = nl.ndarray((G, Tq), dtype=nl.float32, buffer=nl.shared_hbm)
 
-    units = []
-    for i, (h, b) in enumerate(work):
-        slot = head_order.index(h) % n_kv
-        q0 = b * qb
-        qbu = min(qb, Tq - q0)
-        off = q0 - seg[h][0]
-        units.append(AttentionUnit(q_sb[slot], k_sb[slot], v_sb[slot], o_sb[slot], qbu, (h, q0), q_off=off, o_off=off))
-    slot_of = {i: head_order.index(units[i].tag[0]) % n_kv for i in range(len(units))}
+    def run_heads(h_lo, h_hi):
+        """head [h_lo, h_hi)의 어텐션. 버퍼를 새로 잡고 핵심부를 한 번 돈다."""
+        # (head, query 블록) 작업을 코어끼리 연속 구간으로 나눈다. 같은 head가 이어지면 K/V를 다시 읽지 않는다.
+        work = [(h, b) for h in range(h_lo, h_hi) for b in range(nqb)]
+        lo = (len(work) * pid) // n_prog
+        hi = (len(work) * (pid + 1)) // n_prog
+        work = work[lo:hi]
 
-    def dma(dst, src):
-        nisa.dma_copy(dst=dst, src=src, **dma_kw)
+        # K/V 버퍼 수: head 하나가 depth 반복 이상이면 2벌로 충분하다. 아니면 두 head 전 사용자의
+        # 마지막 MM2가 끝나기 전에 덮어쓰게 되므로 depth+1벌을 둔다.
+        n_kv = 2 if s.ng >= depth else depth + 1
 
-    chunk_starts = list(range(0, nkt, kv_chunk))
+        # 이 코어가 맡은 head별 query 구간. q와 출력은 head 구간 단위로 한 번에 옮긴다(DMA 명령 수를
+        # 줄인다. key가 짧은 크로스 어텐션에서는 unit마다 DMA를 내면 DMA 발행이 병목이 된다).
+        seg = {}
+        for h, b in work:
+            q0 = b * qb
+            seg.setdefault(h, [q0, q0])
+            seg[h][1] = min(Tq, q0 + qb)
+        head_order = list(seg)
+        lmax = max([hi_ - lo_ for lo_, hi_ in seg.values()] or [qb])
 
-    def load_kv(h, slot, chunks=None):
-        # key 타일 kv_chunk개씩 나눠 올린다. 첫 MM1이 head 전체를 기다리지 않게 한다.
-        r0 = h * dh
-        nfull = Tk // P
-        for c0 in (chunk_starts if chunks is None else chunks):
-            c1 = min(nkt, c0 + kv_chunk)
-            k1 = min(Tk, c1 * P)
-            dma(k_sb[slot][0:dh, c0 * P:k1], k_T[r0:r0 + dh, c0 * P:k1])
-            if v_layout == "token":
-                f1 = min(c1, nfull)
-                if f1 > c0:
-                    dma(v_sb[slot][0:P, c0:f1, 0:dh],
-                        v.ap(pattern=[[GD, P], [P * GD, f1 - c0], [1, dh]], offset=c0 * P * GD + r0))
-                if c1 > nfull:
-                    kr = Tk - nfull * P
-                    dma(v_sb[slot][0:kr, nfull, 0:dh], v[nfull * P:Tk, r0:r0 + dh])
-            else:
-                # v_T[dh, key 타일] -> [key, dh]: HBM에서 SBUF로 들일 때 DMA가 전치한다.
-                for kt in range(c0, c1):
-                    kr = s.key_rows(kt)
-                    nisa.dma_transpose(dst=v_sb[slot][0:kr, kt, 0:dh], src=v[r0:r0 + dh, kt * P:kt * P + kr])
-
-    def load_q(h, slot, a, b):
-        lo_ = seg[h][0]
-        dma(q_sb[slot][0:dh, a - lo_:b - lo_], q_T[h * dh:(h + 1) * dh, a:b])
-
-    def max_steps(u):
-        """unit u의 query별 정확한 최대 점수(스케일 전)를 구해 D에 쓰는 일을 작은 조각 목록으로 돌려준다.
-
-        점수를 query가 partition인 방향으로 다시 계산한다: stationary = q 타일 [dh, 128 query],
-        moving = k_T [dh, 512 key] -> [128 query, 512 key] (PSUM). Vector Engine이 free 축 최대값을
-        낸다. 조각마다 다른 반복에 넣고 PSUM 두 bank를 번갈아 써서 Tensor Engine이 제자리에서
-        Vector Engine을 기다리지 않게 한다(기다린 뒤에는 칩이 Tensor Engine을 한동안 반 속도로 묶는다).
-        """
-        un = units[u]
-        slot = slot_of[u]
-        steps_ = []
-        for t in range(_cdiv(un.qbu, P)):
-            qr = min(P, un.qbu - t * P)
-            c0q = un.q_off + t * P
-            for c in range(nkc):
-                def chunk(c=c, qr=qr, c0q=c0q, t=t):
-                    w = min(MOV, Tk - c * MOV)
-                    xp = bufs.x_ps[(t * nkc + c) % 2]
-                    nisa.nc_matmul(dst=xp[0:qr, 0:w], stationary=q_sb[slot][0:dh, c0q:c0q + qr],
-                                   moving=k_sb[slot][0:dh, c * MOV:c * MOV + w], accumulate=False)
-                    nisa.tensor_reduce(dst=mx[0:qr, c:c + 1], op=nl.maximum, data=xp[0:qr, 0:w], axis=1)
-                steps_.append(chunk)
-
-            def finalize(qr=qr, c0q=c0q):
-                nisa.tensor_reduce(dst=mtile[0:qr, 0:1], op=nl.maximum, data=mx[0:qr, 0:nkc], axis=1)
-                # D는 bf16이라 m이 반올림된다. m + |m|/256으로 올려 두면 반올림(<= |m|/512) 뒤에도 m 이상이라
-                # 지수가 양수가 되지 않는다(최대 항 <= 1, 넘침 없음).
-                nisa.tensor_scalar(dst=mpad[0:qr, 0:1], data=mtile[0:qr, 0:1], op0=nl.abs, operand0=0.0,
-                                   op1=nl.multiply, operand1=2.0 ** -8, engine=nisa.engine.vector)
-                nisa.tensor_tensor(dst=mtile[0:qr, 0:1], data1=mtile[0:qr, 0:1], data2=mpad[0:qr, 0:1],
-                                   op=nl.add, engine=nisa.engine.vector)
-                # 대각 블록: D[p, c0q + i] = m_i (p == i), 그 밖은 0. 단위 행렬의 열 i에 m을 곱한다.
-                # (qr < 128이어도 128행 전부 쓴다. 단위 행렬의 아래 행은 0이고 mtile은 늘 유한하다.)
-                nisa.tensor_scalar(dst=d_off[0:P, slot, c0q:c0q + qr], data=bufs.ident[0:P, 0:qr],
-                                   op0=nl.multiply, operand0=mtile[0:P, 0:1], engine=nisa.engine.vector)
-            steps_.append(finalize)
-        return steps_
-
-    # 적재 시점: head j의 q·K·V는 같은 버퍼를 쓰던 head j-n_kv의 마지막 MM2(반복 끝+depth)
-    # 다음 반복에 넣는다. 첫 head는 첫 unit에 필요한 것만 첫 MM1 앞에 두고 나머지는 미룬다.
-    span = unit_steps(units, s)
-    first = {}
-    last = {}
-    last_unit = {}
-    for i, (h, _) in enumerate(work):
-        first.setdefault(h, span[i][0])
-        last[h] = span[i][1]
-        last_unit[h] = i
-    hooks = {}
-
-    def at(g, fn):
-        hooks.setdefault(g, []).append(fn)
-
-    def head_inputs(h, slot):
-        load_q(h, slot, seg[h][0], seg[h][1])
-        load_kv(h, slot)
-
-    g_load = {}
-
-    if len(units) > 0:
-        h0 = head_order[0]
-        lo0, hi0 = seg[h0]
-        g_load[h0] = 0
+        # SBUF 버퍼: q·K·V·출력 모두 head마다 n_kv벌 돌려 쓴다.
+        q_sb = [nl.ndarray((dh, lmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
+        o_sb = [nl.ndarray((dh, lmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
+        k_sb = [nl.ndarray((dh, nkt * P), dtype=k_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
+        # [V | 1] 행 간격을 32 B 배수로 둔다(DMA 전치의 목적지 주소 조건, 정렬된 행렬곱 입력).
+        v_row = _cdiv(dh + 1, 16) * 16
+        v_sb = [nl.ndarray((P, nkt, v_row), dtype=k_T.dtype, buffer=nl.sbuf) for _ in range(n_kv)]
+        for b in range(n_kv):
+            nisa.memset(dst=v_sb[b][:, :, dh:dh + 1], value=1.0)
+        bufs = AttentionBuffers(s, n_prob=depth + 1, n_spare=2 if general else 0)
+        MOV = s.MOV
+        nkc = _cdiv(Tk, MOV)
         if general:
-            # 최대값 사전 계산에 key 전체가 필요하므로 첫 head는 한꺼번에 올린다.
-            at(0, lambda: head_inputs(h0, 0))
-        else:
-            at(0, lambda: load_kv(h0, 0, chunks=chunk_starts[:1]))
-            at(0, lambda: load_q(h0, 0, lo0, min(hi0, lo0 + qb)))
-            if hi0 > lo0 + qb:
-                at(min(1, last[h0]), lambda: load_q(h0, 0, lo0 + qb, hi0))
-            for c, c0 in enumerate(chunk_starts[1:], start=1):
-                at(min(c, first[h0] + c0 // s.kgroup), lambda c0=c0: load_kv(h0, 0, chunks=[c0]))
-    for j, h in enumerate(head_order[1:], start=1):
-        if j < n_kv:
-            g = min(len(chunk_starts), first[h])
-        else:
-            g = last[head_order[j - n_kv]] + depth + 1
-        assert g <= first[h], "K/V buffer reuse would overwrite live data"
-        g_load[h] = g
-        at(g, lambda h=h, slot=j % n_kv: head_inputs(h, slot))
-    if general:
-        # unit u의 최대값 조각은 앞 unit이 도는 동안(그 head의 적재 뒤에) 고르게 나눠 넣고,
-        # u의 첫 MM1보다 앞서 끝나게 한다.
-        for u in range(len(units)):
-            h = units[u].tag[0]
-            hi_ = span[u][0]
-            lo_ = min(hi_, max(span[u - 1][0] if u > 0 else 0, g_load[h]))
-            fns = max_steps(u)
-            nwin = hi_ - lo_ + 1
-            for i, fn in enumerate(fns):
-                at(lo_ + (i * nwin) // len(fns), fn)
+            # 일반 경로 작업 공간: head 버퍼마다 오프셋 행렬 D(128 query마다 대각에 최대값), -1 행렬,
+            # key 조각별 최대값, 128 query 타일의 최대값.
+            d_off = nl.ndarray((P, n_kv, lmax), dtype=nl.bfloat16, buffer=nl.sbuf)
+            neg = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.sbuf)
+            mx = nl.ndarray((P, nkc), dtype=nl.float32, buffer=nl.sbuf)
+            mtile = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            mpad = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.memset(dst=neg, value=-1.0)
+            nisa.memset(dst=mx, value=0.0)
+            nisa.memset(dst=mtile, value=0.0)
+        units = []
+        for i, (h, b) in enumerate(work):
+            slot = head_order.index(h) % n_kv
+            q0 = b * qb
+            qbu = min(qb, Tq - q0)
+            off = q0 - seg[h][0]
+            units.append(AttentionUnit(q_sb[slot], k_sb[slot], v_sb[slot], o_sb[slot], qbu, (h, q0), q_off=off, o_off=off))
+        slot_of = {i: head_order.index(units[i].tag[0]) % n_kv for i in range(len(units))}
 
-    def after_unit(i):
-        # 마지막 head는 꼬리를 줄이려고 unit마다, 나머지는 head 구간을 한 번에 내보낸다.
-        h, q0 = units[i].tag
-        un = units[i]
-        lo_, hi_ = seg[h]
-        if check:
-            # 분모(o_raw의 열 dh)를 [G, Tq]로 내보낸다. 128 query 부분 타일마다 한 열.
-            par = i % bufs.n_raw
-            ns_full = un.qbu // P
-            if ns_full > 0:
-                dma(den.ap(pattern=[[1, P], [P, ns_full]], offset=h * Tq + q0), bufs.o_raw[0:P, par, 0:ns_full, dh])
-            if un.qbu > ns_full * P:
-                w = un.qbu - ns_full * P
-                dma(den.ap(pattern=[[1, w], [1, 1]], offset=h * Tq + q0 + ns_full * P),
-                    bufs.o_raw[0:w, par, ns_full:ns_full + 1, dh])
-        if h == head_order[-1]:
-            dma(o_T[h * dh:(h + 1) * dh, q0:q0 + un.qbu], un.o[0:dh, un.o_off:un.o_off + un.qbu])
-        elif i == last_unit[h]:
-            dma(o_T[h * dh:(h + 1) * dh, lo_:hi_], un.o[0:dh, 0:hi_ - lo_])
+        def dma(dst, src):
+            nisa.dma_copy(dst=dst, src=src, **dma_kw)
 
-    bias = None
-    if bias_ap:
-        # 측정용: 같은 상수를 SBUF [P, 1]에 두고 읽게 해 실행 중 오프셋의 비용을 본다.
-        bias = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.memset(dst=bias, value=-float(score_max))
-    q_offset = None
-    if general:
-        q_offset = (neg, lambda u: d_off[0:P, slot_of[u], 0:lmax])
-    if len(units) > 0:
-        attention_pipeline(units, s, bufs, scale, 0.0 if general else score_max, hooks=hooks,
-                           after_unit=after_unit, depth=depth, bias=bias, q_offset=q_offset)
+        chunk_starts = list(range(0, nkt, kv_chunk))
+
+        def load_kv(h, slot, chunks=None):
+            # key 타일 kv_chunk개씩 나눠 올린다. 첫 MM1이 head 전체를 기다리지 않게 한다.
+            r0 = h * dh
+            nfull = Tk // P
+            for c0 in (chunk_starts if chunks is None else chunks):
+                c1 = min(nkt, c0 + kv_chunk)
+                k1 = min(Tk, c1 * P)
+                dma(k_sb[slot][0:dh, c0 * P:k1], k_T[r0:r0 + dh, c0 * P:k1])
+                if v_layout == "token":
+                    f1 = min(c1, nfull)
+                    if f1 > c0:
+                        dma(v_sb[slot][0:P, c0:f1, 0:dh],
+                            v.ap(pattern=[[GD, P], [P * GD, f1 - c0], [1, dh]], offset=c0 * P * GD + r0))
+                    if c1 > nfull:
+                        kr = Tk - nfull * P
+                        dma(v_sb[slot][0:kr, nfull, 0:dh], v[nfull * P:Tk, r0:r0 + dh])
+                else:
+                    # v_T[dh, key 타일] -> [key, dh]: HBM에서 SBUF로 들일 때 DMA가 전치한다.
+                    for kt in range(c0, c1):
+                        kr = s.key_rows(kt)
+                        nisa.dma_transpose(dst=v_sb[slot][0:kr, kt, 0:dh], src=v[r0:r0 + dh, kt * P:kt * P + kr])
+
+        def load_q(h, slot, a, b):
+            lo_ = seg[h][0]
+            dma(q_sb[slot][0:dh, a - lo_:b - lo_], q_T[h * dh:(h + 1) * dh, a:b])
+
+        def max_steps(u):
+            """unit u의 query별 정확한 최대 점수(스케일 전)를 구해 D에 쓰는 일을 작은 조각 목록으로 돌려준다.
+
+            점수를 query가 partition인 방향으로 다시 계산한다: stationary = q 타일 [dh, 128 query],
+            moving = k_T [dh, 512 key] -> [128 query, 512 key] (PSUM). Vector Engine이 free 축 최대값을
+            낸다. 조각마다 다른 반복에 넣고 PSUM 두 bank를 번갈아 써서 Tensor Engine이 제자리에서
+            Vector Engine을 기다리지 않게 한다(기다린 뒤에는 칩이 Tensor Engine을 한동안 반 속도로 묶는다).
+            """
+            un = units[u]
+            slot = slot_of[u]
+            steps_ = []
+            for t in range(_cdiv(un.qbu, P)):
+                qr = min(P, un.qbu - t * P)
+                c0q = un.q_off + t * P
+                for c in range(nkc):
+                    def chunk(c=c, qr=qr, c0q=c0q, t=t):
+                        w = min(MOV, Tk - c * MOV)
+                        xp = bufs.x_ps[(t * nkc + c) % 2]
+                        nisa.nc_matmul(dst=xp[0:qr, 0:w], stationary=q_sb[slot][0:dh, c0q:c0q + qr],
+                                       moving=k_sb[slot][0:dh, c * MOV:c * MOV + w], accumulate=False)
+                        nisa.tensor_reduce(dst=mx[0:qr, c:c + 1], op=nl.maximum, data=xp[0:qr, 0:w], axis=1)
+                    steps_.append(chunk)
+
+                def finalize(qr=qr, c0q=c0q):
+                    nisa.tensor_reduce(dst=mtile[0:qr, 0:1], op=nl.maximum, data=mx[0:qr, 0:nkc], axis=1)
+                    # D는 bf16이라 m이 반올림된다. m + |m|/256으로 올려 두면 반올림(<= |m|/512) 뒤에도 m 이상이라
+                    # 지수가 양수가 되지 않는다(최대 항 <= 1, 넘침 없음).
+                    nisa.tensor_scalar(dst=mpad[0:qr, 0:1], data=mtile[0:qr, 0:1], op0=nl.abs, operand0=0.0,
+                                       op1=nl.multiply, operand1=2.0 ** -8, engine=nisa.engine.vector)
+                    nisa.tensor_tensor(dst=mtile[0:qr, 0:1], data1=mtile[0:qr, 0:1], data2=mpad[0:qr, 0:1],
+                                       op=nl.add, engine=nisa.engine.vector)
+                    # 대각 블록: D[p, c0q + i] = m_i (p == i), 그 밖은 0. 단위 행렬의 열 i에 m을 곱한다.
+                    # (qr < 128이어도 128행 전부 쓴다. 단위 행렬의 아래 행은 0이고 mtile은 늘 유한하다.)
+                    nisa.tensor_scalar(dst=d_off[0:P, slot, c0q:c0q + qr], data=bufs.ident[0:P, 0:qr],
+                                       op0=nl.multiply, operand0=mtile[0:P, 0:1], engine=nisa.engine.vector)
+                steps_.append(finalize)
+            return steps_
+
+        # 적재 시점: head j의 q·K·V는 같은 버퍼를 쓰던 head j-n_kv의 마지막 MM2(반복 끝+depth)
+        # 다음 반복에 넣는다. 첫 head는 첫 unit에 필요한 것만 첫 MM1 앞에 두고 나머지는 미룬다.
+        span = unit_steps(units, s)
+        first = {}
+        last = {}
+        last_unit = {}
+        for i, (h, _) in enumerate(work):
+            first.setdefault(h, span[i][0])
+            last[h] = span[i][1]
+            last_unit[h] = i
+        hooks = {}
+
+        def at(g, fn):
+            hooks.setdefault(g, []).append(fn)
+
+        def head_inputs(h, slot):
+            load_q(h, slot, seg[h][0], seg[h][1])
+            load_kv(h, slot)
+
+        g_load = {}
+
+        if len(units) > 0:
+            h0 = head_order[0]
+            lo0, hi0 = seg[h0]
+            g_load[h0] = 0
+            if general:
+                # 최대값 사전 계산에 key 전체가 필요하므로 첫 head는 한꺼번에 올린다.
+                at(0, lambda: head_inputs(h0, 0))
+            else:
+                at(0, lambda: load_kv(h0, 0, chunks=chunk_starts[:1]))
+                at(0, lambda: load_q(h0, 0, lo0, min(hi0, lo0 + qb)))
+                if hi0 > lo0 + qb:
+                    at(min(1, last[h0]), lambda: load_q(h0, 0, lo0 + qb, hi0))
+                for c, c0 in enumerate(chunk_starts[1:], start=1):
+                    at(min(c, first[h0] + c0 // s.kgroup), lambda c0=c0: load_kv(h0, 0, chunks=[c0]))
+        for j, h in enumerate(head_order[1:], start=1):
+            if j < n_kv:
+                g = min(len(chunk_starts), first[h])
+            else:
+                g = last[head_order[j - n_kv]] + depth + 1
+            assert g <= first[h], "K/V buffer reuse would overwrite live data"
+            g_load[h] = g
+            at(g, lambda h=h, slot=j % n_kv: head_inputs(h, slot))
+        if general:
+            # unit u의 최대값 조각은 앞 unit이 도는 동안(그 head의 적재 뒤에) 고르게 나눠 넣고,
+            # u의 첫 MM1보다 앞서 끝나게 한다.
+            for u in range(len(units)):
+                h = units[u].tag[0]
+                hi_ = span[u][0]
+                lo_ = min(hi_, max(span[u - 1][0] if u > 0 else 0, g_load[h]))
+                fns = max_steps(u)
+                nwin = hi_ - lo_ + 1
+                for i, fn in enumerate(fns):
+                    at(lo_ + (i * nwin) // len(fns), fn)
+
+        def after_unit(i):
+            # 마지막 head는 꼬리를 줄이려고 unit마다, 나머지는 head 구간을 한 번에 내보낸다.
+            h, q0 = units[i].tag
+            un = units[i]
+            lo_, hi_ = seg[h]
+            if check:
+                # 분모(o_raw의 열 dh)를 [G, Tq]로 내보낸다. 128 query 부분 타일마다 한 열.
+                par = i % bufs.n_raw
+                ns_full = un.qbu // P
+                if ns_full > 0:
+                    dma(den.ap(pattern=[[1, P], [P, ns_full]], offset=h * Tq + q0), bufs.o_raw[0:P, par, 0:ns_full, dh])
+                if un.qbu > ns_full * P:
+                    w = un.qbu - ns_full * P
+                    dma(den.ap(pattern=[[1, w], [1, 1]], offset=h * Tq + q0 + ns_full * P),
+                        bufs.o_raw[0:w, par, ns_full:ns_full + 1, dh])
+            if h == head_order[-1]:
+                dma(o_T[h * dh:(h + 1) * dh, q0:q0 + un.qbu], un.o[0:dh, un.o_off:un.o_off + un.qbu])
+            elif i == last_unit[h]:
+                dma(o_T[h * dh:(h + 1) * dh, lo_:hi_], un.o[0:dh, 0:hi_ - lo_])
+
+        bias = None
+        if bias_ap:
+            # 측정용: 같은 상수를 SBUF [P, 1]에 두고 읽게 해 실행 중 오프셋의 비용을 본다.
+            bias = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.memset(dst=bias, value=-float(score_max))
+        q_offset = None
+        if general:
+            q_offset = (neg, lambda u: d_off[0:P, slot_of[u], 0:lmax])
+        if len(units) > 0:
+            attention_pipeline(units, s, bufs, scale, 0.0 if general else score_max, hooks=hooks,
+                               after_unit=after_unit, depth=depth, bias=bias, q_offset=q_offset)
+
+    # 이 커널은 코어당 반복 수가 많아지면 칩에서 모든 명령이 약 0.3 us씩 느려진다(원인은 규명하지 못했다).
+    #   측정(9216x9216 토큰, 버퍼 크기는 모두 같다):
+    #     head 8개  코어당 2592 반복  피크의 91.6%
+    #     head 12개 코어당 3888 반복  28.3%          head 16개 5184 반복  28.3%(15.65 ms)
+    #   600번 반복에서 시간이 소수점 둘째 자리까지 같으므로 스로틀이 아니다. 느린 경우 Tensor Engine 활성 86%에
+    #   MFU 28%, Scalar Engine 활성 56%로 엔진들이 서로를 기다린다. 명령 수 자체가 원인은 아니다: FFN 커널은
+    #   코어당 Tensor Engine 명령이 7.4만 개(토큰 18432)여도 98.1%다. 순서 고정 구간(no_reorder)을 잘게
+    #   나누는 것도 효과가 없었다.
+    # head를 구간으로 나눠 구간 사이에 물리 코어 장벽을 두면 제 속도가 난다(head 16개 15.65 -> 4.83 ms, 91.6%).
+    # 출력은 나누기 전과 같다.
+    per_head = nqb * s.ng
+    if seg_steps is None:
+        bounds = [0, G]
+    else:
+        heads_seg = max(1, (int(seg_steps) * n_prog) // per_head)
+        n_seg = _cdiv(G, heads_seg)
+        bounds = [(G * i) // n_seg for i in range(n_seg + 1)]
+    for i in range(len(bounds) - 1):
+        if i > 0:
+            lnc.core_barrier(o_T, (0, 1))
+        run_heads(bounds[i], bounds[i + 1])
+
     if check:
         return o_T, den
     return o_T

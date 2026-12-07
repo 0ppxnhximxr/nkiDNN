@@ -58,6 +58,36 @@ def _chip_temps():
         return []
 
 
+class ContextCache:
+    """프롬프트별 크로스 어텐션 K/V를 기억해 둔다.
+
+    K/V는 프롬프트에만 의존하므로 context가 같으면 다시 만들지 않는다. 샘플러가 조건·비조건을 따로
+    부르는 경우(두 context의 길이가 달라 한 배치로 묶지 못할 때)에는 호출마다 context가 번갈아
+    바뀌므로 하나만 기억하면 매번 다시 만들게 된다. 그래서 최근 것 몇 개를 둔다.
+    """
+
+    def __init__(self, multi, max_entries=8):
+        self.multi = multi
+        self.max_entries = max_entries
+        self._kv = {}
+        self.shapes = []        # 지금까지 본 context shape(처음 본 순서)
+        self.misses = 0
+
+    def get(self, context):
+        key = (tuple(context.shape), float(context.float().sum()), float(context.float().abs().max()))
+        if key in self._kv:
+            self._kv[key] = self._kv.pop(key)          # 가장 최근으로
+            return self._kv[key]
+        self.misses += 1
+        if list(context.shape) not in self.shapes:
+            self.shapes.append(list(context.shape))
+        kv = self.multi.prepare_context(context)
+        self._kv[key] = kv
+        while len(self._kv) > self.max_entries:
+            self._kv.pop(next(iter(self._kv)))
+        return kv
+
+
 class MultiCoreDiT:
     """같은 실행기를 장치마다 하나씩 올리고, 배치를 장치 수로 나눠 동시에 돌린다.
 
@@ -80,16 +110,24 @@ class MultiCoreDiT:
                       for i in range(len(self.devices))]
         self._warm = set()                 # 이미 한 번 돈 호출의 (종류, shape)
         self._cold_lock = threading.Lock()
+        self.prefer = list(range(len(self.devices)))   # 배치가 장치 수보다 작을 때 먼저 쓸 장치 순서
+        self.calibration = None
 
     def _bounds(self, batch):
-        """배치를 장치 수로 고르게 나눈 구간 [(장치 번호, 시작, 끝)]. 빈 구간은 뺀다."""
+        """배치를 장치 수로 고르게 나눈 구간 [(장치 번호, 시작, 끝)]. 빈 구간은 뺀다.
+
+        배치가 장치 수로 나누어떨어지지 않으면 prefer 순서의 앞쪽 장치가 하나씩 더 맡는다. 배치 1이면
+        prefer[0] 하나만 돈다(보정을 했다면 지속 속도가 가장 빠른 장치다).
+        """
         n = len(self.devices)
+        sizes = {dev: batch // n for dev in range(n)}
+        for dev in self.prefer[:batch % n]:
+            sizes[dev] += 1
         out, start = [], 0
-        for i in range(n):
-            size = batch // n + (1 if i < batch % n else 0)
-            if size:
-                out.append((i, start, start + size))
-            start += size
+        for dev in sorted(range(n), key=self.prefer.index):
+            if sizes[dev]:
+                out.append((dev, start, start + sizes[dev]))
+                start += sizes[dev]
         return out
 
     def _on(self, i, fn, *args):
@@ -179,6 +217,7 @@ class MultiCoreDiT:
                             "die": dies.pop() if len(dies) == 1 else None, "temp": temps})
             time.sleep(rest)
         self.calibration = results
+        self.prefer = sorted(range(len(self.devices)), key=lambda i: results[i]["sustained_ms"])
         return results
 
     def select(self, count):
@@ -189,6 +228,8 @@ class MultiCoreDiT:
         """
         import itertools
         cal = self.calibration
+        if cal is None:
+            raise RuntimeError("call calibrate() before select()")
         if count >= len(self.devices):
             return list(self.devices)
         best = None
@@ -205,6 +246,8 @@ class MultiCoreDiT:
         self.devices = [self.devices[i] for i in keep]
         self.runners = [self.runners[i] for i in keep]      # 나머지 실행기는 참조가 사라져 장치 메모리가 풀린다
         self.pools = [self.pools[i] for i in keep]
+        self.calibration = [cal[i] for i in keep]
+        self.prefer = sorted(range(len(keep)), key=lambda j: self.calibration[j]["sustained_ms"])
         self._warm.clear()
         return list(self.devices)
 

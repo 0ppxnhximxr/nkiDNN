@@ -366,7 +366,7 @@ def run(args, precision):
         os.makedirs(cap_dir, exist_ok=True)
 
     settings = {
-        "device_dit": DEVICE, "precision_dit": precision, "width": args.size, "height": args.size, "seed": args.seed,
+        "device_dit": DEVICE, "precision_dit": precision, "width": args.width, "height": args.height, "seed": args.seed,
         "steps": args.steps, "cfg": args.cfg, "sampler": args.sampler, "scheduler": args.scheduler,
         "denoise": 1.0, "prompt": PROMPT, "negative": NEGATIVE, "unet": UNET_NAME,
         "clip": CLIP_NAME, "clip_type": "stable_diffusion", "vae": VAE_NAME,
@@ -396,7 +396,7 @@ def run(args, precision):
         for prm in clip.cond_stage_model.parameters():
             te_dtype[str(prm.dtype)] = te_dtype.get(str(prm.dtype), 0) + prm.numel()
 
-        (latent,) = nodes.EmptyLatentImage().generate(args.size, args.size, 1)
+        (latent,) = nodes.EmptyLatentImage().generate(args.width, args.height, 1)
 
         cap = Capture(precision, args.capture_steps, args.block_step, args.blocks, capture)
         cap.attach(model.model.diffusion_model)
@@ -603,6 +603,8 @@ def main():
     p.add_argument("--stage", choices=["fp32", "bf16", "summary", "all"], required=True)
     p.add_argument("--out-root", default=os.path.expanduser("~/nkidnn/out"))
     p.add_argument("--size", type=int, default=1024)
+    p.add_argument("--width", type=int, default=0, help="0이면 --size")
+    p.add_argument("--height", type=int, default=0, help="0이면 --size")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=30)
     p.add_argument("--cfg", type=float, default=4.5)
@@ -627,6 +629,8 @@ def main():
         NEGATIVE = NEGATIVE if args.negative is None else args.negative
     if args.threads > 0:
         torch.set_num_threads(args.threads)
+    args.width = args.width or args.size
+    args.height = args.height or args.size
     args.capture_steps = [int(s) for s in args.capture_steps.split(",") if s]
     args.blocks = [int(s) for s in args.blocks.split(",") if s]
 
