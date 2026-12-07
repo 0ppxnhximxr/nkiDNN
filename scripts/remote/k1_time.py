@@ -52,14 +52,15 @@ def main():
     cases = sorted(c for c in cases if not a.filter or a.filter in c)
     for c in cases:
         models = {t: NrtpyModel.load_from_neff(os.path.join(a.dir, t, c, "kernel.neff")) for t in tags}
-        inputs = random_inputs(models[tags[0]], seed=0)
+        # 태그마다 입력을 만든다(seed 같음. 입력 목록이 같으면 값도 같고, 입력이 더 있는 NEFF(예: key_mask)도 잴 수 있다)
+        inputs = {t: random_inputs(models[t], seed=0) for t in tags}
         th0 = _throttle()
         mins = {t: [] for t in tags}
         means = {t: [] for t in tags}
         t0 = time.time()
         for _ in range(a.rounds):
             for t in tags:
-                st = models[t].benchmark(inputs=inputs, warmup_iter=a.warmup, benchmark_iter=a.iters, mode="device")
+                st = models[t].benchmark(inputs=inputs[t], warmup_iter=a.warmup, benchmark_iter=a.iters, mode="device")
                 mins[t].append(st.min_ms)
                 means[t].append(st.mean_ms)
         rec = {"case": c, "tags": tags, "rounds": a.rounds, "iters": a.iters, "throttle_before": th0,

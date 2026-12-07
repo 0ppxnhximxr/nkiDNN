@@ -317,8 +317,11 @@ def _spread(steps, n_slots, frac=1.0):
 # attn_front_fm
 # ---------------------------------------------------------------------------
 
-def attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, keep_d, presum, w_ring, rope, v_token, x_bytes=2, kind="layer"):
-    """partition당 SBUF 사용량 추정(바이트). x_bytes: 잔차 원소 크기(bf16 2, fp32 4). kind: 잔차 정규화(layer/rms)."""
+def attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, keep_d, presum, w_ring, rope, v_token, x_bytes=2, kind="layer",
+                          masked=False):
+    """partition당 SBUF 사용량 추정(바이트). x_bytes: 잔차 원소 크기(bf16 2, fp32 4). kind: 잔차 정규화(layer/rms).
+    masked: 키 마스크(key_mask)를 쓰면 꼬리 블록의 마스크 버퍼를 더한다(마스크 행 fp32, k용 RoPE 표 사본, bf16 행,
+    v 마스크 열. 이번 블록과 다음 블록 두 벌)."""
     Dt = D // P
     vg = attn_v_group(F)
     return (2 * 2 * Dt * tok_block                               # hn 두 벌
@@ -328,21 +331,22 @@ def attn_front_sbuf_bytes(D, F, tok_block, ln_chunk, keep_d, presum, w_ring, rop
             + (2 * 4 * tok_block * 2 if rope else 0)             # cos/sin 표 [P, 2, tb] fp32, 두 벌
             + 10 * 4 * F_MOV                                     # q/k 짝 하나의 fp32 임시값
             + 4 * 2 * 2 * tok_block                              # 출력 스테이징 bf16
-            + 4 * 4 * F // P)                                    # 정규화 가중치, 변조 벡터
+            + 4 * 4 * F // P                                     # 정규화 가중치, 변조 벡터
+            + ((2 * 4 + 2 * 8 + 2 * 2) * tok_block + 2 * 4 * _cdiv(tok_block, P) + 2 if masked else 0))
 
 
 FRONT_TOK_BLOCKS = (512, 384, 256, 128)   # 자동 계획이 고르는 토큰 블록 후보(선호 값보다 작은 것만 차례로)
 
 
 def attn_front_plan(D, F, rope, v_token, x_bytes=2, tok_block=None, ln_keep_d=None, w_ring=4, ln_presum=True,
-                    budget=SBUF_BYTES_TRN2, pref=512, kind="layer"):
+                    budget=SBUF_BYTES_TRN2, pref=512, kind="layer", masked=False):
     """attn_front_fm의 SBUF 계획 -> (tok_block, ln_chunk, ln_keep_d, bytes). 커널이 추적 단계에서 같은 함수를 부른다.
 
     지정하지 않은 값(None)은 SBUF(budget)에 들어가는 것 가운데 고른다: 토큰 블록은 pref부터 FRONT_TOK_BLOCKS의
     더 작은 값 순서, 같은 블록 안에서는 평균 뺀 값 보관(ln_keep_d)을 켠 쪽을 먼저(ffn_plan과 같은 순서: 블록이 클수록
     가중치를 덜 다시 읽는다). 하나도 들어가지 않으면 가장 작은 조합과 그 바이트를 돌려준다(커널이 assert로 멈춘다).
     Anima(D=F=2048)는 bf16·fp32 잔차 모두 (512, 512, True)로 예전 고정값과 같다. MOSS 폭(D=F=3072, q·k·v + RoPE,
-    bf16 잔차)은 (512, 512, False, 192,896 B)다.
+    bf16 잔차)은 (512, 512, False, 192,896 B)다. masked: 키 마스크 버퍼를 더해 센다(attn_front_sbuf_bytes).
     """
     blocks = [tok_block] if tok_block is not None else [pref] + [t for t in FRONT_TOK_BLOCKS if t < pref]
     keeps = [ln_keep_d] if ln_keep_d is not None else [True, False]
@@ -351,12 +355,13 @@ def attn_front_plan(D, F, rope, v_token, x_bytes=2, tok_block=None, ln_keep_d=No
     for tb in blocks:
         for keep in keeps:
             c = min(LN_CHUNK, tb)
-            need = attn_front_sbuf_bytes(D, F, tb, c, keep, ln_presum, w_ring, rope, v_token, x_bytes, kind)
+            need = attn_front_sbuf_bytes(D, F, tb, c, keep, ln_presum, w_ring, rope, v_token, x_bytes, kind, masked)
             if need <= budget:
                 return tb, c, keep, need
     tb, keep = blocks[-1], keeps[-1]
     c = min(LN_CHUNK, tb)
-    return tb, c, keep, attn_front_sbuf_bytes(D, F, tb, c, keep, ln_presum, w_ring, rope, v_token, x_bytes, kind)
+    return tb, c, keep, attn_front_sbuf_bytes(D, F, tb, c, keep, ln_presum, w_ring, rope, v_token, x_bytes, kind,
+                                              masked)
 
 
 @nki.jit
@@ -365,7 +370,7 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
                   tok_block="auto", w_ring="auto", x_dma_split="auto", ln_presum=True, ln_keep_d=None, rsqrt_engine="scalar",
                   store_dma="qk_sw", w_dma=None, store_merge=True, qk_stat="pe", ln_sum_on_pe=False,
                   ln_presum_engine="vector", ln_spread=1.0, psum_ring=False, v_last=True, qk_defer=None,
-                  qk_store=None, first_block=None, x_dma="auto", x_norm="layer"):
+                  qk_store=None, first_block=None, x_dma="auto", x_norm="layer", key_mask=None, mask_tail=None):
     """residual -> (q, k, v). 반환: 요청한 출력의 튜플, (q, k, v) 순서에서 가중치를 준 것만.
 
     x_T:      [D, T] HBM bf16 또는 fp32. T = B * L(샘플당 토큰), 샘플마다 토큰이 연속이다. fp32면 LayerNorm을
@@ -407,6 +412,18 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
              정규화 조각은 nkidnn/kernels/norm.py의 PhaseNorm(attn_proj 변종)이다.
     x_dma:    LayerNorm x 적재의 DMA 경로(_dma_kw: None, "sync", "act", "static"). "auto"는 bf16 잔차면 None(컴파일러
              기본, 가중치와 같은 software DGE 큐), fp32 잔차면 X32_DMA_DEFAULT다.
+    key_mask: HBM [B, L] fp32(1 유효, 0 채움) 또는 None(마스크 없음: 넣기 전과 같은 명령열). 실행 중 입력이다.
+             마스크가 0인 토큰의 k와 v 출력을 정확히 0(부호 무관)으로 낸다. q는 건드리지 않고, 유효 토큰의 q·k·v는
+             마스크 없는 실행과 비트 단위로 같다. 어텐션 커널(attention2_fm의 key_mask)의 계약 "마스크가 0인 키의 k_T 열과
+             v 행은 호출자가 정확히 0으로 둔다"를 이 커널이 지킨다. v는 토큰 우선(v_layout="token")이어야 한다.
+             꼬리 구간 [L - mask_tail, L) 밖의 마스크 값은 읽지 않는다(유효로 본다. attention2_fm과 같다).
+             방법(꼬리에 걸치는 토큰 블록에서만): 마스크 행을 partition 보폭 0 DMA로 [128, 블록] fp32에 싣는다(꼬리 밖은 1).
+             k는 RoPE 표 cos·sin에 마스크를 곱한 사본으로 RoPE를 걸어(블록마다 VectorE 두 명령) 채운 토큰이 0이 된다.
+             RoPE가 없으면 rstd(또는 출력)에 마스크를 곱한다. v는 PSUM을 비우는 ScalarE 복사의 partition별 scale에
+             마스크 열을 넣는다(명령이 늘지 않는다). 그 열은 bf16 마스크 행을 1열 행렬곱으로 전치해 만든다(128토큰마다 하나).
+             다음 블록의 마스크 준비는 이번 블록 일 사이에 끼운다(DMA는 블록 처음, VectorE·Tensor Engine 일은 중간).
+    mask_tail: 마스크가 1이 아닐 수 있는 샘플 끝 토큰 수(컴파일 시점 값, None이면 L). attention2_fm의 같은 인자와
+             단위가 같다(샘플당 key 수). 이 구간에 걸치는 토큰 블록만 위 일을 한다.
     """
     D, T = x_T.shape
     B = scale1p.shape[0]
@@ -452,6 +469,15 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
     bf16, fp32 = nl.bfloat16, nl.float32          # bf16: hn, q/k/v 출력. 잔차 x_T는 bf16 또는 fp32
     assert x_T.dtype in (bf16, fp32), "x_T must be bf16 or fp32"
     x_bytes = 4 if x_T.dtype == fp32 else 2
+    masked = key_mask is not None
+    m_ts = 0
+    if masked:
+        assert tuple(key_mask.shape) == (B, L) and key_mask.dtype == fp32, "key_mask must be [B, L] fp32 (L tokens/sample)"
+        assert wv_t is None or v_token, "key_mask: v must be token-major (v_layout='token')"
+        assert wk_t is not None or wv_t is not None, "key_mask: no k or v projection to mask"
+        m_len = L if mask_tail is None else int(mask_tail)
+        assert 0 < m_len <= L, "mask_tail must be in (0, tokens per sample]"
+        m_ts = L - m_len                          # 샘플 안 꼬리 시작 위치
     pref = None
     if tok_block == "auto":
         v_only = len(qk) == 0 and not v_token
@@ -463,7 +489,7 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
         x_dma_split = X32_FRONT["x_dma_split"] if x_bytes == 4 else 4
     budget = sbuf_budget()
     tok_block, ln_chunk, ln_keep_d, need = attn_front_plan(D, F, rope, v_token, x_bytes, tok_block, ln_keep_d, w_ring,
-                                                           ln_presum, budget, pref or 512, x_norm)
+                                                           ln_presum, budget, pref or 512, x_norm, masked)
     assert need <= budget, (
         f"attn_front_fm SBUF per partition: need ~{need} B > {budget} B (tok_block {tok_block}, ln_keep_d {ln_keep_d}); "
         "lower tok_block")
@@ -541,6 +567,69 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
         load_vectors()
 
     inv_hd = 1.0 / head_dim
+
+    # ---- 키 마스크(key_mask): 꼬리 블록에서 채운 토큰의 k·v를 0으로(docstring의 key_mask 참고)
+    k_rope = rope and wk_t is not None
+    one_bf = None
+    if masked and v_token:
+        one_bf = nl.ndarray((1, 1), dtype=bf16, buffer=nl.sbuf)
+        nisa.memset(dst=one_bf, value=1.0)
+
+    def mask_load(t0, tb):
+        """블록이 꼬리에 걸치면 마스크 행 [P, tb] fp32(partition 128개에 같은 행, 꼬리 밖은 1)를 싣는다. 아니면 None."""
+        rngs = []
+        for off, n, b in _segments(t0, tb, L):
+            p0 = t0 + off - b * L
+            lo = max(p0, m_ts)
+            if lo < p0 + n:
+                rngs.append((off + lo - p0, p0 + n - lo, b * L + lo))
+        if not rngs:
+            return None
+        mrow = nl.ndarray((P, tok_block), dtype=fp32, buffer=nl.sbuf)
+        a = 0
+        for o, n, src0 in rngs:
+            if o > a:
+                nisa.memset(dst=mrow[0:P, a:o], value=1.0)
+            nisa.dma_copy(dst=mrow[0:P, o:o + n], src=key_mask.ap(pattern=[[0, P], [1, n]], offset=src0))
+            a = o + n
+        if a < tb:
+            nisa.memset(dst=mrow[0:P, a:tb], value=1.0)
+        return {"row": mrow, "tb": tb}
+
+    def mask_vec(mk, cs_blk):
+        """VectorE 일: k용 RoPE 표 사본 cs * m(유효 토큰은 cos·sin 그대로, 채운 토큰은 0), v 열을 만들 bf16 행."""
+        tb = mk["tb"]
+        if k_rope:
+            csk = nl.ndarray((P, 2, tok_block), dtype=fp32, buffer=nl.sbuf)
+            for w_i in (0, 1):
+                nisa.tensor_tensor(dst=csk[0:P, w_i, 0:tb], data1=cs_blk[0:P, w_i, 0:tb], data2=mk["row"][0:P, 0:tb],
+                                   op=nl.multiply)
+            mk["cs_k"] = csk
+        if v_token:
+            rb = nl.ndarray((1, tok_block), dtype=bf16, buffer=nl.sbuf)     # 0/1은 bf16에서 정확하다
+            nisa.tensor_copy(dst=rb[0:1, 0:tb], src=mk["row"][0:1, 0:tb], engine=nisa.engine.vector)
+            mk["row_bf"] = rb
+
+    def mask_col(mk):
+        """Tensor Engine 일: 토큰이 partition인 v 마스크 열 [P, 128토큰 타일]. 행 [1, 128]을 stationary, 1을 moving으로
+        둔 수축 1짜리 1열 행렬곱이 전치다."""
+        if not v_token:
+            return
+        tb = mk["tb"]
+        nsub = _cdiv(tb, P)
+        ps = psum_main.take()
+        for j in range(nsub):
+            ssz = min(P, tb - j * P)
+            nisa.nc_matmul(dst=ps[0:ssz, j:j + 1], stationary=mk["row_bf"][0:1, j * P:j * P + ssz],
+                           moving=one_bf[0:1, 0:1], accumulate=False)
+        mcol = nl.ndarray((P, _cdiv(tok_block, P)), dtype=fp32, buffer=nl.sbuf)
+        nfull = tb // P
+        if nfull > 0:
+            nisa.tensor_copy(dst=mcol[0:P, 0:nfull], src=ps[0:P, 0:nfull], engine=nisa.engine.vector)
+        if nfull < nsub:
+            r = tb - nfull * P
+            nisa.tensor_copy(dst=mcol[0:r, nfull:nsub], src=ps[0:r, nfull:nsub], engine=nisa.engine.vector)
+        mk["col"] = mcol
 
     def store(nm, src_sb, rows, t0, n):
         """특징 우선 출력: src_sb의 partition 구간을 특징 행으로 쓴다. rows: [(src partition, 특징 행, 행 수)].
@@ -650,10 +739,19 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
     if qk_store is None:
         # RoPE가 있으면 절반씩(앞 절반 저장이 뒤 절반 계산을 기다리지 않게), 없으면 head마다 한 번(DMA 수 절반)
         qk_store = "half" if rope else "pair"
+    mk_next = None
+    if masked and len(blocks) > 0:
+        mk_next = mask_load(*blocks[0])
+        if mk_next is not None:
+            mask_vec(mk_next, cs_next)
+            mask_col(mk_next)
+    u_vec = len(units) // 2                       # 다음 블록 마스크의 VectorE 일, 그 두 단위 뒤에 Tensor Engine 일
+    u_col = min(len(units) - 1, u_vec + 2)
     for bi, (t0, tb) in enumerate(blocks):
         tiles = _tok_tiles(tb)
         hn_sb = hn_bufs[bi % 2]
         cs = cs_next
+        mk, mk_next = mk_next, None
         nxt = []
         if bi + 1 < len(blocks):
             nxt = ln.phases(hn_bufs[(bi + 1) % 2], *blocks[bi + 1], fold=ln_presum)
@@ -663,10 +761,24 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
                 f()
             if ui == 0 and rope and bi + 1 < len(blocks):
                 cs_next = load_cs(*blocks[bi + 1])
+            if masked and bi + 1 < len(blocks):
+                if ui == 0:
+                    mk_next = mask_load(*blocks[bi + 1])
+                if mk_next is not None and ui == u_vec:
+                    mask_vec(mk_next, cs_next)
+                if mk_next is not None and ui == u_col:
+                    mask_col(mk_next)
             if kind == "vt":
-                def evac(ps, s0, ssz, g=g, t0=t0):
+                mcol = None if mk is None else mk["col"]
+
+                def evac(ps, s0, ssz, g=g, t0=t0, mcol=mcol):
                     v_sb = nl.ndarray((P, vg), dtype=bf16, buffer=nl.sbuf)
-                    nisa.activation(dst=v_sb[0:ssz, 0:vg], op=nl.copy, data=ps)
+                    if mcol is None:
+                        nisa.activation(dst=v_sb[0:ssz, 0:vg], op=nl.copy, data=ps)
+                    else:
+                        # 채운 토큰(partition)은 scale 0: 출력이 정확히 0, 유효 토큰은 scale 1로 값이 그대로다
+                        j = s0 // P
+                        nisa.activation(dst=v_sb[0:ssz, 0:vg], op=nl.copy, data=ps, scale=mcol[0:ssz, j:j + 1])
                     store_v_tm(v_sb, t0 + s0, ssz, g)
                 vstream.tile_tm(hn_sb, 0, tb, evac)
                 continue
@@ -679,10 +791,17 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
                         nisa.activation(dst=o_sb[0:P, n0:n0 + nsz], op=nl.copy, data=acc[n][0:P, 0:nsz])
                     store(nm, o_sb, [(0, (2 * g + part) * P, P)], t0, tb)
                 continue
-            fin = _qk_pair(nm, g, acc_a, acc_b, tiles, nw is not None, rope, norm_cols.get(nm), cs, blk_ones,
+            cs_u, kmask = cs, None
+            if mk is not None and nm == "k":
+                # k: RoPE가 있으면 마스크를 곱한 표로 RoPE를 건다(채운 토큰은 0). 없으면 마무리에서 마스크를 곱한다.
+                if k_rope:
+                    cs_u = mk["cs_k"]
+                else:
+                    kmask = mk["row"]
+            fin = _qk_pair(nm, g, acc_a, acc_b, tiles, nw is not None, rope, norm_cols.get(nm), cs_u, blk_ones,
                            inv_hd, norm_eps, store_pair if qk_store == "pair" else None,
                            lambda nm_, sb, part, g_, t0_, n_: store(nm_, sb, pair_rows(g_, part), t0_, n_),
-                           t0, tb, tok_block, bf16, rsqrt_engine, qk_stat, psum_main)
+                           t0, tb, tok_block, bf16, rsqrt_engine, qk_stat, psum_main, kmask)
             pending.append(fin)
             while len(pending) > qk_defer:
                 pending.pop(0)()
@@ -693,8 +812,11 @@ def attn_front_fm(x_T, scale1p, shift, wq_t=None, wk_t=None, wv_t=None, q_norm_w
 
 
 def _qk_pair(nm, g, acc_a, acc_b, tiles, norm, rope, cols, cs, blk_ones, inv_hd, norm_eps, store_pair, store_half,
-             t0, tb, tok_block, bf16, rsqrt_engine="scalar", qk_stat="pe", psum=None):
+             t0, tb, tok_block, bf16, rsqrt_engine="scalar", qk_stat="pe", psum=None, kmask=None):
     """짝 배치 타일 A(앞 절반), B(뒤 절반)의 PSUM을 RMSNorm, RoPE를 걸어 bf16으로 내보낸다.
+
+    kmask: RoPE가 없는 k의 키 마스크 행 [P, tb] fp32(None이면 없음). 출력에 곱한다(RMSNorm이면 rstd에 곱해 명령 하나).
+    RoPE가 있으면 호출자가 마스크를 곱한 cs를 넘기고 kmask는 None이다.
 
     outA = rstd * (A*w_lo*cos - B*w_hi*sin),  outB = rstd * (B*w_hi*cos + A*w_lo*sin)
 
@@ -759,7 +881,11 @@ def _qk_pair(nm, g, acc_a, acc_b, tiles, norm, rope, cols, cs, blk_ones, inv_hd,
             n0, nsz = st["n0"], st["nsz"]
             if "plain" in st:
                 for o, dst in zip(st["plain"], (out_a, out_b)):
-                    nisa.tensor_copy(dst=dst[0:P, n0:n0 + nsz], src=o[0:P, 0:nsz])
+                    if kmask is None:
+                        nisa.tensor_copy(dst=dst[0:P, n0:n0 + nsz], src=o[0:P, 0:nsz])
+                    else:
+                        nisa.tensor_tensor(dst=dst[0:P, n0:n0 + nsz], data1=o[0:P, 0:nsz],
+                                           data2=kmask[0:P, n0:n0 + nsz], op=nl.multiply)
                 continue
             rstd = None
             if norm:
@@ -770,6 +896,11 @@ def _qk_pair(nm, g, acc_a, acc_b, tiles, norm, rope, cols, cs, blk_ones, inv_hd,
                                    accumulate=(i > 0), is_stationary_onezero=True)
                 rstd = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.sbuf)
                 _rsqrt(rstd[0:P, 0:nsz], ss[0:P, 0:nsz], inv_hd, norm_eps, rsqrt_engine)
+                if kmask is not None:
+                    rstd_m = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=rstd_m[0:P, 0:nsz], data1=rstd[0:P, 0:nsz], data2=kmask[0:P, n0:n0 + nsz],
+                                       op=nl.multiply)
+                    rstd = rstd_m
             if "ps" in st:
                 for part, (pp, dst) in enumerate(zip(st["ps"], (out_a, out_b))):
                     nisa.scalar_tensor_tensor(dst=dst[0:P, n0:n0 + nsz], data=pp, op0=nl.multiply,
