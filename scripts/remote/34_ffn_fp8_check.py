@@ -206,6 +206,8 @@ def stage_check(args):
             upd32, upd16 = upd32[p1], upd16[p1]
             imp = {"h": imp["h"][p1], "g": imp["g"][p2]}
         x32 = x_T.astype(np.float32)
+        if args.x_fp32:
+            x_T = x32
         entry = {"g_absmax_fp32": g_amax, "h_absmax_fp32": h_amax, "bf16_upd": rel_l2(upd16, upd32),
                  "ref_s": round(t_ref, 1), "schemes": {}}
         log(f"[block {bi}] torch refs in {t_ref:.0f}s | |h|max {h_amax:.1f} |g|max {g_amax:.1f} | "
@@ -301,6 +303,7 @@ def main():
     p.add_argument("--n-prot1", type=int, default=0)
     p.add_argument("--n-prot2", type=int, default=0)
     p.add_argument("--prot-mode", choices=["both", "x"], default="both", help="x: 활성값의 나머지만 싣는다")
+    p.add_argument("--x-fp32", action="store_true", help="잔차를 fp32로 넘긴다(값은 캡처의 bf16 값 그대로)")
     p.add_argument("--wrong", action="store_true")
     p.add_argument("--perm", action="store_true", help="특징을 중요도 순으로 바꿔 보호 특징이 중요한 특징이 되게 한다")
     p.add_argument("--sums", action="store_true", help="토큰 합 출력(sums=True)도 검증한다")

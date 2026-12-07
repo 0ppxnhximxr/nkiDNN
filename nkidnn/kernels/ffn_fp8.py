@@ -330,38 +330,39 @@ def ffn_half_fp8_ref(x_T, w1_hi, w2_hi, vec, batch=1, a2_max=240.0, a2_min=None,
 
 
 def ffn_fp8_sbuf_bytes(D, H, B, tok_block, ln_chunk, ln_keep_d, w_ring, w_chunk=W_CHUNK, out_bytes=2,
-                       ln_presum=True, n_prot1=0, n_prot2=0):
+                       ln_presum=True, n_prot1=0, n_prot2=0, x_bytes=2):
     """partition당 SBUF 사용량 추정(바이트). 커널이 한 번만 잡는 버퍼와 루프 안 임시값의 회전분을 센다."""
     Dt, Ht = D // P, H // P
     Dte, Hte = Dt + Dt % 2, Ht + Ht % 2
     _, nv = vec_columns(Dt, Ht, B, True, True, True)
     return ((n_prot2 // P + Hte) * tok_block           # 은닉 g8 (fp8)
             + (n_prot1 // P + Dte) * tok_block         # 첫 층 입력 h8 (fp8)
-            + 2 * Dt * tok_block                       # x 블록 (bf16)
+            + x_bytes * Dt * tok_block                 # x 블록 (bf16이면 2바이트, fp32면 4바이트)
             + (0 if ln_presum else 2 * Dt * ln_chunk)  # 제곱 (bf16, 미리 더하기를 안 쓸 때만)
             + (4 * Dt * ln_chunk if ln_keep_d else 0)  # 평균을 뺀 값 (fp32)
             + 2 * w_ring * w_chunk * P                 # 가중치 링 두 개 (fp8)
             + 8 * 4 * ln_chunk                         # LN 임시값 (fp32)
-            + 2 * (2 + out_bytes) * tok_block          # residual 재적재, 출력 스테이징
+            + 2 * (x_bytes + out_bytes) * tok_block    # residual 재적재, 출력 스테이징
             + 6 * 4 * F_MOV                            # 은닉 g, 갱신항 임시값 (fp32) 회전분
             + 4 * nv + 2 * P + 4 * P)                  # 묶음 벡터, 1 행렬
 
 
 def ffn_fp8_plan(D, H, B, tok_block=None, ln_keep_d=None, w_ring=8, w_chunk=W_CHUNK, budget=SBUF_BYTES_TRN2,
-                 out_bytes=2, ln_presum=True, n_prot1=0, n_prot2=0):
+                 out_bytes=2, ln_presum=True, n_prot1=0, n_prot2=0, x_bytes=2):
     """(tok_block, ln_chunk, ln_keep_d, bytes). 지정하지 않은 값은 SBUF에 들어가는 가장 빠른 쪽으로 고른다."""
     blocks = [tok_block] if tok_block is not None else [512, 384, 256, 128]
     keeps = [ln_keep_d] if ln_keep_d is not None else [True, False]
     for tb in blocks:
         for keep in keeps:
             c = min(LN_CHUNK, tb)
-            need = ffn_fp8_sbuf_bytes(D, H, B, tb, c, keep, w_ring, w_chunk, out_bytes, ln_presum, n_prot1, n_prot2)
+            need = ffn_fp8_sbuf_bytes(D, H, B, tb, c, keep, w_ring, w_chunk, out_bytes, ln_presum, n_prot1, n_prot2,
+                                      x_bytes)
             if need <= budget:
                 return tb, c, keep, need
     tb, keep = blocks[-1], keeps[-1]
     c = min(LN_CHUNK, tb)
     return tb, c, keep, ffn_fp8_sbuf_bytes(D, H, B, tb, c, keep, w_ring, w_chunk, out_bytes, ln_presum,
-                                           n_prot1, n_prot2)
+                                           n_prot1, n_prot2, x_bytes)
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +449,8 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
                     lead=0, sums=False, x_dma=None, prot_mode="both"):
     """DiT feed-forward 반쪽(FP8 행렬곱). 반환: 갱신된 residual [D, T], x_T와 같은 dtype(bf16).
 
-    x_T:   [D, T] HBM bf16. T = batch * (샘플당 토큰), 샘플마다 토큰이 연속 구간이다.
+    x_T:   [D, T] HBM bf16 또는 fp32. T = batch * (샘플당 토큰), 샘플마다 토큰이 연속 구간이다. fp32면 잔차를
+           반올림 없이 읽고 쓴다(출력도 fp32). 잔차 값이 커서 bf16 저장의 반올림이 통과 오차의 절반을 만든다.
     w1q:   [128, H/128 * n_kt1, 128] fp8, fp8_tile_weight(W1q, n_prot=n_prot1). n_kt1 = 짝수(D/128) + 2*n_prot1/128
     w2q:   [128, D/128 * n_kt2, 128] fp8, fp8_tile_weight(W2q, n_prot=n_prot2)
            둘 다 uint8/int8이면 비트를 그대로 fmt의 FP8로 다시 해석한다(torch에서 부를 때).
@@ -504,8 +506,12 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     assert tuple(vecs.shape) == (P, nv), f"vecs must be [128, {nv}] (ffn_fp8_pack_vectors)"
     act_op = ACTIVATIONS[act]
     tok_per_sample = T // B
-    bf16 = x_T.dtype
+    xdt = x_T.dtype                    # 잔차의 dtype (bf16 또는 fp32)
+    bf16 = nl.bfloat16                 # 통계 행렬곱에 넣는 조각의 dtype
     fp32 = nl.float32
+    assert xdt in (bf16, fp32), "x_T must be bf16 or fp32"
+    x32 = xdt == fp32
+    assert ln_presum or not x32, "fp32 residual needs ln_presum=True (statistics matmuls take bf16 pieces)"
     f8 = _nl_fp8(fmt)
     # torch에는 옛 e4m3 형식이 없어서 가중치를 uint8 비트로 받는다. 같은 크기라 보기만 바꾼다.
     if w1q.dtype != f8:
@@ -521,7 +527,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     # ---- SBUF 계획. 넘치면 컴파일러 할당기가 NCC_INLA001로 죽고 시뮬레이터는 잡지 못하므로 여기서 먼저 막는다.
     tok_block, ln_chunk, ln_keep_d, sbuf_need = ffn_fp8_plan(
         D, H, B, tok_block, ln_keep_d, w_ring, w_chunk, nl.tile_size.sbuf_fmax_bytes,
-        4 if out_dtype is not None else 2, ln_presum, n_prot1, n_prot2)
+        4 if (out_dtype is not None or x32) else 2, ln_presum, n_prot1, n_prot2, 4 if x32 else 2)
     assert sbuf_need <= nl.tile_size.sbuf_fmax_bytes, (
         f"SBUF per partition: need ~{sbuf_need} B > {nl.tile_size.sbuf_fmax_bytes} B; lower tok_block or w_ring")
     TB = tok_block
@@ -577,7 +583,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
         nisa.memset(dst=h8buf[0:P, G1 + Dt, 0:TB], value=0.0)
     if Ht % 2:
         nisa.memset(dst=g8buf[0:P, G2 + Ht, 0:TB], value=0.0)
-    x_sb = nl.ndarray((P, Dt, TB), dtype=bf16, buffer=nl.sbuf)       # 블록 전체(다음 블록 것을 첫 행렬곱 중에 싣는다)
+    x_sb = nl.ndarray((P, Dt, TB), dtype=xdt, buffer=nl.sbuf)        # 블록 전체(다음 블록 것을 첫 행렬곱 중에 싣는다)
     d_sb = nl.ndarray((P, Dt, ln_chunk), dtype=fp32, buffer=nl.sbuf) if ln_keep_d else None
     w1_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=f8, buffer=nl.sbuf)
     w2_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=f8, buffer=nl.sbuf)
@@ -670,7 +676,13 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
 
             def s1_mm(csz=csz, st=st, xk=xk, use_fold=use_fold):
                 s1 = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.psum)
-                col_sum_bcast(s1, st["s1_parts"] if use_fold else [xk(k) for k in range(Dt)], csz)
+                if use_fold or not x32:
+                    col_sum_bcast(s1, st["s1_parts"] if use_fold else [xk(k) for k in range(Dt)], csz)
+                else:
+                    # fp32 잔차를 접지 않고 바로 더한다(첫 블록): fp32 행렬곱, stationary는 1 행렬
+                    for k in range(Dt):
+                        nisa.nc_matmul(dst=s1[0:P, 0:csz], stationary=ones32[0:P, 0:P], moving=xk(k),
+                                       accumulate=(k > 0), is_stationary_onezero=True)
                 st["s1"] = s1
             S["s1"].append(s1_mm)
 
@@ -858,7 +870,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
 
         def before2(j, sched2=sched2, t0=t0, tb=tb):
             run_all(sched2.get(j, []))
-            xr = nl.ndarray((P, TB), dtype=bf16, buffer=nl.sbuf)
+            xr = nl.ndarray((P, TB), dtype=xdt, buffer=nl.sbuf)
             nisa.dma_copy(dst=xr[0:P, 0:tb], src=x_T[j * P:(j + 1) * P, t0:t0 + tb])
             xres[j] = xr
 

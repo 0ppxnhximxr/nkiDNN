@@ -249,6 +249,8 @@ def main():
     p.add_argument("--selftest", action="store_true")
     p.add_argument("--tag", default="")
     p.add_argument("--w-file", default=os.path.join(OUT, "fp8_gptq_e4m3.safetensors"), help="plan gptq가 쓸 가중치")
+    p.add_argument("--residual", choices=["base", "fp32"], default="base",
+                   help="fp32: 잔차 스트림만 FP32로 둔다(가중치와 행렬곱 입력은 --base 그대로)")
     args = p.parse_args()
     if args.selftest:
         return selftest()
@@ -267,6 +269,14 @@ def main():
         if args.base == "bf16":
             del model
             model = cp2.build_model(sd, dtype=torch.bfloat16, device=dev)
+        if args.residual == "fp32":
+            embed = model.embed_input
+
+            def embed_fp32(xx, padding_mask=None):
+                tokens, grid = embed(xx, padding_mask)
+                return tokens.float(), grid
+            model.embed_input = embed_fp32
+        result["residual"] = args.residual
         base_out = model(x, t, ctx).float()
         result["base_vs_fp32"] = rel_l2(base_out, out32)
         print(json.dumps({k: v for k, v in result.items() if k != "configs"}), flush=True)
@@ -302,7 +312,8 @@ def main():
             result["configs"].append(entry)
             print(json.dumps(entry), flush=True)
 
-    path = os.path.join(OUT, f"fp8_sim_{args.plan}_{args.base}_b{args.batch}{args.tag}.json")
+    res_tag = "_res32" if args.residual == "fp32" else ""
+    path = os.path.join(OUT, f"fp8_sim_{args.plan}_{args.base}{res_tag}_b{args.batch}{args.tag}.json")
     with open(path, "w") as f:
         json.dump(result, f, indent=1)
     print("saved", path)

@@ -49,6 +49,9 @@ CASES = {
     # 그래서 기준값과 거의 정확히 맞아야 하는, 데이터 경로 전체의 날카로운 검사가 된다.
     "prot_full": (256, 512, 1024, 2, {"n_prot1": 256, "n_prot2": 512, "tight": True}),
     "wrong": (256, 512, 1024, 2, {"wrong": True}),
+    # 잔차를 fp32로 읽고 쓴다(bf16으로 표현되지 않는 값을 넣는다)
+    "x32": (384, 640, 1000, 2, {"x32": True}),
+    "x32_prot": (256, 512, 1024, 2, {"x32": True, "n_prot1": 256, "prot_mode": "x", "a2_sub": True, "o2_bias": True}),
     # 활성값의 나머지만 싣는 보호(가중치는 hi만). 첫 층 전부, 둘째 층 절반
     "prot_x": (256, 512, 1000, 2, {"n_prot1": 256, "n_prot2": 256, "prot_mode": "x"}),
     "prot_x_odd": (384, 640, 700, 1, {"n_prot1": 256, "n_prot2": 512, "prot_mode": "x", "a2_sub": True, "o2_bias": True}),
@@ -60,7 +63,7 @@ def make_inputs(D, H, T, B, opts, rng):
     x = rng.standard_normal((B, ts, D)).astype(np.float32) * 300
     x += rng.standard_normal((B, ts, 1)).astype(np.float32) * 100
     x[:, :, :4] *= 30                                   # 큰 채널 몇 개(실제 residual처럼)
-    x_T = x.transpose(2, 0, 1).reshape(D, T).astype(BF16)
+    x_T = np.ascontiguousarray(x.transpose(2, 0, 1).reshape(D, T)).astype(np.float32 if opts.get("x32") else BF16)
     scale1p = (1 + rng.standard_normal((B, D)) * 2).astype(np.float32)
     shift = (rng.standard_normal((B, D)) * 2).astype(np.float32)
     gate = (rng.standard_normal((B, D)) * 5).astype(np.float32)

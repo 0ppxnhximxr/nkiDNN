@@ -43,6 +43,7 @@ def main():
     p.add_argument("--n-prot1", type=int, default=0)
     p.add_argument("--n-prot2", type=int, default=0)
     p.add_argument("--prot-mode", choices=["both", "x"], default="both")
+    p.add_argument("--x-fp32", action="store_true", help="잔차를 fp32로 읽고 쓴다")
     p.add_argument("--stage", choices=["all", "compile"], default="all")
     args = p.parse_args()
     D, H, T, B = args.D, args.H, args.tokens, args.batch
@@ -61,7 +62,9 @@ def main():
     import nki
     from nkidnn.kernels.ffn_fp8 import ffn_fp8_prepare, ffn_half_fp8_fm
     rng = np.random.default_rng(0)
-    x_T = (rng.standard_normal((D, T)) * 300).astype(np.float32).astype(ml_dtypes.bfloat16)
+    x_T = (rng.standard_normal((D, T)) * 300).astype(np.float32)
+    if not args.x_fp32:
+        x_T = x_T.astype(ml_dtypes.bfloat16)
     w1 = (rng.standard_normal((H, D)) / np.sqrt(D)).astype(np.float32)
     w2 = (rng.standard_normal((D, H)) / np.sqrt(H)).astype(np.float32)
     s1p = (1 + rng.standard_normal((B, D))).astype(np.float32)

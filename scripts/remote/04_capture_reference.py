@@ -402,6 +402,17 @@ def run(args, precision):
         cap = Capture(precision, args.capture_steps, args.block_step, args.blocks, capture)
         cap.attach(model.model.diffusion_model)
 
+        if args.residual_fp32:
+            # 잔차 스트림만 FP32로 둔다(가중치와 행렬곱 입력은 그대로). 기준 구현은 FP16일 때만 이렇게 한다.
+            # 첫 블록에 들어가는 잔차를 FP32로 바꾸면 블록들이 그 dtype을 유지한다.
+            def residual_to_fp32(mod, a, kw):
+                if a:
+                    return (a[0].float(),) + tuple(a[1:]), kw
+                key = next(iter(kw))
+                return a, dict(kw, **{key: kw[key].float()})
+
+            model.model.diffusion_model.blocks[0].register_forward_pre_hook(residual_to_fp32, with_kwargs=True)
+
         fp8_sim = None
         if args.fp8:
             # 고른 행렬곱의 입력을 FP8 격자로 반올림하는 모의(nkidnn/quant/fp8.py). 가중치가 장치에 올라간
@@ -409,13 +420,22 @@ def run(args, precision):
             sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
             from nkidnn.quant.fp8 import FP8Sim
             fp8_sim = FP8Sim(model.model.diffusion_model)
-            fp8_state = {"applied": False}
+            fp8_state = {"applied": False, "calls": 0}
+            # --fp8-steps a:b면 DiT 호출 a번째부터 b번째 앞까지만 FP8로 돌린다(스텝마다 호출 하나). 나머지는 BF16이다.
+            lo, _, hi = args.fp8_steps.partition(":")
+            lo, hi = int(lo or 0), int(hi or 10 ** 9)
 
             def fp8_lazy(mod, a, kw):
-                if not fp8_state["applied"]:
+                n = fp8_state["calls"]
+                fp8_state["calls"] += 1
+                on = lo <= n < hi
+                if on and not fp8_state["applied"]:
                     fp8_sim.apply(sets=args.fp8.split(","), w=args.fp8_format, a=args.fp8_format,
                                   collect=bool(args.fp8_collect), **json.loads(args.fp8_opts))
                     fp8_state["applied"] = True
+                elif not on and fp8_state["applied"]:
+                    fp8_sim.restore()
+                    fp8_state["applied"] = False
 
             model.model.diffusion_model.register_forward_pre_hook(fp8_lazy, with_kwargs=True)
 
@@ -457,7 +477,8 @@ def run(args, precision):
     times["total_s"] = time.time() - t_all
 
     final = samples["samples"].detach().float().clone()
-    label = precision + (f"_fp8-{args.fp8_name or args.fp8.replace(',', '+')}" if args.fp8 else "")
+    variant = args.fp8_name or args.fp8.replace(",", "+") or ("r32" if args.residual_fp32 else "")
+    label = precision + (f"_fp8-{variant}" if variant else "")
     png = os.path.join(ref_dir, f"anima_{label}.png")
     save_png(images[0], png, settings)
     torch.save({"samples": final, "settings": settings, "model": model_info}, os.path.join(ref_dir, f"anima_{label}_latent.pt"))
@@ -671,6 +692,9 @@ def main():
                    help="FP8Sim.apply에 넘길 나머지 인자(JSON). 예: {\"center\": \"prev\", \"protect\": 0.0625}")
     p.add_argument("--fp8-collect", default="", help="층별 특징 중요도를 이 파일에 저장한다(보호 특징을 미리 정하는 용도)")
     p.add_argument("--fp8-name", default="", help="결과 파일 이름에 붙일 짧은 이름(비우면 묶음 목록)")
+    p.add_argument("--residual-fp32", action="store_true",
+                   help="잔차 스트림만 FP32로 둔다. --fp8 없이 주면 결과 이름은 <정밀도>_fp8-r32 (또는 --fp8-name)")
+    p.add_argument("--fp8-steps", default="", help="a:b. DiT 호출 a번째부터 b번째 앞까지만 FP8 모의를 건다(0부터). 비우면 전부")
     p.add_argument("--gram", default="", help="선형층 입력의 XᵀX를 이 파일에 쌓는다(GPTQ 보정용). 파일이 있으면 더한다")
     p.add_argument("--gram-every", type=int, default=3, help="몇 번째 DiT 호출마다 쌓을지")
     p.add_argument("--gram-sets", default="ffn,sproj,cproj")

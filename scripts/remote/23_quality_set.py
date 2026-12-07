@@ -33,6 +33,9 @@ def main():
                         "주면 FP32/BF16 기준은 다시 만들지 않고 이 구성들만 만든다")
     p.add_argument("--fp8-opts", default="{}", help="gpu: FP8Sim.apply에 넘길 나머지 인자(JSON)")
     p.add_argument("--fp8-collect", default="", help="gpu: 특징 중요도를 저장할 파일(04_capture_reference.py로 넘긴다)")
+    p.add_argument("--residual-fp32", action="store_true",
+                   help="gpu: 잔차 스트림만 FP32로 둔다. --fp8의 묶음을 비워 '이름='으로 주면 FP8 없이 이것만 건다")
+    p.add_argument("--fp8-steps", default="", help="gpu: a:b. 이 구간의 스텝만 FP8로 돌린다(04_capture_reference.py로 넘긴다)")
     p.add_argument("--gram", default="",
                    help="gpu: 선형층 입력의 XᵀX를 이 파일에 쌓는다(GPTQ 보정용). 항목마다 BF16 실행 하나만 돌고 "
                         "결과는 gram_<이름>/ 아래에 둔다(q_<이름>/의 기준을 건드리지 않는다)")
@@ -61,10 +64,15 @@ def main():
             for spec in args.fp8.split(";"):
                 name, _, sets = spec.partition("=")
                 cmd = [sys.executable, os.path.join(HERE, "04_capture_reference.py"), "--device", "cuda",
-                       "--stage", "bf16", "--no-capture", "--fp8", sets, "--fp8-name", name,
-                       "--fp8-opts", args.fp8_opts] + common
+                       "--stage", "bf16", "--no-capture", "--fp8-name", name, "--fp8-opts", args.fp8_opts] + common
+                if sets:
+                    cmd += ["--fp8", sets]
+                if args.residual_fp32:
+                    cmd += ["--residual-fp32"]
                 if args.fp8_collect:
                     cmd += ["--fp8-collect", args.fp8_collect]
+                if args.fp8_steps:
+                    cmd += ["--fp8-steps", args.fp8_steps]
                 print(f"== {e['name']} gpu bf16 + fp8 {name} ({sets})", flush=True)
                 subprocess.run(cmd, cwd=COMFY, check=True)
         elif args.where == "gpu":
