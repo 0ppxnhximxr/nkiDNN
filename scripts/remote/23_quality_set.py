@@ -37,6 +37,7 @@ def main():
                    help="gpu: 선형층 입력의 XᵀX를 이 파일에 쌓는다(GPTQ 보정용). 항목마다 BF16 실행 하나만 돌고 "
                         "결과는 gram_<이름>/ 아래에 둔다(q_<이름>/의 기준을 건드리지 않는다)")
     p.add_argument("--gram-every", type=int, default=3)
+    p.add_argument("--extra", default="", help="trn2: 11_generate_trn2.py에 그대로 덧붙일 인자(따옴표로 묶은 한 문자열)")
     args = p.parse_args()
 
     with open(os.path.join(HERE, args.set), encoding="utf-8") as f:
@@ -77,6 +78,9 @@ def main():
                    "--devices", args.devices] + common
             if args.tag:
                 cmd += ["--tag", args.tag]
+            if args.extra:
+                import shlex
+                cmd += shlex.split(args.extra)
             print(f"== {e['name']} trn2 {args.devices}", flush=True)
             subprocess.run(cmd, cwd=COMFY, check=True)
     print("quality set done")

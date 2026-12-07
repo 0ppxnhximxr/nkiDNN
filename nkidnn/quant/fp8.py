@@ -92,7 +92,8 @@ class FP8Sim:
         self.hooks = []
         self.patched = []          # forward를 바꿔 끼운 선형층들
         self.wrapped = []          # normalize를 감싼 블록 절반들
-        self.prev_mean = {}        # center="prev": 층별 직전 호출의 토큰 평균
+        self.prev_mean = {}        # center="prev": 층별로 기억해 둔 토큰 평균
+        self.calls = {}            # center="prev": 층별 호출 횟수(center_every로 갱신 주기를 센다)
         self.importance = {}       # collect=True: 층별 특징 중요도의 누적
         self.cfg = {}
         self._attn = None          # 지금 forward 중인 블록 어텐션: "s"(셀프), "c"(크로스), 아니면 None
@@ -100,7 +101,7 @@ class FP8Sim:
 
     def apply(self, sets, w=None, a=None, w_dims=None, a_dims=None, p_dims=(-1,), center=False, protect=0.0,
               center_on="all", mean_w="exact", protect_file=None, collect=False, protect_part="both",
-              w_file=None):
+              w_file=None, center_every=1):
         """sets의 행렬곱에 FP8 모의를 건다. w, a: 가중치와 활성값의 FP8 형식(None이면 그대로 둔다).
 
         center, protect는 선형층의 품질 회복 기법이다(둘 다 끄면 단순히 입력을 반올림한다).
@@ -112,6 +113,8 @@ class FP8Sim:
                      "shift+mean"  LN_FED는 shift, 나머지는 토큰 평균
                      "prev"   m = 같은 층의 직전 호출(직전 샘플링 스텝)에서 잰 토큰 평균. 첫 호출은 m = 0.
                               칩에서 실제로 쓸 수 있는 형태다: 커널이 토큰 합을 부산물로 내고, 다음 스텝이 쓴다.
+          center_every  center="prev"에서 기억해 둔 평균을 몇 호출마다 갱신할지. K면 평균이 1~K 스텝 낡는다.
+                   평균의 몫(원래 가중치 x 평균)을 K 스텝에 한 번만 계산해도 되는지 보는 용도다.
           center_on  "all" | "ln"(LN_FED만) | "rest"(나머지만)
           mean_w   m의 몫을 계산하는 가중치. "exact"는 원래 가중치, "fp8"은 반올림된 가중치.
           protect  중요도(출력 잡음 기여 = 토큰 평균 x_k² x 가중치 열의 제곱합) 상위 특징 비율. 이 특징들은
@@ -133,6 +136,8 @@ class FP8Sim:
         if center in ("shift", "shift+mean"):
             self._record_shift(mods)
         self.prev_mean = {}
+        self.calls = {}
+        self.center_every = max(1, int(center_every))
         static_idx = self._static_protect(protect_file, protect, mods, suffixes) if protect_file else {}
         if collect:
             self.importance = {}
@@ -225,7 +230,11 @@ class FP8Sim:
                     m = self.prev_mean.get(name)
                     if m is None or m.shape[0] != x.shape[0]:
                         m = torch.zeros_like(x[..., :1, :])
-                    self.prev_mean[name] = x.float().mean(dim=-2, keepdim=True).to(x.dtype)
+                        self.calls[name] = 0
+                    n = self.calls.get(name, 0)
+                    self.calls[name] = n + 1
+                    if n % self.center_every == 0:
+                        self.prev_mean[name] = x.float().mean(dim=-2, keepdim=True).to(x.dtype)
                 else:
                     m = half._fp8_shift.to(x.dtype)                        # [B, 1, D] (이미지는 프레임이 하나)
                 xc = x - m

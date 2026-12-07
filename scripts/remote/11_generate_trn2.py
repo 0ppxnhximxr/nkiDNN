@@ -84,6 +84,13 @@ def main():
     p.add_argument("--sampler", default="euler")
     p.add_argument("--scheduler", default="simple")
     p.add_argument("--out-root", default=os.path.expanduser("~/nkidnn/out"))
+    p.add_argument("--kernel-edges", action="store_true", help="--runner: 블록 앞뒤 단계도 커널로 한다(forward_cpu)")
+    p.add_argument("--fp8-ffn", action="store_true", help="--runner: FFN 절반을 FP8 행렬곱 커널로 한다")
+    p.add_argument("--fp8-importance", default="",
+                   help="FP8Sim.save_importance 파일. 주면 그 중요도 순으로 모델의 특징 순서를 바꾼다(보호 특징이 앞에 온다)")
+    p.add_argument("--fp8-rank-layers", default="mlp.layer1", help="잔차 특징의 순서를 정할 때 볼 층(접미사, 쉼표로 구분)")
+    p.add_argument("--fp8-nprot1", type=int, default=0, help="FFN 첫 층에서 활성값을 보호할 잔차 특징 수(256의 배수)")
+    p.add_argument("--fp8-center", action="store_true", help="직전 스텝의 토큰 평균을 빼고 반올림한다(평균의 몫은 CPU에서 계산)")
     args = p.parse_args()
 
     args.width = args.width or args.size
@@ -118,15 +125,30 @@ def main():
         if args.runner:
             from nkidnn.models.multicore import ContextCache, MultiCoreDiT
             from nkidnn.models.runner import KernelDiT
-            multi = MultiCoreDiT(lambda: KernelDiT(cp2.build_model(sd, dtype=torch.bfloat16), constants=args.constants,
-                                                   window=args.window, chain=args.chain,
-                                                   compile_edges=not args.no_compile_edges,
-                                                   fused_cross=not args.no_fused_cross), devices)
+            orders = (None, None)
+            if args.fp8_importance:
+                from nkidnn.quant.permute import orders_from_importance
+                orders = orders_from_importance(
+                    torch.load(os.path.expanduser(args.fp8_importance), weights_only=True),
+                    residual_layers=args.fp8_rank_layers.split(",") if args.fp8_rank_layers else None)
+            fp8_ffn = None
+            if args.fp8_ffn:
+                fp8_ffn = {"n_prot1": args.fp8_nprot1, "prot_mode": "x", "center": args.fp8_center}
+
+            def make_runner():
+                from nkidnn.quant.permute import apply_orders
+                ref_model = apply_orders(cp2.build_model(sd, dtype=torch.bfloat16), *orders)
+                return KernelDiT(ref_model, constants=args.constants, window=args.window, chain=args.chain,
+                                 compile_edges=not args.no_compile_edges, fused_cross=not args.no_fused_cross,
+                                 kernel_edges=args.kernel_edges, fp8_ffn=fp8_ffn)
+
+            multi = MultiCoreDiT(make_runner, devices)
             contexts = ContextCache(multi)
             cross_paths = set()
             kernels = {"runner": True, "devices": devices, "chain": args.chain,
                        "fused_cross": not args.no_fused_cross,
-                       "compile_edges": not args.no_compile_edges, **multi.runners[0].summary()}
+                       "compile_edges": not args.no_compile_edges, "kernel_edges": args.kernel_edges,
+                       "fp8_ffn": fp8_ffn, "fp8_permuted": bool(args.fp8_importance), **multi.runners[0].summary()}
         else:
             ours = cp2.build_model(sd, dtype=torch.bfloat16).to("neuron")
             if args.kernels:

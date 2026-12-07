@@ -70,3 +70,32 @@ def permute_hidden(mlp, perm):
 def importance_order(importance):
     """중요도 벡터 -> 큰 것부터의 순서(permute_*에 넘길 perm). 동점은 원래 순서를 지킨다."""
     return torch.argsort(torch.as_tensor(importance, dtype=torch.float64), descending=True, stable=True)
+
+
+def orders_from_importance(importance, residual_layers=None):
+    """층별 중요도(FP8Sim.save_importance의 dict) -> (잔차 특징의 순서, {블록 번호: 은닉 특징의 순서}).
+
+    잔차 특징은 LayerNorm 뒤의 층들이 같이 쓰므로 그 층들의 중요도를 층마다 합이 1이 되게 맞춰 더한다
+    (FP8Sim이 미리 정한 보호 특징을 고르는 규칙과 같다). 은닉 특징은 블록의 둘째 FFN 층 것 그대로다.
+    residual_layers: 잔차 순서를 정할 때 볼 층의 접미사들. None이면 LayerNorm 뒤의 층 전부다. FP8로 내린
+    층만 넣으면 그 층들에 더 맞는 순서가 된다(FFN만 FP8이면 ("mlp.layer1",)).
+    """
+    from nkidnn.quant.fp8 import LN_FED
+    wanted = LN_FED if residual_layers is None else tuple(residual_layers)
+    shared, hidden = None, {}
+    for name, v in importance.items():
+        v = v.double()
+        if name.endswith(wanted):
+            shared = v / v.sum() if shared is None else shared + v / v.sum()
+        elif name.endswith("mlp.layer2"):
+            hidden[int(name.split(".")[1])] = importance_order(v)
+    return (None if shared is None else importance_order(shared)), hidden
+
+
+def apply_orders(model, residual=None, hidden=None):
+    """모델에 순서를 적용한다(없는 것은 건너뛴다)."""
+    if residual is not None:
+        permute_residual(model, residual)
+    for i, perm in (hidden or {}).items():
+        permute_hidden(model.blocks[i].mlp, perm)
+    return model

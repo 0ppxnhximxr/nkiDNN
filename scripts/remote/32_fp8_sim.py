@@ -173,6 +173,50 @@ def plan_gptq2(w_file):
     return plans
 
 
+def plan_final(w_file):
+    """후보 구성의 비교: 토큰 평균 빼기(평균 몫은 원래 가중치) + LayerNorm 뒤 층의 활성값 보호.
+
+    가중치는 가까운 값 반올림(rtn)과 보정 반올림(gptq) 둘 다 본다. 보호는 잔차 특징의 활성값 나머지만
+    싣는 형태(칸 하나)이고, 비교용으로 가중치까지 싣는 형태(both)를 하나 둔다.
+    """
+    l1 = "mlp.layer1"
+    ln_proj = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "cross_attn.q_proj")
+    lin = ["ffn", "sproj", "cproj"]
+    plans = []
+    for tag, wf in (("rtn", {}), ("gptq", {"w_file": w_file})):
+        base = dict(w="e4m3", a="e4m3", center="mean", **wf)
+        for sets, nm in ((["ffn"], "ffn"), (lin, "all linear")):
+            plans.append((f"{tag}: {nm}, center", dict(sets=sets, **base)))
+            for p1 in (1 / 16, 1 / 8, 1 / 4):
+                prot = {l1: p1} if nm == "ffn" else {l1: p1, **{k: p1 for k in ln_proj}}
+                plans.append((f"{tag}: {nm}, center, x-only LN-fed p1={p1:.4f}",
+                              dict(sets=sets, protect=prot, protect_part="x", **base)))
+            prot = {l1: 1 / 8} if nm == "ffn" else {l1: 1 / 8, **{k: 1 / 8 for k in ln_proj}}
+            plans.append((f"{tag}: {nm}, center, both LN-fed p1=0.1250", dict(sets=sets, protect=prot, **base)))
+    return plans
+
+
+def plan_chip():
+    """칩에서 돌린 구성(37_fp8_runner_check.py)과 같은 조건의 모의: FFN만, 가까운 값 반올림, 평균 빼기 없음,
+    미리 정한 잔차 특징 상위 1/8의 활성값 보호."""
+    imp = os.path.join(OUT, "fp8_importance.pt")
+    e = dict(sets=["ffn"], w="e4m3", a="e4m3")
+    x = dict(protect={"mlp.layer1": 1 / 8}, protect_part="x")
+    return [
+        ("ffn plain", dict(**e)),
+        ("ffn, x-only p1=1/8 static, no center", dict(protect_file=imp, **x, **e)),
+        ("ffn, x-only p1=1/8 dynamic, no center", dict(**x, **e)),
+        ("ffn, center, x-only p1=1/8 static", dict(center="mean", protect_file=imp, **x, **e)),
+        ("ffn, center, x-only p1=1/8 dynamic", dict(center="mean", **x, **e)),
+        ("ffn, center, x-only p1=1/4 static", dict(center="mean", protect_file=imp, protect={"mlp.layer1": 1 / 4},
+                                                   protect_part="x", **e)),
+        ("ffn, center, x-only p1=1/2 static", dict(center="mean", protect_file=imp, protect={"mlp.layer1": 1 / 2},
+                                                   protect_part="x", **e)),
+        ("ffn, center, x-only p1=1 (all)", dict(center="mean", protect={"mlp.layer1": 1.0}, protect_part="x", **e)),
+        ("ffn, center, x-only p1=1/4 dynamic", dict(center="mean", protect={"mlp.layer1": 1 / 4}, protect_part="x", **e)),
+    ]
+
+
 def selftest():
     import ml_dtypes
     import numpy as np
@@ -229,7 +273,8 @@ def main():
 
         sim = FP8Sim(model)
         plans = {"default": plan_default, "recover": plan_recover, "center": plan_center, "ffngrid": plan_ffngrid,
-                 "gptq": lambda: plan_gptq(args.w_file), "gptq2": lambda: plan_gptq2(args.w_file)}
+                 "gptq": lambda: plan_gptq(args.w_file), "gptq2": lambda: plan_gptq2(args.w_file),
+                 "final": lambda: plan_final(args.w_file), "chip": plan_chip}
         for name, cfg in plans[args.plan]():
             if args.only and args.only not in name:
                 continue

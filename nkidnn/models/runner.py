@@ -11,17 +11,22 @@
 변조 벡터, RoPE 표, 프롬프트당 한 번 계산하는 크로스 어텐션 K/V, 마지막 층.
 """
 
+import math
 import os
 import threading
 
+import numpy as np
 import torch
 from torch import nn
 
 from nkidnn.kernels.attention import attention_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm, attn_qk_row_order, attn_v_group
-from nkidnn.kernels.block import cross_half_chain_fm, dit_block_fm, dit_block_fused_fm, self_half_fm
+from nkidnn.kernels.block import (cross_half_chain_fm, dit_block_fm, dit_block_fused_fm, dit_block_fused_fp8_fm,
+                                  self_half_fm)
 from nkidnn.kernels.cross_half import cross_half_fits, cross_half_fm, cross_round_score_max
 from nkidnn.kernels.ffn import ffn_half_fm
+from nkidnn.kernels.ffn_fp8 import (FP8_MAX, ffn_fp8_unpack_sums, ffn_half_fp8_fm, fp8_quantize, fp8_tile_weight,
+                                    vec_columns)
 from nkidnn.kernels.gemm import gemm_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
 
@@ -78,7 +83,8 @@ class KernelDiT(nn.Module):
     """
 
     def __init__(self, ref: nn.Module, window: float = 59.0, constants: str = "block", chain: str = "none",
-                 compile_edges: bool = False, fused_cross: bool = False, kernel_edges: bool = False):
+                 compile_edges: bool = False, fused_cross: bool = False, kernel_edges: bool = False,
+                 fp8_ffn=None):
         super().__init__()
         if chain not in ("none", "half", "block"):
             raise ValueError("chain must be 'none', 'half' or 'block'")
@@ -95,6 +101,28 @@ class KernelDiT(nn.Module):
         # CPU를 거친다), 패치 임베딩은 gemm_fm, 마지막 층(LayerNorm·변조·선형층)은 attn_front_fm 하나로 한다.
         # 타임스텝에만 의존하는 것(타임스텝 임베딩, 블록별 변조 벡터, 마지막 층 변조)은 타임스텝 값으로 기억해 둔다.
         self.kernel_edges = kernel_edges
+        # FFN 절반을 FP8 행렬곱 커널(ffn_half_fp8_fm)로 한다. None이면 BF16 커널. dict로 주는 설정:
+        #   fmt        "e4m3"(기본)
+        #   n_prot1, n_prot2, prot_mode   보호 특징(커널 인자 그대로). 보호할 특징이 앞쪽에 오도록 모델의
+        #              특징 순서를 미리 바꿔 둔 뒤(nkidnn/quant/permute.py) 실행기를 만든다.
+        #   g_amax     블록별 은닉 활성값의 크기(리스트나 숫자). 은닉값의 FP8 배율을 정한다. 없으면 배율 1
+        #              (240을 넘는 값은 커널이 자른다).
+        #   center     True면 두 층의 입력에서 토큰과 무관한 벡터 m을 빼고 반올림하고, m의 몫(원래 가중치 x m)은
+        #              bias로 더한다. m은 update_ffn_center가 직전 통과의 토큰 합으로 정한다(처음에는 0).
+        #              가중치 반올림 오차 x 토큰 평균이라는 체계적 오차를 없앤다. 지금은 m의 몫을 호스트
+        #              CPU에서 계산한다(품질 검증용. 느리다).
+        #   center_auto  기본 True: 통과가 끝날 때마다 그 통과의 토큰 합으로 m을 다시 정한다(직전 스텝의 평균을
+        #              빼는 방식). False면 update_ffn_center를 직접 불러야 한다.
+        # 가중치는 텐서마다 2의 거듭제곱 배율 하나로 가까운 FP8 값에 맞춘다. 이미 FP8 격자 위의 값이면
+        # (보정 반올림한 가중치) 그대로 실린다.
+        self.fp8_ffn = None if fp8_ffn is None else dict(fp8_ffn)
+        self._ff_scales = []        # 블록별 (가중치 배율 s_w1, s_w2, 은닉 배율 s2)
+        self._ffv_cache = {}
+        self._ff_center = bool(self.fp8_ffn and self.fp8_ffn.get("center"))
+        self._ff_w_cpu = []         # center: 블록별 원래 가중치 (W1, W2) float32, 평균의 몫을 계산한다
+        self._ff_m = None           # center: 지금 빼고 있는 벡터와 그 몫 (m1, b1, m2, b2), CPU float32
+        self._ff_s1 = None          # 직전 통과가 쓴 첫 층 입력 배율 [N]
+        self._ff_sums = []          # 직전 통과에서 블록별로 받은 토큰 합(장치 텐서)
         self._tmod_fn = None
         self._tmod_cache = {}
         self.tmod_misses = 0
@@ -133,9 +161,29 @@ class KernelDiT(nn.Module):
                 "ca_wq": tile_weight(ca.q_proj.weight.detach() if fused_cross else ca.q_proj.weight.detach()[order]),
                 "ca_qn": ca.q_norm.weight.detach().float(),
                 "ca_wo": tile_weight(ca.output_proj.weight.detach()),
-                "ff_w1": tile_weight(ff.layer1.weight.detach()),
-                "ff_w2": tile_weight(ff.layer2.weight.detach()),
             }
+            if self.fp8_ffn is None:
+                buf["ff_w1"] = tile_weight(ff.layer1.weight.detach())
+                buf["ff_w2"] = tile_weight(ff.layer2.weight.detach())
+            else:
+                fmt = self.fp8_ffn.get("fmt", "e4m3")
+                if self.fp8_ffn.get("prot_mode", "both") != "x" and (self.fp8_ffn.get("n_prot1") or
+                                                                     self.fp8_ffn.get("n_prot2")):
+                    raise NotImplementedError("only prot_mode='x' is wired to the runner")
+                hi1, s_w1 = fp8_quantize(ff.layer1.weight.detach().float().numpy(), fmt)
+                hi2, s_w2 = fp8_quantize(ff.layer2.weight.detach().float().numpy(), fmt)
+                # torch에는 이 FP8 형식이 없어 비트를 uint8로 넘긴다(커널이 다시 해석한다).
+                buf["ff_w1q"] = torch.from_numpy(fp8_tile_weight(hi1).view(np.uint8))
+                buf["ff_w2q"] = torch.from_numpy(fp8_tile_weight(hi2).view(np.uint8))
+                g_amax = self.fp8_ffn.get("g_amax")
+                if isinstance(g_amax, (list, tuple)):
+                    g_amax = g_amax[i]
+                s2 = 1.0 if not g_amax else 2.0 ** math.floor(math.log2(FP8_MAX[fmt] / float(g_amax)))
+                self._ff_scales.append((s_w1, s_w2, s2))
+                self._ff_hidden = hi1.shape[0]
+                if self._ff_center:
+                    self._ff_w_cpu.append((ff.layer1.weight.detach().float().clone(),
+                                           ff.layer2.weight.detach().float().clone()))
             if fused_cross:
                 if self.c_cross[i] is None:
                     raise NotImplementedError("cross_half_fm has only the constant-offset path; this block needs "
@@ -184,6 +232,82 @@ class KernelDiT(nn.Module):
         m = m + lora[:, 0]
         shift, scale, gate = m.float().chunk(3, dim=-1)
         return (1 + scale).contiguous(), shift.contiguous(), gate.contiguous()
+
+    def ffn_fp8_vectors(self, scale1p, shift, gate):
+        """FFN 절반들의 변조 벡터 [N, B, D](CPU float32) -> 커널의 묶음 벡터 [N, 128, NV] float32.
+
+        ffn_fp8_pack_vectors와 같은 배치를 블록 전체에 한 번에 만든다. 첫 층 입력의 배율 s1은
+        |LN(x)| <= sqrt(D)에서 나오는 상한으로 정한다(넘칠 수 없다. FP8 버퍼는 넘치면 inf가 된다).
+        """
+        fmt = self.fp8_ffn.get("fmt", "e4m3")
+        N, B, D = scale1p.shape
+        H = self._ff_hidden
+        s_w1 = torch.tensor([s[0] for s in self._ff_scales], dtype=torch.float32)
+        s_w2 = torch.tensor([s[1] for s in self._ff_scales], dtype=torch.float32)
+        s2 = torch.tensor([s[2] for s in self._ff_scales], dtype=torch.float32)
+        m1 = b1 = m2 = b2 = None
+        if self._ff_center:
+            if self._ff_m is None or self._ff_m[0].shape != scale1p.shape:
+                self._ff_m = (torch.zeros(N, B, D), torch.zeros(N, B, H), torch.zeros(N, B, H), torch.zeros(N, B, D))
+            m1, b1, m2, b2 = self._ff_m
+            shift = shift - m1                 # 첫 층 입력에서 m1을 뺀다(bias에 접힌다)
+        bound = (math.sqrt(D) * 1.001 * scale1p.abs() + shift.abs()).amax(dim=(1, 2))        # [N]
+        s1 = torch.exp2(torch.floor(torch.log2(FP8_MAX[fmt] / bound)))
+        self._ff_s1 = s1
+
+        def per_feature(v):          # [N, B, n] -> [N, 128, B * n/128], 열 = b * 타일 수 + 타일
+            n = v.shape[-1] // P
+            return v.reshape(N, B, n, P).permute(0, 3, 1, 2).reshape(N, P, B * n)
+
+        def per_block(v, n):         # [N] -> [N, 128, n/128] (샘플과 무관한 벡터)
+            return v.reshape(N, 1, 1).expand(N, P, n // P)
+
+        parts = {"a1_scale": per_feature(scale1p * s1[:, None, None]), "a1_bias": per_feature(shift * s1[:, None, None]),
+                 "o2_scale": per_feature(gate / (s_w2 * s2)[:, None, None]),
+                 "o1_scale": per_block(1.0 / (s_w1 * s1), H), "a2_scale": per_block(s2, H)}
+        if self._ff_center:
+            # y1·o1_scale = W1·(h - m1)이므로 W1·m1을 그대로 더한다. 은닉값에서는 m2를 빼고, 출력에는 gate·W2·m2를 더한다.
+            parts.update(o1_bias=per_feature(b1), a2_sub=per_feature(m2), o2_bias=per_feature(gate * b2))
+        cols, nv = vec_columns(D // P, H // P, B, self._ff_center, self._ff_center, self._ff_center)
+        out = torch.cat([parts[name] for name in cols], dim=2).contiguous()
+        assert out.shape == (N, P, nv)
+        return out
+
+    def _ffn_vectors_for(self, key, scale1p, shift, gate):
+        """블록 변조 벡터 [3N, B, D](장치) -> FFN 묶음 벡터(장치). key가 있으면 타임스텝별로 기억한다."""
+        if self._ff_center:
+            key = None                         # 빼는 벡터가 통과마다 바뀔 수 있어 기억하지 않는다
+        hit = self._ffv_cache.get(key) if key is not None else None
+        if hit is not None:
+            return hit
+        cpu = [t.float().cpu()[2::3] for t in (scale1p, shift, gate)]      # FFN 절반은 3i+2번째
+        vecs = self.ffn_fp8_vectors(*cpu).to(scale1p.device)
+        if key is not None:
+            self._ffv_cache[key] = vecs
+        return vecs
+
+    def update_ffn_center(self, tokens_per_sample):
+        """직전 통과의 토큰 합으로 FFN 두 층에서 뺄 벡터 m과 그 몫을 다시 정한다(fp8_ffn의 center).
+
+        커널의 첫 층 합은 (h - m1_전)·s1의 합이라 배율을 되돌리고 m1_전을 더해 h의 평균을 얻는다. 둘째 층
+        합은 은닉값 g의 합 그대로다. 몫 W1·m1, W2·m2는 원래 가중치로 CPU에서 계산한다.
+        """
+        if not self._ff_center or not self._ff_sums:
+            return
+        D, H = self._ff_w_cpu[0][0].shape[1], self._ff_hidden
+        m1_old = self._ff_m[0]
+        m1s, b1s, m2s, b2s = [], [], [], []
+        for i, sums in enumerate(self._ff_sums):
+            h_sum, g_sum = ffn_fp8_unpack_sums(sums.float().cpu().numpy(), D, H)
+            m1 = torch.from_numpy(h_sum) / (tokens_per_sample * self._ff_s1[i]) + m1_old[i]
+            m2 = torch.from_numpy(g_sum) / tokens_per_sample
+            w1, w2 = self._ff_w_cpu[i]
+            m1s.append(m1)
+            b1s.append(m1 @ w1.t())
+            m2s.append(m2)
+            b2s.append(m2 @ w2.t())
+        self._ff_m = tuple(torch.stack(v) for v in (m1s, b1s, m2s, b2s))
+        self._ff_sums = []                 # 같은 합으로 두 번 갱신하지 않게 비운다
 
     def prepare_context(self, context):
         """context [B, N, Dc] -> 블록별 (k_T, v). 프롬프트가 바뀔 때만 다시 부른다."""
@@ -260,8 +384,13 @@ class KernelDiT(nn.Module):
         x_T = self._blocks(x_T, B, grid, scale1p, shift, gate, context_kv)
         return self._edge(1, x_T, emb, lora, B, grid, crop)
 
-    def _blocks(self, x_T, B, grid, scale1p, shift, gate, context_kv):
-        """블록 전체. x_T [D, B*L] -> [D, B*L]."""
+    def _blocks(self, x_T, B, grid, scale1p, shift, gate, context_kv, tkey=None):
+        """블록 전체. x_T [D, B*L] -> [D, B*L]. tkey는 타임스텝별로 기억할 것의 열쇠(없으면 매번 만든다)."""
+        ff_vecs = self._ffn_vectors_for(tkey, scale1p, shift, gate) if self.fp8_ffn is not None else None
+        f8 = self.fp8_ffn or {}
+        ff_kw = dict(ff_n_prot1=f8.get("n_prot1", 0), ff_n_prot2=f8.get("n_prot2", 0),
+                     ff_prot_mode=f8.get("prot_mode", "both"), ff_fmt=f8.get("fmt", "e4m3"))
+        self._ff_sums = []
         rope_T = self._rope_T(grid, x_T.device)
         heads = B * self.num_heads
         # 융합 크로스 커널은 프롬프트 K/V를 SBUF에 통째로 둔다. context가 길어 들어가지 않으면 이 호출은
@@ -281,6 +410,18 @@ class KernelDiT(nn.Module):
             hd = self.head_dim
             # 세 커널 경로가 받는 q 가중치는 짝 배치다. 융합용(행 순서 그대로)으로 올려 둔 경우에만 바꿔 온다.
             ca_wq = None if fused else (self._paired_cross_wq(i) if self.fused_cross else g("ca_wq"))
+            if self.chain == "block" and ff_vecs is not None:
+                if not fused:
+                    raise NotImplementedError("the FP8 FFN block kernel is wired to the fused cross half only")
+                x_T = dit_block_fused_fp8_fm(x_T, *sa, g("sa_wq"), g("sa_wk"), g("sa_wv"), g("sa_qn"), g("sa_kn"),
+                                             rope_T, g("sa_wo"), *ca, g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t,
+                                             g("ca_cb"), g("ff_w1q"), g("ff_w2q"), ff_vecs[i], heads, head_dim=hd,
+                                             self_score_max=self.c_self[i], eps=self.eps, batch=B,
+                                             ff_center=self._ff_center, **ff_kw)
+                if self._ff_center:
+                    x_T, sums = x_T
+                    self._ff_sums.append(sums)
+                continue
             if self.chain == "block":
                 self_args = (x_T, *sa, g("sa_wq"), g("sa_wk"), g("sa_wv"), g("sa_qn"), g("sa_kn"), rope_T, g("sa_wo"))
                 ffn_args = (*ff, g("ff_w1"), g("ff_w2"))
@@ -320,8 +461,17 @@ class KernelDiT(nn.Module):
                 x_T = attn_back_fm(x_T, o, ca[2], g("ca_wo"))
 
             # FFN 절반
-            x_T = ffn_half_fm(x_T, *ff, g("ff_w1"), g("ff_w2"), eps=self.eps)
+            if ff_vecs is not None:
+                if self._ff_center:
+                    raise NotImplementedError("fp8_ffn center is wired to chain='block' only")
+                x_T = ffn_half_fp8_fm(x_T, g("ff_w1q"), g("ff_w2q"), ff_vecs[i], batch=B, eps=self.eps,
+                                      fmt=ff_kw["ff_fmt"], n_prot1=ff_kw["ff_n_prot1"], n_prot2=ff_kw["ff_n_prot2"],
+                                      prot_mode=ff_kw["ff_prot_mode"])
+            else:
+                x_T = ffn_half_fm(x_T, *ff, g("ff_w1"), g("ff_w2"), eps=self.eps)
 
+        if self._ff_center and f8.get("center_auto", True):
+            self.update_ffn_center(x_T.shape[1] // B)
         return x_T
 
     # ---- 블록 앞뒤 단계를 커널로 하는 경로
@@ -355,6 +505,8 @@ class KernelDiT(nn.Module):
         else:
             out = self._tmod(t_dev)
         self._tmod_cache[key] = tuple(out)
+        if self.fp8_ffn is not None and not self._ff_center:
+            self._ffn_vectors_for(key, out[0], out[1], out[2])      # FFN 묶음 벡터도 같이 만들어 둔다
         return self._tmod_cache[key]
 
     def patchify_cpu(self, x):
@@ -393,7 +545,8 @@ class KernelDiT(nn.Module):
         with neuron.device(dev.index or 0):
             scale1p, shift, gate, f_s1p, f_shift = self.timestep_modulation(timesteps)
             x_T = gemm_fm(patches_T.to(dev, dtype).contiguous(), self.edge_embed_w)           # [D, B*L]
-            x_T = self._blocks(x_T, B, grid, scale1p, shift, gate, context_kv)
+            x_T = self._blocks(x_T, B, grid, scale1p, shift, gate, context_kv,
+                               tkey=tuple(float(t) for t in timesteps))
             y_T = attn_front_fm(x_T, f_s1p, f_shift, wv_t=self.edge_final_w, layout="global", v_layout="feature",
                                 eps=self.ref.final_layer.eps)                                  # [패딩한 특징, B*L]
             if isinstance(y_T, (tuple, list)):
