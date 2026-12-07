@@ -47,6 +47,7 @@ def main():
     p.add_argument("--n-prot2", type=int, default=0)
     p.add_argument("--center", action="store_true",
                    help="fp8: 토큰 평균을 뺀다. 같은 입력을 한 번 돌려 토큰 합을 얻고, 그 평균을 빼는 두 번째 통과를 잰다")
+    p.add_argument("--attention", choices=["fm", "a2"], default="fm", help="블록 커널 안의 셀프 어텐션 커널")
     p.add_argument("--tag", default="")
     args = p.parse_args()
 
@@ -61,7 +62,7 @@ def main():
     result = {"latent": args.latent, "batch": args.batch, "permuted": bool(args.importance),
               "n_prot": [args.n_prot1, args.n_prot2]}
     outs = {}
-    base = dict(chain="block", fused_cross=True, compile_edges=True, kernel_edges=True)
+    base = dict(chain="block", fused_cross=True, compile_edges=True, kernel_edges=True, attention=args.attention)
 
     with torch.inference_mode():
         for name in args.variants.split(","):

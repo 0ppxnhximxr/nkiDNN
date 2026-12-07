@@ -1,0 +1,146 @@
+[
+  {
+    "name": "default_s2234",
+    "seed": 2234,
+    "prompt": "masterpiece, best quality, score_7, safe, 1girl, solo, long silver hair, blue eyes, white dress, standing in a flower field, wind, blue sky, clouds, looking at viewer, smile",
+    "negative": "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
+  },
+  {
+    "name": "cat_s1001",
+    "seed": 1001,
+    "prompt": "a cat",
+    "negative": ""
+  },
+  {
+    "name": "city_s1004",
+    "seed": 1004,
+    "prompt": "masterpiece, best quality, 2girls, night city street, neon signs, rain, reflections, umbrella, black coat, red scarf, cinematic lighting",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "abstract_s1005",
+    "seed": 1005,
+    "prompt": "abstract geometric pattern, black and white, high contrast, sharp lines, checkerboard, optical illusion",
+    "negative": "color, photo, realistic"
+  },
+  {
+    "name": "portrait_s1007",
+    "seed": 1007,
+    "prompt": "masterpiece, best quality, 1boy, close-up portrait, glasses, short black hair, library, warm lamp light, depth of field",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "forest_s1011",
+    "seed": 1011,
+    "prompt": "masterpiece, best quality, no humans, deep forest, sunbeams through trees, moss, stream, fog, detailed foliage",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "mecha_s1021",
+    "seed": 1021,
+    "prompt": "masterpiece, best quality, mecha, giant robot, city ruins, sunset, smoke, dynamic angle",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "ramen_s1008",
+    "seed": 1008,
+    "prompt": "a bowl of ramen on a wooden table, steam, chopsticks, soft light, close-up",
+    "negative": ""
+  },
+  {
+    "name": "beach_s1013",
+    "seed": 1013,
+    "prompt": "masterpiece, best quality, 1girl, solo, beach, ocean waves, straw hat, sundress, sunset, from behind",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "room_s1017",
+    "seed": 1017,
+    "prompt": "cozy room interior, bookshelf, window, rain outside, desk lamp, plants, no humans, detailed background",
+    "negative": "worst quality, low quality, blurry"
+  },
+  {
+    "name": "class_s1023",
+    "seed": 1023,
+    "prompt": "masterpiece, best quality, 3girls, school uniform, classroom, laughing, sitting at desks, afternoon light",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "dragon_s1029",
+    "seed": 1029,
+    "prompt": "masterpiece, best quality, dragon flying over mountains, storm clouds, lightning, fantasy landscape, epic scale",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "default_s3234",
+    "seed": 3234,
+    "prompt": "masterpiece, best quality, score_7, safe, 1girl, solo, long silver hair, blue eyes, white dress, standing in a flower field, wind, blue sky, clouds, looking at viewer, smile",
+    "negative": "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
+  },
+  {
+    "name": "cat_s2001",
+    "seed": 2001,
+    "prompt": "a cat",
+    "negative": ""
+  },
+  {
+    "name": "city_s2004",
+    "seed": 2004,
+    "prompt": "masterpiece, best quality, 2girls, night city street, neon signs, rain, reflections, umbrella, black coat, red scarf, cinematic lighting",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "abstract_s2005",
+    "seed": 2005,
+    "prompt": "abstract geometric pattern, black and white, high contrast, sharp lines, checkerboard, optical illusion",
+    "negative": "color, photo, realistic"
+  },
+  {
+    "name": "portrait_s2007",
+    "seed": 2007,
+    "prompt": "masterpiece, best quality, 1boy, close-up portrait, glasses, short black hair, library, warm lamp light, depth of field",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "forest_s2011",
+    "seed": 2011,
+    "prompt": "masterpiece, best quality, no humans, deep forest, sunbeams through trees, moss, stream, fog, detailed foliage",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "mecha_s2021",
+    "seed": 2021,
+    "prompt": "masterpiece, best quality, mecha, giant robot, city ruins, sunset, smoke, dynamic angle",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "ramen_s2008",
+    "seed": 2008,
+    "prompt": "a bowl of ramen on a wooden table, steam, chopsticks, soft light, close-up",
+    "negative": ""
+  },
+  {
+    "name": "beach_s2013",
+    "seed": 2013,
+    "prompt": "masterpiece, best quality, 1girl, solo, beach, ocean waves, straw hat, sundress, sunset, from behind",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "room_s2017",
+    "seed": 2017,
+    "prompt": "cozy room interior, bookshelf, window, rain outside, desk lamp, plants, no humans, detailed background",
+    "negative": "worst quality, low quality, blurry"
+  },
+  {
+    "name": "class_s2023",
+    "seed": 2023,
+    "prompt": "masterpiece, best quality, 3girls, school uniform, classroom, laughing, sitting at desks, afternoon light",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "dragon_s2029",
+    "seed": 2029,
+    "prompt": "masterpiece, best quality, dragon flying over mountains, storm clouds, lightning, fantasy landscape, epic scale",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  }
+]

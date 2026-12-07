@@ -84,8 +84,12 @@ class KernelDiT(nn.Module):
 
     def __init__(self, ref: nn.Module, window: float = 59.0, constants: str = "block", chain: str = "none",
                  compile_edges: bool = False, fused_cross: bool = False, kernel_edges: bool = False,
-                 fp8_ffn=None):
+                 fp8_ffn=None, attention: str = "fm"):
         super().__init__()
+        if attention not in ("fm", "a2"):
+            raise ValueError("attention must be 'fm' or 'a2'")
+        # 블록 커널 안의 셀프 어텐션: "fm"(attention_fm) 또는 "a2"(attention2_fm). 융합 블록 커널에서만 바뀐다.
+        self.attention = attention
         if chain not in ("none", "half", "block"):
             raise ValueError("chain must be 'none', 'half' or 'block'")
         self.chain = chain      # 커널을 몇 개씩 한 NEFF로 묶어 부를지: 따로 / 절반 단위 / 블록 단위
@@ -417,7 +421,7 @@ class KernelDiT(nn.Module):
                                              rope_T, g("sa_wo"), *ca, g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t,
                                              g("ca_cb"), g("ff_w1q"), g("ff_w2q"), ff_vecs[i], heads, head_dim=hd,
                                              self_score_max=self.c_self[i], eps=self.eps, batch=B,
-                                             ff_center=self._ff_center, **ff_kw)
+                                             ff_center=self._ff_center, attn=self.attention, **ff_kw)
                 if self._ff_center:
                     x_T, sums = x_T
                     self._ff_sums.append(sums)
@@ -428,7 +432,7 @@ class KernelDiT(nn.Module):
                 if fused:
                     x_T = dit_block_fused_fm(*self_args, *ca, g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t, g("ca_cb"),
                                              *ffn_args, heads, head_dim=hd, self_score_max=self.c_self[i],
-                                             eps=self.eps)
+                                             eps=self.eps, attn=self.attention)
                 else:
                     x_T = dit_block_fm(*self_args, *ca, ca_wq, g("ca_qn"), k_T, v_t, g("ca_wo"),
                                        *ffn_args, heads, head_dim=hd, self_score_max=self.c_self[i],

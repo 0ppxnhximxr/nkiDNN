@@ -22,6 +22,7 @@ import nki
 import nki.lnc as lnc
 
 from nkidnn.kernels.attention import attention_fm
+from nkidnn.kernels.attention2 import attention2_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
 from nkidnn.kernels.cross_half import cross_half_fm
 from nkidnn.kernels.ffn import ffn_half_fm
@@ -91,15 +92,16 @@ def dit_block_fused_fm(x_T,
                        sa_s1p, sa_shift, sa_gate, sa_wq, sa_wk, sa_wv, sa_qn, sa_kn, rope_T, sa_wo,
                        ca_s1p, ca_shift, ca_gate, ca_wq, ca_qn, ca_wo, k_T, v, ca_bias,
                        ff_s1p, ff_shift, ff_gate, ff_w1, ff_w2,
-                       heads, head_dim=128, self_score_max=None, eps=1e-6):
+                       heads, head_dim=128, self_score_max=None, eps=1e-6, attn="fm"):
     """블록 하나. 크로스 어텐션 절반은 융합 커널이다.
 
     ca_wq는 행 순서를 바꾸지 않은 타일링(cross_tile_weight), ca_bias는 cross_score_bias(C) [1] fp32다.
+    attn: 셀프 어텐션 커널. "fm"(attention_fm) 또는 "a2"(attention2_fm, 출력은 같고 더 빠르다).
     """
     q, k, v_s = attn_front_fm(x_T, sa_s1p, sa_shift, sa_wq, sa_wk, sa_wv, sa_qn, sa_kn, rope_T,
                               head_dim=head_dim, eps=eps)
     _sync(q, k, v_s)
-    o = attention_fm(q, k, v_s, heads, score_max=self_score_max)
+    o = (attention2_fm if attn == "a2" else attention_fm)(q, k, v_s, heads, score_max=self_score_max)
     _sync(o)
     x1 = attn_back_fm(x_T, o, sa_gate, sa_wo)
     _sync(x1)
@@ -118,7 +120,7 @@ def dit_block_fused_fp8_fm(x_T,
                            ff_w1q, ff_w2q, ff_vecs,
                            heads, head_dim=128, self_score_max=None, eps=1e-6, batch=1,
                            ff_a2_max=240.0, ff_n_prot1=0, ff_n_prot2=0, ff_prot_mode="both", ff_fmt="e4m3",
-                           ff_center=False):
+                           ff_center=False, attn="fm"):
     """블록 하나. dit_block_fused_fm과 같고 FFN 절반만 FP8 행렬곱 커널(ffn_half_fp8_fm)이다.
 
     ff_w1q, ff_w2q는 fp8_tile_weight 배치의 FP8 가중치(uint8 비트), ff_vecs는 ffn_fp8_pack_vectors의 묶음
@@ -129,7 +131,7 @@ def dit_block_fused_fp8_fm(x_T,
     q, k, v_s = attn_front_fm(x_T, sa_s1p, sa_shift, sa_wq, sa_wk, sa_wv, sa_qn, sa_kn, rope_T,
                               head_dim=head_dim, eps=eps)
     _sync(q, k, v_s)
-    o = attention_fm(q, k, v_s, heads, score_max=self_score_max)
+    o = (attention2_fm if attn == "a2" else attention_fm)(q, k, v_s, heads, score_max=self_score_max)
     _sync(o)
     x1 = attn_back_fm(x_T, o, sa_gate, sa_wo)
     _sync(x1)
