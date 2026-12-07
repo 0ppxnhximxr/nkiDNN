@@ -224,6 +224,109 @@ def cmd_cb(a):
     return 0 if n_ok == len(a.problems) else 1
 
 
+def cmd_ir1(a):
+    """문제 하나의 커널 IR(추적 프런트엔드 MLIR, 위치 정보 없음)의 sha256을 한 줄로 낸다. 칩·컴파일러를 쓰지 않는다."""
+    import hashlib
+    import io
+    drv = setup()
+    import numpy as np
+    from nkidnn.bench.drivers._common import apply_wrong
+    from nkidnn.bench.problem import parse
+    from nki.compiler.frontend import FrontendKind, source_to_mlir
+    rec = {"problem": a.problem, "src": SRC}
+    t0 = time.time()
+    try:
+        p = parse(a.problem)
+        x = drv.make_inputs(p, np.random.default_rng(p.seed))
+        call = apply_wrong(drv, p, x, drv.kernel_call(p, x))
+        res = source_to_mlir(call.kernel, *call.args.values(), target="trn2", lnc=p.lnc,
+                             frontend=FrontendKind.TRACER, **call.kw)
+        buf = io.StringIO()
+        res.module.operation.print(file=buf, enable_debug_info=False, use_local_scope=True)
+        txt = buf.getvalue()
+        rec.update(status="ok", sha=hashlib.sha256(txt.encode()).hexdigest(), chars=len(txt),
+                   ops=txt.count(" = nisa."))
+        if a.save:
+            os.makedirs(a.save, exist_ok=True)
+            with open(os.path.join(a.save, p.hash() + ".mlir"), "w") as f:
+                f.write(txt)
+    except AssertionError as e:
+        rec.update(status="assert", msg=str(e)[:400])
+    except Exception as e:  # noqa: BLE001
+        rec.update(status="error", exc=type(e).__name__, msg=str(e)[:400])
+    rec["sec"] = round(time.time() - t0, 1)
+    print("GLUIR " + json.dumps(rec, ensure_ascii=False), flush=True)
+    return 0
+
+
+def cmd_ir(a):
+    """묶음(과 PERF 구성)의 문제마다 커널 IR 해시를 뽑아 JSONL로 남긴다. 문제마다 자식 프로세스 하나(LNC를 따로 둔다).
+
+    소스 트리는 NKIDNN_SRC로 고른다. 두 트리에서 뽑은 파일을 irdiff로 비교한다(리팩터가 커널을 바꾸지 않았다는 증거).
+    """
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    setup()
+    from nkidnn.bench.problem import parse
+    todo = []
+    for name in a.suites:
+        lines = list(PERF.values()) if name == "perf" else [s for _, s in parse_suite(name)]
+        todo += [s for s in lines if s not in todo]
+    todo += [s for s in a.problems if s not in todo]
+
+    def child(s):
+        env = dict(os.environ)
+        env["NEURON_LOGICAL_NC_CONFIG"] = str(parse(s).lnc)
+        env.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+        env.setdefault("OMP_NUM_THREADS", "1")
+        cmd = [sys.executable, os.path.abspath(__file__), "ir1", s] + (["--save", a.save] if a.save else [])
+        try:
+            p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=a.timeout)
+        except subprocess.TimeoutExpired:
+            return {"problem": s, "status": "timeout"}
+        for ln in p.stdout.splitlines():
+            if ln.startswith("GLUIR "):
+                return json.loads(ln[6:])
+        return {"problem": s, "status": "crash", "rc": p.returncode, "tail": (p.stderr or p.stdout)[-600:]}
+
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=a.jobs) as ex:
+        recs = list(ex.map(child, todo))
+    with open(a.out, "w", encoding="utf-8") as f:
+        for i, r in enumerate(recs):
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            tag = r.get("sha", "")[:12] if r["status"] == "ok" else str(r.get("msg", r.get("tail", "")))[:100]
+            print(f"[{i + 1}/{len(recs)}] {r['status']:6s} {r.get('sec', '')}s {r['problem']}  {tag}")
+    bad = [r for r in recs if r["status"] not in ("ok", "assert")]
+    print(f"SUMMARY {len(recs)} problems in {time.time() - t0:.0f}s, {len(bad)} error/timeout/crash -> {a.out}")
+    return 1 if bad else 0
+
+
+def cmd_irdiff(a):
+    """두 IR 파일(ir의 출력)을 문제별로 비교한다. 상태와 해시(assert면 메시지)가 같아야 같다."""
+    def load(path):
+        with open(path, encoding="utf-8") as f:
+            return {r["problem"]: r for r in (json.loads(x) for x in f if x.strip())}
+
+    def key(r):
+        return ("ok", r["sha"]) if r["status"] == "ok" else (r["status"], r.get("msg"))
+
+    A, B = load(a.a), load(a.b)
+    same = diff = 0
+    for s in A:
+        if s in B:
+            if key(A[s]) == key(B[s]):
+                same += 1
+            else:
+                diff += 1
+                print(f"DIFF  {s}\n      a: {key(A[s])}\n      b: {key(B[s])}")
+    only = sorted(set(A) ^ set(B))
+    for s in only:
+        print(f"ONLY  {s}  ({'a' if s in A else 'b'})")
+    print(f"SUMMARY same {same}, diff {diff}, only-one-side {len(only)}")
+    return 0 if diff == 0 and not only else 1
+
+
 def add_variant(name, base, extra):
     """PERF에 변형 구성을 더한다(탐색용). --variant 이름=기본이름:키=값;키=값"""
     PERF[name] = PERF[base] + "," + extra
@@ -360,8 +463,23 @@ def main():
     n.add_argument("--dir", required=True)
     n.add_argument("names", nargs="*")
     n.add_argument("--variant", action="append", help="이름=기본이름:키=값;키=값 (탐색용 변형)")
+    i1 = sub.add_parser("ir1")
+    i1.add_argument("problem")
+    i1.add_argument("--save", default=None)
+    i = sub.add_parser("ir")
+    i.add_argument("problems", nargs="*")
+    i.add_argument("--suite", dest="suites", action="append", default=[],
+                   help="묶음 이름(여러 번), perf는 PERF 구성")
+    i.add_argument("--out", required=True)
+    i.add_argument("-j", "--jobs", type=int, default=4)
+    i.add_argument("--timeout", type=int, default=1800)
+    i.add_argument("--save", default=None, help="IR 글을 문제마다 <해시>.mlir로 남길 폴더")
+    d = sub.add_parser("irdiff")
+    d.add_argument("a")
+    d.add_argument("b")
     a = ap.parse_args()
-    return {"run": cmd_run, "neff": cmd_neff, "mut": cmd_mut, "cb": cmd_cb}[a.cmd](a)
+    return {"run": cmd_run, "neff": cmd_neff, "mut": cmd_mut, "cb": cmd_cb, "ir1": cmd_ir1, "ir": cmd_ir,
+            "irdiff": cmd_irdiff}[a.cmd](a)
 
 
 if __name__ == "__main__":

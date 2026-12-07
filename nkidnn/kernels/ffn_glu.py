@@ -26,11 +26,14 @@ x는 [D, T](특징이 partition 축, 토큰이 free 축)이다. 정규화 입력
     SwiGLU:        ScalarE silu(g + b_g)(silu_and_others), VectorE (u_psum + b_u) * s.
   정규화의 rstd는 GpSimd rsqrt로 구한다(ScalarE ln/exp를 쓰면 표가 바뀐다). 그래서 커널 전체가 활성 함수 표
   하나로 돈다(copy, square는 모든 표에 있다).
-- 정규화는 _norm_phases 하나에 모았다(K1의 정규화 조각으로 바꿔 끼울 자리). LayerNorm 경로는 ffn_half_fm의
-  것과 같은 명령 순서다. RMSNorm은 평균을 빼지 않는다.
+- 정규화는 _norm_phases 하나에 모았다. LayerNorm 경로는 ffn_half_fm의 것과 같은 명령 순서다. RMSNorm은 평균을
+  빼지 않는다. K1의 정규화 조각(nkidnn/kernels/norm.py의 PhaseNorm)에는 이 커널이 쓰는 두 변종(x 덩어리 버퍼 둘을
+  돌려 쓰기, shift가 없을 때 VectorE 한 명령 정규화)이 아직 없어서 옮기지 않았다. 옮기면 IR이 달라진다. 두 변종이
+  norm.py에 들어간 뒤 IR 동일 조건으로 옮긴다.
 - 토큰 블록은 코어의 토큰을 같은 크기로 나눈다(4224/2 = 2112 -> 512 + 64가 아니라 422 x 5). 꼬리 블록이 작으면
   그 블록은 가중치 읽기에 묶인다.
-- 코어 나누기(split): 토큰이 많으면 토큰을 반씩(ffn_half_fm과 같다). 토큰이 한 블록(512 이하)이면 은닉 타일을 반씩
+- 코어 나누기(split): 토큰이 많으면 토큰을 반씩(split.core_token_range, ffn_half_fm과 같은 경계). 토큰이 한 블록
+  (512 이하)이면 은닉 타일을 반씩
   나눈다. 토큰을 나누면 코어마다 가중치 전부를 읽어야 해서 가중치 읽기에 묶인다. 은닉을 나누면 둘째 선형층이 부분합이
   되므로, 다른 코어 몫 출력 타일을 먼저 내 HBM 교환 버퍼에 쓰고 코어 장벽(nki.lnc.core_barrier) 뒤에 자기 몫 타일을
   꺼낼 때 더한다(장벽 기다림이 자기 몫 행렬곱과 겹친다).
@@ -51,8 +54,10 @@ import nki.isa as nisa
 import nki.language as nl
 import nki.lnc as lnc
 
-from nkidnn.kernels.ffn import (F_MOV, LN_CHUNK, P, SBUF_BYTES_TRN2, W_CHUNK_TILES, _cdiv, _dma_kw, _load_vec_pk,
-                                _segments, ffn_tile_weight)
+from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
+from nkidnn.kernels.ffn import (F_MOV, LN_CHUNK, P, W_CHUNK_TILES, _cdiv, _dma_kw, _load_vec_pk, _segments,
+                                ffn_tile_weight)
+from nkidnn.kernels.split import core_token_range, core_token_ranges
 
 ACTS = ("swiglu", "situ")
 NORMS = ("rms", "layer")
@@ -476,13 +481,15 @@ def ffn_glu_fm(x_T, scale1p, shift, gate, w_ug_t, w_d_t, b_u=None, b_g=None, b_d
         tok_block, ln_chunk, w_ring, ln_keep_d, x_bufs = plan
     if split == "hidden" and tok_block is None:
         tok_block = _cdiv(T, 64) * 64          # 토큰 전부가 한 블록
-    per_core_tok = T if split == "hidden" else _cdiv(_cdiv(T, n_prog), 64) * 64
+    # 계획은 코어 0의 몫(가장 많은 몫)으로 정해 모든 코어가 같은 계획을 쓴다.
+    per_core_tok = T if split == "hidden" else core_token_ranges(T, n_prog)[0][1]
+    budget = sbuf_budget()
     tok_block, ln_chunk, w_ring, ln_keep_d, x_bufs, sbuf_need = glu_plan(
-        D, H, B, kind, norm, tok_block, ln_chunk, w_ring, ln_keep_d, nl.tile_size.sbuf_fmax_bytes, out_bytes,
+        D, H, B, kind, norm, tok_block, ln_chunk, w_ring, ln_keep_d, budget, out_bytes,
         ln_presum, 4 if x32 else 2, bias, hparts, x_bufs, single_block=per_core_tok <= 512, w_chunk=w_chunk)
     assert tok_block % 64 == 0 and tok_block <= 512, "tok_block must be a multiple of 64 and <= 512"
-    assert sbuf_need <= nl.tile_size.sbuf_fmax_bytes, (
-        f"SBUF per partition: need ~{sbuf_need} B > {nl.tile_size.sbuf_fmax_bytes} B; lower tok_block, ln_chunk or w_ring")
+    assert sbuf_need <= budget, (
+        f"SBUF per partition: need ~{sbuf_need} B > {budget} B; lower tok_block, ln_chunk or w_ring")
 
     if split == "hidden":
         assert T <= tok_block, "split='hidden' keeps all tokens in one block"
@@ -490,9 +497,8 @@ def ffn_glu_fm(x_T, scale1p, shift, gate, w_ug_t, w_d_t, b_u=None, b_g=None, b_d
         Ht_c, Dt_c = Ht // n_prog, Dt // n_prog
         h0, d0 = pid * Ht_c, pid * Dt_c        # 이 코어의 은닉 타일 [h0, h0+Ht_c), 출력 타일 [d0, d0+Dt_c)
     else:
-        per_core = _cdiv(_cdiv(T, n_prog), 64) * 64
-        t_lo = min(T, pid * per_core)
-        t_hi = min(T, t_lo + per_core)
+        t_lo, n_tok = core_token_range(T, n_prog, pid)
+        t_hi = t_lo + n_tok
         blocks = _blocks(t_lo, t_hi, tok_block)
         Ht_c, Dt_c, h0, d0 = Ht, Dt, 0, 0
 
