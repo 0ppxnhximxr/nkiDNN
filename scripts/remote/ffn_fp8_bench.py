@@ -42,6 +42,7 @@ def main():
     p.add_argument("--detail", action="store_true")
     p.add_argument("--n-prot1", type=int, default=0)
     p.add_argument("--n-prot2", type=int, default=0)
+    p.add_argument("--prot-mode", choices=["both", "x"], default="both")
     p.add_argument("--stage", choices=["all", "compile"], default="all")
     args = p.parse_args()
     D, H, T, B = args.D, args.H, args.tokens, args.batch
@@ -66,7 +67,8 @@ def main():
     s1p = (1 + rng.standard_normal((B, D))).astype(np.float32)
     shift = rng.standard_normal((B, D)).astype(np.float32)
     gate = rng.standard_normal((B, D)).astype(np.float32)
-    prep = ffn_fp8_prepare(w1, w2, s1p, shift, gate, a2_amax=8.0, n_prot1=args.n_prot1, n_prot2=args.n_prot2)
+    prep = ffn_fp8_prepare(w1, w2, s1p, shift, gate, a2_amax=8.0, n_prot1=args.n_prot1, n_prot2=args.n_prot2,
+                           prot_mode=args.prot_mode)
     kw = dict(prep["kw"], **json.loads(args.kw))
     os.makedirs(art, exist_ok=True)
     for f in glob.glob(os.path.join(art, "*.neff")) + glob.glob(os.path.join(art, "*.ntff")):
@@ -77,7 +79,9 @@ def main():
     out = np.asarray(out[0] if isinstance(out, (tuple, list)) else out)
     t_comp = time.time() - t0
     gflop = 2 * 2 * D * H * T / 1e9
-    gflop_all = gflop * (1 + (args.n_prot1 / D + args.n_prot2 / H) / 2)   # 보호 쌍은 수축 쌍 하나씩을 더한다
+    # 보호 특징은 수축 축의 칸을 더 쓴다: "both"는 특징 하나에 칸 둘, "x"는 하나. 두 층의 연산량은 같다.
+    slots = 2 if args.prot_mode == "both" else 1
+    gflop_all = gflop * (1 + slots * (args.n_prot1 / D + args.n_prot2 / H) / 2)
     res = {"tag": args.tag, "T": T, "B": B, "kw": json.loads(args.kw), "n_prot": [args.n_prot1, args.n_prot2],
            "compile_execute_s": round(t_comp, 1), "finite": bool(np.isfinite(out.astype(np.float32)).all()),
            "model_gflop": round(gflop, 1), "gflop_all": round(gflop_all, 1)}

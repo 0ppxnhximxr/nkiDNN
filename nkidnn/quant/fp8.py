@@ -21,6 +21,7 @@ ComfyUI 구현의 이름이 같아 둘 다에 걸 수 있다.
 """
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -36,13 +37,30 @@ LINEAR_SETS = {
 }
 # LayerNorm·변조 바로 뒤에 오는 선형층. 입력이 LN(x)·(1+scale) + shift라서 shift 성분을 미리 안다.
 LN_FED = ("mlp.layer1", "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "cross_attn.q_proj")
+# 선형층별 행렬곱 연산량(블록당 GFLOP, 1024², 토큰 4096). 묶음의 값을 층 수로 나눈 것이다.
+LAYER_GFLOP = {suffix: GFLOP[name] / len(suffixes) for name, suffixes in LINEAR_SETS.items() for suffix in suffixes}
+
+
+def protect_frac(protect, name):
+    """층 이름(또는 접미사)에 해당하는 보호 비율. protect는 숫자 하나거나 {접미사: 비율}이다."""
+    if isinstance(protect, dict):
+        return next((float(v) for suffix, v in protect.items() if name.endswith(suffix)), 0.0)
+    return float(protect)
+
+
+def fp8_linear_time(sets, protect=0.0, protect_part="both"):
+    """FP8로 내린 선형층들의 행렬곱 시간(BF16 행렬곱의 GFLOP 단위). FP8은 절반이 들고, 보호 특징은
+    수축 축의 칸을 하나("x", "w") 또는 둘("both") 더 쓴다."""
+    slots = 2 if protect_part == "both" else 1
+    return sum(0.5 * LAYER_GFLOP[suffix] * (1 + slots * protect_frac(protect, suffix))
+               for name in sets if name in LINEAR_SETS for suffix in LINEAR_SETS[name])
 
 
 def fp8_round(y, fmt):
     """fp32 텐서를 FP8로 표현할 수 있는 가장 가까운 값으로(짝수 반올림). 범위를 넘으면 최대값으로 자른다."""
     mant, emin, vmax = FMT[fmt]
     e = (torch.frexp(y)[1] - 1).clamp_(min=emin)          # |y| = m * 2^e, 1 <= m < 2. 정규 범위 아래는 간격 고정
-    step = torch.ldexp(torch.ones((), dtype=y.dtype, device=y.device), e - mant)
+    step = torch.ldexp(torch.ones_like(y), e - mant)
     return (torch.round(y / step) * step).clamp_(-vmax, vmax)
 
 
@@ -81,7 +99,8 @@ class FP8Sim:
         self._orig_sdpa = F.scaled_dot_product_attention
 
     def apply(self, sets, w=None, a=None, w_dims=None, a_dims=None, p_dims=(-1,), center=False, protect=0.0,
-              center_on="all", mean_w="exact", protect_file=None, collect=False):
+              center_on="all", mean_w="exact", protect_file=None, collect=False, protect_part="both",
+              w_file=None):
         """sets의 행렬곱에 FP8 모의를 건다. w, a: 가중치와 활성값의 FP8 형식(None이면 그대로 둔다).
 
         center, protect는 선형층의 품질 회복 기법이다(둘 다 끄면 단순히 입력을 반올림한다).
@@ -98,10 +117,14 @@ class FP8Sim:
           protect  중요도(출력 잡음 기여 = 토큰 평균 x_k² x 가중치 열의 제곱합) 상위 특징 비율. 이 특징들은
                    가중치와 활성값을 모두 원래 정밀도로 계산한다. 칩에서는 수축 축에 칸을 더 써서 그 특징의
                    나머지(x - fp8(x), W - fp8(W))를 한 번 더 싣는 것에 해당한다(특징 하나당 칸 둘 추가).
+                   {층 접미사: 비율}로 주면 층마다 다르게 건다(없는 층은 0).
+          protect_part  "both"(기본) | "x"(활성값의 나머지만, 칸 하나) | "w"(가중치의 나머지만, 칸 하나)
           protect_file  주면 보호할 특징을 실행 중에 고르지 않고 이 파일의 중요도(collect로 만든 것)로 미리
                    정한다. LN_FED 층들은 입력이 모두 잔차 스트림이라 순위 하나를 같이 쓴다(잔차 특징의 순서를
                    모델 전체에서 한 번 바꿔 두면 보호 특징이 늘 앞쪽 타일에 온다). 나머지 층은 층마다 따로다.
           collect  True면 층별 중요도를 self.importance에 쌓는다(save_importance로 저장).
+          w_file   주면 가중치를 가까운 값으로 반올림하지 않고 이 파일의 값(이미 FP8 격자 위에 있는 가중치,
+                   scripts/remote/35_fp8_gptq.py가 만든 것)을 쓴다. 파일에 없는 층은 가까운 값으로 반올림한다.
         """
         self.restore()
         self.cfg = {"sets": set(sets), "a": a, "p_dims": p_dims}
@@ -113,13 +136,20 @@ class FP8Sim:
         static_idx = self._static_protect(protect_file, protect, mods, suffixes) if protect_file else {}
         if collect:
             self.importance = {}
+        pre = {}
+        if w_file:
+            from safetensors.torch import load_file
+            pre = load_file(os.path.expanduser(w_file))
         for name, mod in mods.items():
             if not (name.startswith("blocks.") and suffixes and name.endswith(suffixes)):
                 continue
             w_orig = mod.weight.data
             if w is not None:
                 self.backup[name] = w_orig
-                mod.weight.data = fake_fp8(w_orig, w, w_dims)
+                if name + ".weight" in pre:
+                    mod.weight.data = pre[name + ".weight"].to(w_orig.device, w_orig.dtype)
+                else:
+                    mod.weight.data = fake_fp8(w_orig, w, w_dims)
             ln_fed = name.endswith(LN_FED)
             how = None
             if center and (center_on == "all" or (center_on == "ln") == ln_fed):
@@ -128,11 +158,12 @@ class FP8Sim:
                     how = None                            # shift가 없는 층은 그대로 둔다
             if center == "prev" and how is not None:
                 how = "prev"
-            if how is not None or protect > 0 or collect:
+            frac = protect_frac(protect, name)
+            if how is not None or frac > 0 or collect:
                 self.patched.append(mod)
                 half = mods[name.rsplit(".", 1)[0]]
-                mod.forward = self._recovering_forward(name, mod, w_orig, a, a_dims, how, half, mean_w, protect,
-                                                       static_idx.get(name), collect)
+                mod.forward = self._recovering_forward(name, mod, w_orig, a, a_dims, how, half, mean_w, frac,
+                                                       static_idx.get(name), collect, protect_part)
             elif a is not None:
                 self.hooks.append(mod.register_forward_pre_hook(
                     lambda m, inp, fmt=a, dims=a_dims: (fake_fp8(inp[0], fmt, dims),)))
@@ -171,15 +202,19 @@ class FP8Sim:
                 shared = v / v.sum() if shared is None else shared + v / v.sum()
         out = {}
         for n in names:
+            frac = protect_frac(protect, n)
+            if frac <= 0:
+                continue
             v = shared if n.endswith(LN_FED) else imp[n].double()
-            k = max(1, int(round(v.numel() * protect)))
+            k = max(1, int(round(v.numel() * frac)))
             out[n] = v.topk(k).indices.to(mods[n].weight.device)
         return out
 
     def save_importance(self, path):
         torch.save({k: v.float().cpu() for k, v in self.importance.items()}, path)
 
-    def _recovering_forward(self, name, mod, w_orig, a_fmt, a_dims, how, half, mean_w, protect, static_idx, collect):
+    def _recovering_forward(self, name, mod, w_orig, a_fmt, a_dims, how, half, mean_w, protect, static_idx, collect,
+                            part="both"):
         def forward(x):
             w_q = mod.weight                              # FP8로 반올림된 가중치(w가 None이면 원래 값)
             xc, base = x, None
@@ -207,7 +242,12 @@ class FP8Sim:
                     idx = static_idx
                 else:
                     idx = importance.topk(max(1, int(round(w_orig.shape[1] * protect)))).indices
-                out = out + F.linear(xc[..., idx], w_orig[:, idx]) - F.linear(xq[..., idx], w_q[:, idx])
+                if part == "x":       # 활성값의 나머지만: fp8(W)·(x - fp8(x))
+                    out = out + F.linear(xc[..., idx] - xq[..., idx], w_q[:, idx])
+                elif part == "w":     # 가중치의 나머지만: (W - fp8(W))·fp8(x)
+                    out = out + F.linear(xq[..., idx], w_orig[:, idx] - w_q[:, idx])
+                else:
+                    out = out + F.linear(xc[..., idx], w_orig[:, idx]) - F.linear(xq[..., idx], w_q[:, idx])
             return out if base is None else out + base
         return forward
 

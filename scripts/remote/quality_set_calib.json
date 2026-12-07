@@ -1,0 +1,26 @@
+[
+  {
+    "name": "calib_garden_s101",
+    "seed": 101,
+    "prompt": "masterpiece, best quality, 1girl, solo, garden, roses, tea table, parasol, frilled dress, soft sunlight",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "calib_market_s102",
+    "seed": 102,
+    "prompt": "busy market street, lanterns, crowd, food stalls, evening, detailed background, wide shot",
+    "negative": "worst quality, low quality, blurry"
+  },
+  {
+    "name": "calib_knight_s103",
+    "seed": 103,
+    "prompt": "masterpiece, best quality, 1boy, armor, sword, castle courtyard, snow, cape, dramatic lighting",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "calib_still_s104",
+    "seed": 104,
+    "prompt": "still life, fruit bowl, glass bottle, wooden table, window light, oil painting style",
+    "negative": ""
+  }
+]

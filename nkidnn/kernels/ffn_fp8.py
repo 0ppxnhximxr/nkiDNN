@@ -52,6 +52,11 @@ double_row의 배치
 출력 타일마다 수축 타일 뒤에 붙여 둔다. moving 쪽은 활성값 버퍼 맨 앞 G개 행에 x_lo를 두고, x_hi는
 정규 행을 그대로 읽는다(두 행의 보폭이 G 행으로 일정해서 access pattern 하나로 된다). x_lo에는
 반올림 전 값이 필요해서 보호 타일만 fp32 값을 한 번 더 만든다.
+
+prot_mode="x"는 활성값의 나머지만 싣는다: 보호 그룹 둘(특징 타일 2q, 2q+1)마다 (stationary w_hi,
+moving x_lo) 행렬곱 하나를 더한다. stationary가 정규 수축 쌍 q의 것과 같아서 가중치를 더 싣지 않는다
+(가중치 배치는 보호가 없을 때와 같다). 비용은 "both"의 절반이다. 보정 데이터로 반올림한 가중치
+(nkidnn/quant/gptq.py)처럼 가중치 쪽 오차를 따로 줄였을 때 쓴다. n_prot은 256의 배수여야 한다.
 """
 
 import math
@@ -180,7 +185,7 @@ def ffn_fp8_pack_vectors(a1_scale, a1_bias, o1_scale, o2_scale, a2_scale, o1_bia
 
 
 def ffn_fp8_prepare(w1, w2, scale1p, shift, gate, fmt="e4m3", a1_amax=None, a2_amax=None, b1=None, b2=None,
-                    n_prot1=0, n_prot2=0, w_scales=None):
+                    n_prot1=0, n_prot2=0, w_scales=None, prot_mode="both"):
     """평균 빼기 없는 가장 단순한 배율 설계(plain FP8)로 커널 입력을 만든다(NumPy).
 
     w1 [H, D], w2 [D, H]: 선형층 가중치(nn.Linear.weight). scale1p, shift, gate: [B, D].
@@ -197,8 +202,10 @@ def ffn_fp8_prepare(w1, w2, scale1p, shift, gate, fmt="e4m3", a1_amax=None, a2_a
     B, D = scale1p.shape
     H = np.asarray(w1).shape[0]
     ws = w_scales or {}
-    w1q = fp8_quantize(w1, fmt, ws.get("w1"), split=n_prot1 > 0)
-    w2q = fp8_quantize(w2, fmt, ws.get("w2"), split=n_prot2 > 0)
+    assert prot_mode in ("both", "x"), "prot_mode must be 'both' or 'x'"
+    lo1, lo2 = prot_mode == "both" and n_prot1 > 0, prot_mode == "both" and n_prot2 > 0   # 가중치의 lo가 필요한가
+    w1q = fp8_quantize(w1, fmt, ws.get("w1"), split=lo1)
+    w2q = fp8_quantize(w2, fmt, ws.get("w2"), split=lo2)
     s_w1, s_w2 = w1q[-1], w2q[-1]
     if a1_amax is None:
         # LayerNorm 출력은 |xn| <= sqrt(D)다. 통계의 반올림 여유로 0.1%를 더 둔다.
@@ -215,12 +222,14 @@ def ffn_fp8_prepare(w1, w2, scale1p, shift, gate, fmt="e4m3", a1_amax=None, a2_a
     }
     vecs, kw = ffn_fp8_pack_vectors(**vec)
     kw.update(a2_max=vmax, fmt=fmt, n_prot1=n_prot1, n_prot2=n_prot2)
+    if prot_mode != "both":
+        kw["prot_mode"] = prot_mode
     return {
-        "w1q": fp8_tile_weight(w1q[0], w1q[1] if n_prot1 else None, n_prot1),
-        "w2q": fp8_tile_weight(w2q[0], w2q[1] if n_prot2 else None, n_prot2),
+        "w1q": fp8_tile_weight(w1q[0], w1q[1] if lo1 else None, n_prot1 if lo1 else 0),
+        "w2q": fp8_tile_weight(w2q[0], w2q[1] if lo2 else None, n_prot2 if lo2 else 0),
         "vecs": vecs, "kw": kw, "vec": vec,
-        "w1_hi": w1q[0], "w1_lo": w1q[1] if n_prot1 else None,
-        "w2_hi": w2q[0], "w2_lo": w2q[1] if n_prot2 else None,
+        "w1_hi": w1q[0], "w1_lo": w1q[1] if lo1 else None,
+        "w2_hi": w2q[0], "w2_lo": w2q[1] if lo2 else None,
         "scales": {"w1": s_w1, "w2": s_w2, "a1": s1, "a2": s2, "a1_amax": a1_amax, "a2_amax": a2_amax},
     }
 
@@ -248,7 +257,7 @@ def _gelu_np(z):
 
 
 def ffn_half_fp8_ref(x_T, w1_hi, w2_hi, vec, batch=1, a2_max=240.0, a2_min=None, act="gelu", eps=1e-6,
-                     fmt="e4m3", w1_lo=None, w2_lo=None, n_prot1=0, n_prot2=0, sums=False):
+                     fmt="e4m3", w1_lo=None, w2_lo=None, n_prot1=0, n_prot2=0, sums=False, prot_mode="both"):
     """커널과 같은 식의 NumPy 기준 구현. FP8 변환은 ml_dtypes(가까운 짝수 반올림)다.
 
     x_T [D, T](bf16이나 fp32), w1_hi [H, D], w2_hi [D, H]: FP8 배열. vec: ffn_fp8_prepare의 "vec"(이름별 벡터).
@@ -280,7 +289,9 @@ def ffn_half_fp8_ref(x_T, w1_hi, w2_hi, vec, batch=1, a2_max=240.0, a2_min=None,
     if G1:
         k = G1 * P
         h_lo = q(h[:k] - h8[:k])
-        y1 += w1_hi[:, :k].astype(np.float32) @ h_lo + w1_lo[:, :k].astype(np.float32) @ h8[:k]
+        y1 += w1_hi[:, :k].astype(np.float32) @ h_lo
+        if prot_mode == "both":
+            y1 += w1_lo[:, :k].astype(np.float32) @ h8[:k]
     z = y1 * np.asarray(vec["o1_scale"], np.float32)[:, None]
     if vec.get("o1_bias") is not None:
         z = z + per_tok(vec["o1_bias"])
@@ -303,7 +314,9 @@ def ffn_half_fp8_ref(x_T, w1_hi, w2_hi, vec, batch=1, a2_max=240.0, a2_min=None,
     if G2:
         k = G2 * P
         g_lo = q(v[:k] - g8[:k])
-        y2 += w2_hi[:, :k].astype(np.float32) @ g_lo + w2_lo[:, :k].astype(np.float32) @ g8[:k]
+        y2 += w2_hi[:, :k].astype(np.float32) @ g_lo
+        if prot_mode == "both":
+            y2 += w2_lo[:, :k].astype(np.float32) @ g8[:k]
     upd = y2 * per_tok(vec["o2_scale"])
     if vec.get("o2_bias") is not None:
         upd = upd + per_tok(vec["o2_bias"])
@@ -355,7 +368,8 @@ def ffn_fp8_plan(D, H, B, tok_block=None, ln_keep_d=None, w_ring=8, w_chunk=W_CH
 # 커널
 # ---------------------------------------------------------------------------
 
-def _linear_fp8(w_hbm, ring, n_out, n_kt, mov_pair, tok_tiles, evac, before_out=None, w_dma=None, lead=0):
+def _linear_fp8(w_hbm, ring, n_out, n_kt, mov_pair, tok_tiles, evac, before_out=None, w_dma=None, lead=0,
+                xlo_pair=None, n_xlo=0):
     """out_tile[o] = sum_q w[o, 쌍 q].T @ mov(쌍 q) 를 double_row 행렬곱으로 PSUM에 쌓고 evac에 넘긴다.
 
     w_hbm:  HBM [128, n_out*n_kt, 128] fp8 (fp8_tile_weight 배치)
@@ -365,6 +379,8 @@ def _linear_fp8(w_hbm, ring, n_out, n_kt, mov_pair, tok_tiles, evac, before_out=
     lead:   앞쪽 출력 타일 lead개는 쌍을 바깥 루프로 돈다(쌍 q가 준비되는 대로 lead개 타일에 모두 쓴다).
             커널의 첫 블록처럼 moving이 쌍 단위로 조금씩 준비될 때 Tensor Engine이 기다리는 시간을 줄인다.
             그 타일들의 가중치가 링에 이미 있어야 한다(먼저 싣는 덩어리 NR-1개 안).
+    xlo_pair(q, n0, nsz), n_xlo: 앞쪽 수축 쌍 n_xlo개는 같은 stationary로 행렬곱을 하나 더 한다. moving은
+            그 쌍의 활성값 나머지(x - fp8(x))다(prot_mode="x").
     """
     nr, kc = ring.shape[1], ring.shape[2]
     assert kc % 2 == 0 and n_kt % 2 == 0, "chunk and K-tile counts must be even (pairs never straddle chunks)"
@@ -383,9 +399,12 @@ def _linear_fp8(w_hbm, ring, n_out, n_kt, mov_pair, tok_tiles, evac, before_out=
 
     def mm(acc, o, q, n0, nsz):
         c, kk = divmod(o * n_kt + 2 * q, kc)
-        nisa.nc_matmul(dst=acc[0:P, 0:nsz], stationary=ring[0:P, c % nr, kk:kk + 2, 0:P],
-                       moving=mov_pair(q, n0, nsz), perf_mode=nisa.matmul_perf_mode.double_row,
-                       accumulate=(q > 0))
+        st = ring[0:P, c % nr, kk:kk + 2, 0:P]
+        nisa.nc_matmul(dst=acc[0:P, 0:nsz], stationary=st, moving=mov_pair(q, n0, nsz),
+                       perf_mode=nisa.matmul_perf_mode.double_row, accumulate=(q > 0))
+        if q < n_xlo:
+            nisa.nc_matmul(dst=acc[0:P, 0:nsz], stationary=st, moving=xlo_pair(q, n0, nsz),
+                           perf_mode=nisa.matmul_perf_mode.double_row, accumulate=True)
 
     def new_accs():
         # PSUM bank마다 따로 할당한다. 한 타일을 잘라 누산하면 칩에서 값이 틀어진다(ffn.py와 같다).
@@ -426,7 +445,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
                     has_a2_sub=False, has_o2_bias=False, act="gelu", eps=1e-6, fmt="e4m3", n_prot1=0, n_prot2=0,
                     tok_block=None, w_ring=8, w_chunk=W_CHUNK, out_dtype=None, x_dma_split=4, x_dma_spread=8,
                     ln_keep_d=None, ln_presum=True, ln_first_fp32=True, ln_sched=(2, 6, 7, 11), w_dma=None,
-                    lead=0, sums=False, x_dma=None):
+                    lead=0, sums=False, x_dma=None, prot_mode="both"):
     """DiT feed-forward 반쪽(FP8 행렬곱). 반환: 갱신된 residual [D, T], x_T와 같은 dtype(bf16).
 
     x_T:   [D, T] HBM bf16. T = batch * (샘플당 토큰), 샘플마다 토큰이 연속 구간이다.
@@ -438,6 +457,8 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     act:   ffn.ACTIVATIONS의 키. Anima는 "gelu"(erf).
     fmt:   "e4m3"(기본) 또는 "e5m2". 활성값 버퍼와 가중치 모두 이 형식이다.
     n_prot1, n_prot2: 보호 특징 수(128의 배수, 0이면 끈다). 가중치 배치와 같은 값이어야 한다.
+    prot_mode: "both"(가중치와 활성값의 나머지를 모두 싣는다. 가중치에 lo 타일이 붙어 있어야 한다) 또는
+               "x"(활성값의 나머지만. 가중치는 보호가 없을 때의 배치 그대로이고 n_prot은 256의 배수).
     tok_block, x_dma_split, ln_keep_d, ln_presum, ln_first_fp32, w_dma: ffn_half_fm과 같다.
     w_ring:  가중치 링 깊이(먼저 싣는 덩어리 수 + 1). 덩어리 하나가 행렬곱 16개(3.5 us)라서 BF16 판보다 깊게 둔다
              (T=8192에서 4: 1.869 ms, 6: 1.843 ms, 8: 1.833 ms).
@@ -465,10 +486,13 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
     assert D % P == 0, "D must be a multiple of 128"
     assert n_prot1 % P == 0 and n_prot2 % P == 0, "n_prot must be a multiple of 128"
     assert G1 <= Dt, "n_prot1 > D"
-    n_kt1 = Dte + 2 * G1
+    assert prot_mode in ("both", "x"), "prot_mode must be 'both' or 'x'"
+    x_only = prot_mode == "x"
+    assert not x_only or (G1 % 2 == 0 and G2 % 2 == 0), "prot_mode='x' needs n_prot in multiples of 256"
+    n_kt1 = Dte + (0 if x_only else 2 * G1)
     Ht = w1q.shape[1] // n_kt1
     Hte = Ht + Ht % 2
-    n_kt2 = Hte + 2 * G2
+    n_kt2 = Hte + (0 if x_only else 2 * G2)
     H = Ht * P
     assert tuple(w1q.shape) == (P, Ht * n_kt1, P), "w1q must be [128, H/128 * n_kt1, 128] (fp8_tile_weight)"
     assert tuple(w2q.shape) == (P, Dt * n_kt2, P), "w2q must be [128, D/128 * n_kt2, 128] (fp8_tile_weight)"
@@ -571,6 +595,13 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
 
     mov1 = mov_pair(h8buf, R1, G1, Dte // 2)
     mov2 = mov_pair(g8buf, R2, G2, Hte // 2)
+
+    def xlo_pair(buf):
+        """prot_mode="x": 수축 쌍 q의 활성값 나머지. 버퍼 앞쪽 x_lo 행 2q, 2q+1이 그대로 moving 하나다."""
+        return lambda q, n0, nsz: buf[0:P, 2 * q:2 * q + 2, n0:n0 + nsz]
+
+    xlo1 = dict(xlo_pair=xlo_pair(h8buf), n_xlo=G1 // 2) if x_only and G1 else {}
+    xlo2 = dict(xlo_pair=xlo_pair(g8buf), n_xlo=G2 // 2) if x_only and G2 else {}
 
     def col_sum_bcast(dst_psum, parts, csz):
         """parts: [P, csz] 타일 목록(같은 토큰들의 특징 타일). dst_psum의 128개 행 모두에 열 합을 쓴다."""
@@ -819,7 +850,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
                     quant_hidden(m, b, g[0:P, 0:ln], n0 + off, ln)
 
         _linear_fp8(w1q, w1_ring, Ht, n_kt1, mov1, tiles, evac1, before_out=before1, w_dma=w_dma,
-                    lead=lead if bi == 0 else 0)
+                    lead=lead if bi == 0 else 0, **xlo1)
 
         # ---- 둘째 행렬곱: out = x + y2 * o2_scale + o2_bias. 다음 블록의 LayerNorm을 사이사이 끼운다.
         sched2 = schedule_layer2(nxt, Dt) if nxt else {}
@@ -850,7 +881,7 @@ def ffn_half_fp8_fm(x_T, w1q, w2q, vecs, batch=1, a2_max=240.0, a2_min=None, has
                                                   op1=nl.add, operand1=xr[0:P, lo:lo + ln])
             nisa.dma_copy(dst=out[j * P:(j + 1) * P, t0:t0 + tb], src=o_sb[0:P, 0:tb])
 
-        _linear_fp8(w2q, w2_ring, Dt, n_kt2, mov2, tiles, evac2, before_out=before2, w_dma=w_dma)
+        _linear_fp8(w2q, w2_ring, Dt, n_kt2, mov2, tiles, evac2, before_out=before2, w_dma=w_dma, **xlo2)
 
     if sums:
         res = nl.ndarray((P, B, Dt + Ht), dtype=fp32, buffer=nl.sbuf)

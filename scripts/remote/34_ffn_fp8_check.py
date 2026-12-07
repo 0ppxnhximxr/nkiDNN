@@ -179,7 +179,8 @@ def stage_check(args):
     results = {"mode": args.mode, "tokens": args.tokens, "batch": args.batch, "inputs": args.inputs,
                "kw": kw_extra, "n_prot": [nprot1, nprot2], "lnc": os.environ.get("NEURON_LOGICAL_NC_CONFIG"),
                "compiled": {}, "cases": {}}
-    tag = f"T{args.tokens}_B{args.batch}_p{nprot1}_{nprot2}{'_perm' if args.perm else ''}{'_sums' if args.sums else ''}{args.tag}"
+    tag = (f"T{args.tokens}_B{args.batch}_p{nprot1}_{nprot2}{'x' if args.prot_mode == 'x' else ''}"
+           f"{'_perm' if args.perm else ''}{'_sums' if args.sums else ''}{args.tag}")
     run = Executor(args.mode, os.path.join(OUT, f"art_{tag}"), results["compiled"])
     for bi in [int(b) for b in args.blocks.split(",")]:
         case = make_case(src["blocks"][bi], args.tokens, args.batch, args.inputs)
@@ -214,14 +215,14 @@ def stage_check(args):
                 prep = ffn_fp8_prepare(w1, w2, s1p, shift, gate, fmt=args.fmt,
                                        a1_amax=None if a1 == "bound" else h_amax,
                                        a2_amax=g_amax if a2 == "amax" else 240.0,
-                                       n_prot1=nprot1, n_prot2=nprot2)
+                                       n_prot1=nprot1, n_prot2=nprot2, prot_mode=args.prot_mode)
                 kw = dict(prep["kw"], **kw_extra)
                 inputs = {"x_T": x_T, "w1q": prep["w1q"].view(np.uint8), "w2q": prep["w2q"].view(np.uint8),
                           "vecs": prep["vecs"]}
                 t0 = time.time()
                 ref = ffn_half_fp8_ref(x_T, prep["w1_hi"], prep["w2_hi"], prep["vec"], batch=B, a2_max=kw["a2_max"],
                                        fmt=args.fmt, w1_lo=prep["w1_lo"], w2_lo=prep["w2_lo"], n_prot1=nprot1,
-                                       n_prot2=nprot2, sums=args.sums)
+                                       n_prot2=nprot2, sums=args.sums, prot_mode=args.prot_mode)
                 t_np = time.time() - t0
                 t0 = time.time()
                 res32 = run("f32", inputs, dict(kw, out_dtype=nl.float32, sums=args.sums))
@@ -299,6 +300,7 @@ def main():
     p.add_argument("--fmt", default="e4m3")
     p.add_argument("--n-prot1", type=int, default=0)
     p.add_argument("--n-prot2", type=int, default=0)
+    p.add_argument("--prot-mode", choices=["both", "x"], default="both", help="x: 활성값의 나머지만 싣는다")
     p.add_argument("--wrong", action="store_true")
     p.add_argument("--perm", action="store_true", help="특징을 중요도 순으로 바꿔 보호 특징이 중요한 특징이 되게 한다")
     p.add_argument("--sums", action="store_true", help="토큰 합 출력(sums=True)도 검증한다")

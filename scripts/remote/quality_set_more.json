@@ -1,0 +1,44 @@
+[
+  {
+    "name": "forest_s11",
+    "seed": 11,
+    "prompt": "masterpiece, best quality, no humans, deep forest, sunbeams through trees, moss, stream, fog, detailed foliage",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "mecha_s21",
+    "seed": 21,
+    "prompt": "masterpiece, best quality, mecha, giant robot, city ruins, sunset, smoke, dynamic angle",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "ramen_s8",
+    "seed": 8,
+    "prompt": "a bowl of ramen on a wooden table, steam, chopsticks, soft light, close-up",
+    "negative": ""
+  },
+  {
+    "name": "beach_s13",
+    "seed": 13,
+    "prompt": "masterpiece, best quality, 1girl, solo, beach, ocean waves, straw hat, sundress, sunset, from behind",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "room_s17",
+    "seed": 17,
+    "prompt": "cozy room interior, bookshelf, window, rain outside, desk lamp, plants, no humans, detailed background",
+    "negative": "worst quality, low quality, blurry"
+  },
+  {
+    "name": "class_s23",
+    "seed": 23,
+    "prompt": "masterpiece, best quality, 3girls, school uniform, classroom, laughing, sitting at desks, afternoon light",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  },
+  {
+    "name": "dragon_s29",
+    "seed": 29,
+    "prompt": "masterpiece, best quality, dragon flying over mountains, storm clouds, lightning, fantasy landscape, epic scale",
+    "negative": "worst quality, low quality, blurry, jpeg artifacts"
+  }
+]

@@ -49,6 +49,9 @@ CASES = {
     # 그래서 기준값과 거의 정확히 맞아야 하는, 데이터 경로 전체의 날카로운 검사가 된다.
     "prot_full": (256, 512, 1024, 2, {"n_prot1": 256, "n_prot2": 512, "tight": True}),
     "wrong": (256, 512, 1024, 2, {"wrong": True}),
+    # 활성값의 나머지만 싣는 보호(가중치는 hi만). 첫 층 전부, 둘째 층 절반
+    "prot_x": (256, 512, 1000, 2, {"n_prot1": 256, "n_prot2": 256, "prot_mode": "x"}),
+    "prot_x_odd": (384, 640, 700, 1, {"n_prot1": 256, "n_prot2": 512, "prot_mode": "x", "a2_sub": True, "o2_bias": True}),
 }
 
 
@@ -70,7 +73,9 @@ def run_case(name, D, H, T, B, opts, mode, rng):
     fmt = opts.get("fmt", "e4m3")
     x_T, scale1p, shift, gate, w1, w2 = make_inputs(D, H, T, B, opts, rng)
     prep = ffn_fp8_prepare(w1, w2, scale1p, shift, gate, fmt=fmt, a2_amax=8.0,
-                           n_prot1=opts.get("n_prot1", 0), n_prot2=opts.get("n_prot2", 0))
+                           n_prot1=opts.get("n_prot1", 0), n_prot2=opts.get("n_prot2", 0),
+                           prot_mode=opts.get("prot_mode", "both"))
+    pm = opts.get("prot_mode", "both")
     vec = dict(prep["vec"])
     if opts.get("o1_bias"):
         vec["o1_bias"] = (rng.standard_normal((B, H)) * 0.5).astype(np.float32)
@@ -82,7 +87,7 @@ def run_case(name, D, H, T, B, opts, mode, rng):
     kw.update({k: v for k, v in prep["kw"].items() if k not in kw})
     ref = ffn_half_fp8_ref(x_T, prep["w1_hi"], prep["w2_hi"], vec, batch=B, a2_max=kw["a2_max"], fmt=fmt,
                            w1_lo=prep["w1_lo"], w2_lo=prep["w2_lo"], n_prot1=kw["n_prot1"], n_prot2=kw["n_prot2"],
-                           sums=bool(opts.get("sums")))
+                           sums=bool(opts.get("sums")), prot_mode=pm)
     w1q, w2q = prep["w1q"], prep["w2q"]
     if opts.get("uint8"):
         w1q, w2q = w1q.view(np.uint8), w2q.view(np.uint8)
@@ -119,7 +124,8 @@ def run_case(name, D, H, T, B, opts, mode, rng):
     alt_vec = dict(vec)
     alt_vec["a1_scale"] = vec["a1_scale"] * (1 + 1e-4)
     alt = ffn_half_fp8_ref(x_T, prep["w1_hi"], prep["w2_hi"], alt_vec, batch=B, a2_max=kw["a2_max"], fmt=fmt,
-                           w1_lo=prep["w1_lo"], w2_lo=prep["w2_lo"], n_prot1=kw["n_prot1"], n_prot2=kw["n_prot2"])
+                           w1_lo=prep["w1_lo"], w2_lo=prep["w2_lo"], n_prot1=kw["n_prot1"], n_prot2=kw["n_prot2"],
+                           prot_mode=pm)
     res["ref_sensitivity_1e-4"] = float(np.linalg.norm(alt["upd"] - ref["upd"]) / np.linalg.norm(ref["upd"]))
     tol = 1e-3 if opts.get("tight") else max(3e-3, 1.5 * res["ref_sensitivity_1e-4"])
     res["tol"] = tol

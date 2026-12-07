@@ -419,10 +419,33 @@ def run(args, precision):
 
             model.model.diffusion_model.register_forward_pre_hook(fp8_lazy, with_kwargs=True)
 
+        gram = None
+        if args.gram:
+            # 선형층 입력의 XᵀX를 쌓는다(GPTQ 보정용, nkidnn/quant/gptq.py). gram_every번째 DiT 호출마다 센다.
+            sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
+            from nkidnn.quant.fp8 import LINEAR_SETS
+            from nkidnn.quant.gptq import GramCollector
+            gram = GramCollector(model.model.diffusion_model,
+                                 [suffix for name in args.gram_sets.split(",") for suffix in LINEAR_SETS[name]])
+            gram_state = {"calls": 0}
+
+            def gram_gate(mod, a, kw):
+                gram.enabled = gram_state["calls"] % args.gram_every == 0
+                gram_state["calls"] += 1
+
+            model.model.diffusion_model.register_forward_pre_hook(gram_gate, with_kwargs=True)
+
         t0 = time.time()
         (samples,) = nodes.KSampler().sample(model, args.seed, args.steps, args.cfg, args.sampler, args.scheduler,
                                              positive, negative, latent, denoise=1.0)
         times["sample_s"] = time.time() - t0
+        if gram is not None:
+            gram.enabled = False
+            gram.remove()
+            t0 = time.time()
+            gram.save(args.gram, source=f"{PROMPT[:48]} / seed {args.seed} / every {args.gram_every}")
+            times["gram_save_s"] = time.time() - t0
+            log(f"gram: {len(gram.gram)} matrices, rows {max(gram.rows.values())}, saved in {times['gram_save_s']:.0f} s")
         if fp8_sim is not None:
             if args.fp8_collect:
                 fp8_sim.save_importance(args.fp8_collect)
@@ -648,6 +671,9 @@ def main():
                    help="FP8Sim.apply에 넘길 나머지 인자(JSON). 예: {\"center\": \"prev\", \"protect\": 0.0625}")
     p.add_argument("--fp8-collect", default="", help="층별 특징 중요도를 이 파일에 저장한다(보호 특징을 미리 정하는 용도)")
     p.add_argument("--fp8-name", default="", help="결과 파일 이름에 붙일 짧은 이름(비우면 묶음 목록)")
+    p.add_argument("--gram", default="", help="선형층 입력의 XᵀX를 이 파일에 쌓는다(GPTQ 보정용). 파일이 있으면 더한다")
+    p.add_argument("--gram-every", type=int, default=3, help="몇 번째 DiT 호출마다 쌓을지")
+    p.add_argument("--gram-sets", default="ffn,sproj,cproj")
     p.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
                    help="DiT를 돌릴 장치. cuda면 GPU 기준이다(텍스트 인코더와 VAE는 CPU에 둔다)")
     args = p.parse_args()

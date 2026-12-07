@@ -24,7 +24,7 @@ from safetensors.torch import load_file
 
 sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
 from nkidnn.models import cosmos_predict2 as cp2  # noqa: E402
-from nkidnn.quant.fp8 import FMT, GFLOP, LINEAR_SETS, FP8Sim, fp8_round  # noqa: E402
+from nkidnn.quant.fp8 import FMT, GFLOP, LINEAR_SETS, FP8Sim, fp8_linear_time, fp8_round  # noqa: E402
 
 OUT = os.path.expanduser("~/nkidnn/out")
 MODEL = os.path.expanduser("~/models/anima/split_files/diffusion_models/anima-base-v1.0.safetensors")
@@ -89,6 +89,90 @@ def plan_center():
     return plans
 
 
+def plan_ffngrid():
+    """보호 특징을 층별로, 한쪽만(활성값만·가중치만) 걸 때의 효과. 가중치와 활성값 e4m3, 토큰 평균 빼기.
+
+    FFN 첫 층의 입력은 잔차 특징(D개), 둘째 층의 입력은 은닉 특징(H개)이다. 두 층의 연산량이 같으므로
+    둘 다 건 보호 비율 (p1, p2)의 비용은 FFN 행렬곱 시간의 (1 + p1 + p2)배다.
+    """
+    l1, l2 = "mlp.layer1", "mlp.layer2"
+    base = dict(w="e4m3", a="e4m3", center="mean")
+    plans = [("ffn plain (no center)", dict(sets=["ffn"], w="e4m3", a="e4m3")),
+             ("ffn center", dict(sets=["ffn"], **base))]
+    fr = (0.0, 1 / 16, 1 / 8, 1 / 4)
+    for p1 in fr:
+        for p2 in fr:
+            if p1 == 0 and p2 == 0:
+                continue
+            plans.append((f"ffn both p1={p1:.4f} p2={p2:.4f}", dict(sets=["ffn"], protect={l1: p1, l2: p2}, **base)))
+    for part in ("x", "w"):
+        for p in (1 / 8, 1 / 4, 1 / 2):
+            plans.append((f"ffn {part}-only p1=p2={p:.4f}",
+                          dict(sets=["ffn"], protect={l1: p, l2: p}, protect_part=part, **base)))
+    plans.append(("ffn W exact, A fp8, center", dict(sets=["ffn"], a="e4m3", center="mean")))
+    plans.append(("ffn W fp8, A exact, center", dict(sets=["ffn"], w="e4m3", center="mean")))
+    lin = ["ffn", "sproj", "cproj"]
+    plans.append(("sproj center", dict(sets=["sproj"], **base)))
+    plans.append(("cproj center", dict(sets=["cproj"], **base)))
+    plans.append(("all linear, center, protect ffn only 0.1250", dict(sets=lin, protect={l1: 1 / 8, l2: 1 / 8}, **base)))
+    plans.append(("all linear, center, protect ffn 0.1250 + layer2 0.2500",
+                  dict(sets=lin, protect={l1: 1 / 8, l2: 1 / 4}, **base)))
+    return plans
+
+
+def plan_gptq(w_file):
+    """가중치를 가까운 값으로 반올림한 것(rtn)과 보정 데이터로 고른 것(gptq, 35_fp8_gptq.py)의 비교."""
+    l1, l2 = "mlp.layer1", "mlp.layer2"
+    ln_proj = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "cross_attn.q_proj")
+    lin = ["ffn", "sproj", "cproj"]
+    plans = []
+    for tag, wf in (("rtn", {}), ("gptq", {"w_file": w_file})):
+        base = dict(w="e4m3", a="e4m3", **wf)
+        plans += [
+            (f"{tag}: all linear, W only", dict(sets=lin, w="e4m3", **wf)),
+            (f"{tag}: all linear plain", dict(sets=lin, **base)),
+            (f"{tag}: all linear, center, exact mean path", dict(sets=lin, center="mean", **base)),
+            (f"{tag}: all linear, center, fp8 mean path", dict(sets=lin, center="mean", mean_w="fp8", **base)),
+            (f"{tag}: ffn plain", dict(sets=["ffn"], **base)),
+            (f"{tag}: ffn, center, fp8 mean path", dict(sets=["ffn"], center="mean", mean_w="fp8", **base)),
+        ]
+    g = dict(w="e4m3", a="e4m3", w_file=w_file, center="mean", mean_w="fp8", protect_part="x")
+    for p1, p2 in ((1 / 8, 0.0), (1 / 8, 1 / 8), (1 / 4, 0.0), (1 / 4, 1 / 8), (1 / 4, 1 / 4)):
+        plans.append((f"gptq: ffn, center fp8, x-only p1={p1:.4f} p2={p2:.4f}",
+                      dict(sets=["ffn"], protect={l1: p1, l2: p2}, **g)))
+        plans.append((f"gptq: all linear, center fp8, x-only ffn p1={p1:.4f} p2={p2:.4f}",
+                      dict(sets=lin, protect={l1: p1, l2: p2}, **g)))
+        # 잔차 특징의 보호를 LN 뒤의 projection에도 건다(같은 x_lo 행을 같이 쓸 수 있다)
+        plans.append((f"gptq: all linear, center fp8, x-only LN-fed p1={p1:.4f} p2={p2:.4f}",
+                      dict(sets=lin, protect={l1: p1, l2: p2, **{k: p1 for k in ln_proj}}, **g)))
+    return plans
+
+
+def plan_gptq2(w_file):
+    """보정 반올림한 가중치에 활성값 보호만 더한 구성(평균 빼기 없음, 평균 몫 계산 없음).
+
+    평균 빼기는 주로 가중치 오차 x 토큰 평균을 없애는 기법인데, 보정 반올림이 그 항을 이미 줄인다면 커널에
+    평균 경로를 둘 필요가 없다. 남는 것은 활성값 반올림이고 거의 전부 LayerNorm 뒤 층의 잔차 특징에 있다.
+    """
+    l1, l2 = "mlp.layer1", "mlp.layer2"
+    ln_proj = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "cross_attn.q_proj")
+    outs = ("self_attn.output_proj", "cross_attn.output_proj")
+    lin = ["ffn", "sproj", "cproj"]
+    g = dict(w="e4m3", a="e4m3", w_file=w_file, protect_part="x")
+    plans = [("gptq: ffn, A exact (W only)", dict(sets=["ffn"], w="e4m3", w_file=w_file)),
+             ("gptq: sproj plain", dict(sets=["sproj"], w="e4m3", a="e4m3", w_file=w_file)),
+             ("gptq: cproj plain", dict(sets=["cproj"], w="e4m3", a="e4m3", w_file=w_file))]
+    for p1 in (1 / 16, 1 / 8, 1 / 4):
+        plans.append((f"gptq: ffn, x-only p1={p1:.4f}", dict(sets=["ffn"], protect={l1: p1}, **g)))
+        plans.append((f"gptq: ffn, x-only p1={p1:.4f} p2=0.0625", dict(sets=["ffn"], protect={l1: p1, l2: 1 / 16}, **g)))
+        plans.append((f"gptq: all linear, x-only ffn p1={p1:.4f}", dict(sets=lin, protect={l1: p1}, **g)))
+        plans.append((f"gptq: all linear, x-only LN-fed p1={p1:.4f}",
+                      dict(sets=lin, protect={l1: p1, **{k: p1 for k in ln_proj}}, **g)))
+        plans.append((f"gptq: all linear, x-only LN-fed p1={p1:.4f} + layer2, out proj 0.0625",
+                      dict(sets=lin, protect={l1: p1, l2: 1 / 16, **{k: p1 for k in ln_proj}, **{k: 1 / 16 for k in outs}}, **g)))
+    return plans
+
+
 def selftest():
     import ml_dtypes
     import numpy as np
@@ -120,6 +204,7 @@ def main():
     p.add_argument("--only", default="", help="이름에 이 문자열이 든 구성만")
     p.add_argument("--selftest", action="store_true")
     p.add_argument("--tag", default="")
+    p.add_argument("--w-file", default=os.path.join(OUT, "fp8_gptq_e4m3.safetensors"), help="plan gptq가 쓸 가중치")
     args = p.parse_args()
     if args.selftest:
         return selftest()
@@ -143,22 +228,30 @@ def main():
         print(json.dumps({k: v for k, v in result.items() if k != "configs"}), flush=True)
 
         sim = FP8Sim(model)
-        for name, cfg in {"default": plan_default, "recover": plan_recover, "center": plan_center}[args.plan]():
+        plans = {"default": plan_default, "recover": plan_recover, "center": plan_center, "ffngrid": plan_ffngrid,
+                 "gptq": lambda: plan_gptq(args.w_file), "gptq2": lambda: plan_gptq2(args.w_file)}
+        for name, cfg in plans[args.plan]():
             if args.only and args.only not in name:
                 continue
             t0 = time.time()
             sim.apply(**cfg)
             out = model(x, t, ctx).float()
             sim.restore()
-            fp8_gflop = sum(GFLOP[s] for s in cfg["sets"]) if (cfg.get("w") and cfg.get("a")) or \
-                (cfg.get("a") and not set(cfg["sets"]) & set(LINEAR_SETS)) else 0.0
+            # FP8로 도는 연산량과 그 시간(BF16 GFLOP 단위). 선형층은 가중치와 활성값이 모두 FP8일 때만 FP8 행렬곱이다.
+            lin_sets = [s for s in cfg["sets"] if s in LINEAR_SETS]
+            att_gflop = sum(GFLOP[s] for s in cfg["sets"] if s not in LINEAR_SETS) if cfg.get("a") else 0.0
+            lin_on = bool(cfg.get("w") and cfg.get("a"))
+            protect, part = cfg.get("protect", 0.0), cfg.get("protect_part", "both")
+            fp8_gflop = (sum(GFLOP[s] for s in lin_sets) if lin_on else 0.0) + att_gflop
+            fp8_time = (fp8_linear_time(lin_sets, protect, part) if lin_on else 0.0) + 0.5 * att_gflop
             entry = {
                 "name": name, "rel_l2_vs_fp32": rel_l2(out, out32), "finite": bool(torch.isfinite(out).all()),
-                "fp8_flop_share": round(fp8_gflop / total, 3), "center": cfg.get("center", False), "center_on": cfg.get("center_on", "all"), "mean_w": cfg.get("mean_w", "exact"),
-                "protect": cfg.get("protect", 0.0),
+                "fp8_flop_share": round(fp8_gflop / total, 3), "center": cfg.get("center", False),
+                "center_on": cfg.get("center_on", "all"), "mean_w": cfg.get("mean_w", "exact"),
+                "protect": protect, "protect_part": part,
                 # FP8 행렬곱이 2배 빠르고 나머지가 그대로일 때의 이상적인 통과 속도 배수.
-                # protect한 특징은 수축 축의 칸을 둘씩 더 쓰므로 FP8 행렬곱 시간이 그만큼 는다.
-                "ideal_speedup": round(total / (total - fp8_gflop + 0.5 * fp8_gflop * (1 + 2 * cfg.get("protect", 0.0))), 3),
+                # 보호 특징은 수축 축의 칸을 더 쓰므로 FP8 행렬곱 시간이 그만큼 는다.
+                "ideal_speedup": round(total / (total - fp8_gflop + fp8_time), 3),
                 "seconds": round(time.time() - t0, 1),
             }
             result["configs"].append(entry)

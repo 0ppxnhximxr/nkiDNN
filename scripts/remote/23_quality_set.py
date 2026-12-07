@@ -33,6 +33,10 @@ def main():
                         "주면 FP32/BF16 기준은 다시 만들지 않고 이 구성들만 만든다")
     p.add_argument("--fp8-opts", default="{}", help="gpu: FP8Sim.apply에 넘길 나머지 인자(JSON)")
     p.add_argument("--fp8-collect", default="", help="gpu: 특징 중요도를 저장할 파일(04_capture_reference.py로 넘긴다)")
+    p.add_argument("--gram", default="",
+                   help="gpu: 선형층 입력의 XᵀX를 이 파일에 쌓는다(GPTQ 보정용). 항목마다 BF16 실행 하나만 돌고 "
+                        "결과는 gram_<이름>/ 아래에 둔다(q_<이름>/의 기준을 건드리지 않는다)")
+    p.add_argument("--gram-every", type=int, default=3)
     args = p.parse_args()
 
     with open(os.path.join(HERE, args.set), encoding="utf-8") as f:
@@ -43,10 +47,15 @@ def main():
             continue
         # 1024x1024가 아니면 폴더 이름에 크기를 붙인다(같은 프롬프트의 다른 크기와 섞이지 않게).
         size = "" if (args.width, args.height) == (1024, 1024) else f"_{args.width}x{args.height}"
-        root = os.path.join(OUT, f"q_{e['name']}{size}")
+        root = os.path.join(OUT, f"{'gram' if args.gram else 'q'}_{e['name']}{size}")
         common = ["--out-root", root, "--prompt", e["prompt"], "--negative", e["negative"], "--seed", str(e["seed"]),
                   "--width", str(args.width), "--height", str(args.height)]
-        if args.where == "gpu" and args.fp8:
+        if args.where == "gpu" and args.gram:
+            cmd = [sys.executable, os.path.join(HERE, "04_capture_reference.py"), "--device", "cuda",
+                   "--stage", "bf16", "--no-capture", "--gram", args.gram, "--gram-every", str(args.gram_every)] + common
+            print(f"== {e['name']} gpu bf16 + gram", flush=True)
+            subprocess.run(cmd, cwd=COMFY, check=True)
+        elif args.where == "gpu" and args.fp8:
             # FP8 모의: BF16 실행에서 고른 행렬곱의 입력만 FP8 격자로 반올림한다. 묶음 구성마다 한 번.
             for spec in args.fp8.split(";"):
                 name, _, sets = spec.partition("=")
