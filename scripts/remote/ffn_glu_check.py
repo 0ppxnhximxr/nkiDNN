@@ -1,0 +1,227 @@
+"""ffn_glu_fm 정확성 확인과 성능 측정용 NEFF 만들기(K3-T2).
+
+드라이버(scripts/remote/ffn_glu_driver.py)를 nkidnn.bench의 REGISTRY에 끼워 넣고 nkidnn.bench.core.run_problem으로
+돌린다. 판정은 nkidnn.bench.judge(fp64 기준, PyTorch BF16 모사를 분모로 한 비율 1.5 이하, 128토큰 타일 최악 2배).
+
+    # 시뮬레이터(WSL)
+    OMP_NUM_THREADS=1 NEURON_LOGICAL_NC_CONFIG=2 bash scripts/sim.sh scripts/remote/ffn_glu_check.py run --suite sim
+    # 칩(인스턴스, 잠금 래퍼). 잠금 호출 하나가 10분 안에 끝나게 문제 하나씩(--index) 부른다.
+    for i in $(seq 0 17); do NKIDNN_SRC=~/nkidnn/k3-glu/src bash ~/nkidnn/remote/corerun.sh 3 \
+        bash ~/nkidnn/remote/run.sh ~/nkidnn/k3-glu/remote/ffn_glu_check.py run --suite chip --mode chip \
+        --index $i --out ~/nkidnn/out/k3-glu/glu/check.jsonl; done
+    # 성능용 NEFF(정확성도 같이 본다) -> <dir>/<이름>/kernel.neff, meta.json(gflop). 구성 하나씩 부른다.
+    # 시간은 act_table_probe.py bench <dir>...(nrtpy device)로 잰다.
+    ... ffn_glu_check.py neff --dir ~/nkidnn/out/k3-glu/glu/perf <PERF의 이름>
+
+묶음의 각 줄: "<기대> <문제>". 기대는 pass, fail(틀린 변형), record(판정과 무관하게 기록만).
+칩 모드에서는 act·res마다 첫 문제에서 실제 torch BF16(인스턴스 CPU)을 같이 돌려 모사와 비교한다(|e_모사/e_torch - 1|).
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.environ.get("NKIDNN_SRC")
+sys.path.insert(0, os.path.expanduser(SRC) if SRC else os.path.dirname(os.path.dirname(HERE)))
+sys.path.insert(0, HERE)
+
+SUITES = {
+    # 시뮬레이터: 작은 폭(같은 코드 경로), 경계(부분 블록, 64 단위 아닌 토큰, B 2), 틀린 변형
+    "sim": [
+        "pass ffn_glu:D=256,H=512,L=600,act=situ,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=256,H=512,L=600,act=situ,bg=3.0,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,res=bf16,out=bf16",
+        "pass ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,res=fp32",
+        "pass ffn_glu:D=384,H=640,L=333,B=2,act=situ,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=384,H=640,L=333,B=2,act=swiglu,bias=1,norm=layer,res=bf16,out=bf16",
+        "pass ffn_glu:D=256,H=512,L=600,act=situ,norm=layer,res=bf16,out=fp32,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=256,H=512,L=1100,act=situ,ga=6.0,ua=15.0,tok_block=256,ln_chunk=128",
+        "pass ffn_glu:D=256,H=512,L=1100,act=swiglu,mod=0,tok_block=384,ln_chunk=256",
+        "pass ffn_glu:D=256,H=512,L=300,act=swiglu,mod=0,res=fp32",
+        "pass ffn_glu:D=256,H=512,L=300,act=swiglu,mod=0,res=fp32,split=tokens",
+        "pass ffn_glu:D=384,H=768,L=200,B=2,act=situ,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=256,H=512,L=64,act=swiglu,mod=0,res=bf16,out=bf16",
+        "fail ffn_glu:D=256,H=512,L=300,act=swiglu,mod=0,res=fp32,wrong=gate",
+        "fail ffn_glu:D=256,H=512,L=300,act=swiglu,mod=0,res=fp32,wrong=nobarrier",
+        "fail ffn_glu:D=256,H=512,L=600,act=situ,ga=6.0,ua=15.0,wrong=swap",
+        "fail ffn_glu:D=256,H=512,L=600,act=situ,ga=6.0,ua=15.0,wrong=beta",
+        "fail ffn_glu:D=256,H=512,L=600,act=situ,ga=6.0,ua=15.0,wrong=gate",
+        "fail ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=swap",
+        "fail ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=gate",
+        "record ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=s1p16",
+    ],
+    # 칩: 플랜 K3-T2의 크기(B 1). MOSS(SiTU, 변조, fp32 잔차)와 텍스트 인코더(SwiGLU, (1+w), bf16·fp32 잔차)
+    "chip": [
+        "pass ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=8192,act=situ,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=12377,act=situ,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=20480,act=situ,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=4224,act=situ,bg=3.0,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=4096,H=12288,L=128,act=swiglu,mod=0,res=fp32",
+        "pass ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32",
+        "pass ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=fp32",
+        "pass ffn_glu:D=4096,H=12288,L=128,act=swiglu,mod=0,res=bf16,out=bf16",
+        "pass ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=bf16,out=bf16",
+        "pass ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=bf16,out=bf16",
+        "fail ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,wrong=swap",
+        "fail ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,wrong=beta",
+        "fail ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,wrong=gate",
+        "fail ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=swap",
+        "fail ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=gate",
+        "record ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=s1p16",
+        "record ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=bf16,out=bf16,wrong=s1p16",
+        "fail ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=nobarrier",
+        "pass ffn_glu:D=3072,H=8192,L=600,act=situ,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=4224,act=situ,norm=layer,ga=6.0,ua=15.0",
+    ],
+}
+
+# 성능 측정 구성: 이름 -> 문제. SwiGLU 구성은 nkilib mlp SwiGLU 기준선과 같은 크기(D, H, 토큰)다.
+PERF = {
+    "swiglu_3072_8192_4096": "ffn_glu:D=3072,H=8192,L=4096,act=swiglu,mod=1,res=fp32",
+    "situ_3072_8192_4096": "ffn_glu:D=3072,H=8192,L=4096,act=situ,ga=6.0,ua=15.0",
+    "swiglu_3072_8192_4224": "ffn_glu:D=3072,H=8192,L=4224,act=swiglu,mod=1,res=fp32",
+    "situ_3072_8192_4224": "ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0",
+    "situg_3072_8192_4224": "ffn_glu:D=3072,H=8192,L=4224,act=situ,bg=3.0,ga=6.0,ua=15.0",
+    "swiglu_4096_12288_4096": "ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=fp32",
+    "swiglu_4096_12288_512": "ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32",
+    "swiglu_4096_12288_128": "ffn_glu:D=4096,H=12288,L=128,act=swiglu,mod=0,res=fp32",
+    "swiglu16_4096_12288_4096": "ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=bf16,out=bf16",
+}
+
+
+def add_variant(name, base, extra):
+    """PERF에 변형 구성을 더한다(탐색용). --variant 이름=기본이름:키=값;키=값"""
+    PERF[name] = PERF[base] + "," + extra
+
+
+def setup():
+    os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+    import ffn_glu_driver
+    from nkidnn.bench.drivers import REGISTRY
+    REGISTRY["ffn_glu"] = ffn_glu_driver
+    return ffn_glu_driver
+
+
+def parse_suite(name_or_lines):
+    out = []
+    for ln in SUITES.get(name_or_lines, name_or_lines if isinstance(name_or_lines, list) else []):
+        exp, prob = ln.split(None, 1)
+        out.append((exp, prob))
+    return out
+
+
+def torch_check(drv, p, x, rec):
+    """실제 torch BF16 분모와 모사 분모의 비율을 기록한다."""
+    from nkidnn.bench.judge import rel
+    t = drv.ref_torch_bf16(p, x)
+    if t is None:
+        return
+    ref = drv.ref_fp64(p, x)
+    emu = drv.ref_bf16_emul(p, x)
+    e_emu = rel(emu["out"], ref["out"])
+    e_t = rel(t["out"], ref["out"])
+    rec["torch_denom"] = {"emul": e_emu, "torch": e_t, "ratio_emul_over_torch": e_emu / e_t if e_t else None,
+                          "upd_emul": rel(emu["upd"], ref["upd"]), "upd_torch": rel(t["upd"], ref["upd"])}
+
+
+def cmd_run(a):
+    drv = setup()
+    import numpy as np
+    from nkidnn.bench import core, results
+    from nkidnn.bench.problem import parse
+    probs = parse_suite(a.suite) if a.suite else [("pass", s) for s in a.problems]
+    if a.filter:
+        probs = [(e, s) for e, s in probs if a.filter in s]
+    if a.index is not None:
+        probs = [probs[a.index]]       # 잠금 래퍼 호출 하나가 10분 안에 끝나게 문제 하나씩 부를 때
+    n_ok = 0
+    torch_done = set()
+    for exp, s in probs:
+        p = parse(s)
+        os.environ["NEURON_LOGICAL_NC_CONFIG"] = str(p.lnc)
+        rec = core.run_problem(p, a.mode, a.out)
+        oc = core.outcome(rec)
+        rec["expect"] = exp
+        key = (p.act, p.res)
+        if a.mode == "chip" and p.get("wrong") is None and key not in torch_done and oc in ("pass", "fail"):
+            torch_done.add(key)
+            torch_check(drv, p, drv.make_inputs(p, np.random.default_rng(p.seed)), rec)
+        good = (exp == "record") or (oc == exp)
+        n_ok += good
+        if a.out:
+            results.append(rec, a.out)
+        line = core.summary_line(rec)
+        extra = ""
+        if "torch_denom" in rec:
+            extra = f"  torch-denom emul/torch {rec['torch_denom']['ratio_emul_over_torch']:.4f}"
+        j = rec.get("judge") or {}
+        err = (j.get("outputs") or {}).get("out", {})
+        extra += f"  err {err.get('err')} emu {err.get('emu_err')}" if err else ""
+        print(f"{'OK ' if good else 'BAD'} expect={exp:6s} {line}{extra}", flush=True)
+    print(f"SUMMARY {n_ok}/{len(probs)} as expected")
+    return 0 if n_ok == len(probs) else 1
+
+
+def cmd_neff(a):
+    """성능 구성마다 칩에서 한 번 돌려(정확성 판정 포함) NEFF와 meta.json을 남긴다."""
+    drv = setup()
+    import numpy as np
+    from nkidnn.bench import core, judge as J
+    from nkidnn.bench.problem import parse
+    for v in a.variant or []:
+        nm, rest = v.split("=", 1)
+        base, extra = rest.split(":", 1)
+        add_variant(nm, base, extra.replace(";", ","))
+    names = a.names or list(PERF)
+    ok = 0
+    for name in names:
+        p = parse(PERF[name])
+        os.environ["NEURON_LOGICAL_NC_CONFIG"] = str(p.lnc)
+        d = os.path.join(os.path.expanduser(a.dir), name)
+        os.makedirs(d, exist_ok=True)
+        for f in os.listdir(d):
+            if f.endswith(".neff"):
+                os.remove(os.path.join(d, f))
+        x = drv.make_inputs(p, np.random.default_rng(p.seed))
+        t0 = time.time()
+        try:
+            outs = drv.run(p, x, "chip", d)
+            jd = J.judge(drv.items(p, x, outs, drv.ref_fp64(p, x), drv.ref_bf16_emul(p, x)))
+            meta = {"kind": "ffn_glu", "problem": p.canon(), "gflop": round(drv.gflop(p), 3),
+                    "verdict": jd["verdict"], "ratio": jd["max_ratio"], "tile_factor": jd["max_tile_factor"],
+                    "first_call_s": round(time.time() - t0, 1)}
+        except Exception as e:  # noqa: BLE001
+            meta = {"kind": "ffn_glu", "problem": p.canon(), "gflop": round(drv.gflop(p), 3), "verdict": None,
+                    "error": f"{type(e).__name__}: {str(e)[:1500]}"}
+        with open(os.path.join(d, "meta.json"), "w") as f:
+            json.dump(meta, f, indent=1)
+        ok += meta.get("verdict") == "PASS"
+        print(f"{name}: {json.dumps(meta)}", flush=True)
+    print(f"SUMMARY {ok}/{len(names)} PASS")
+    return 0 if ok == len(names) else 1
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("problems", nargs="*")
+    r.add_argument("--suite", choices=sorted(SUITES))
+    r.add_argument("--mode", default="sim", choices=("sim", "chip"))
+    r.add_argument("--out", default=None)
+    r.add_argument("--filter", default=None)
+    r.add_argument("--index", type=int, default=None, help="묶음의 i번째 문제만")
+    n = sub.add_parser("neff")
+    n.add_argument("--dir", required=True)
+    n.add_argument("names", nargs="*")
+    n.add_argument("--variant", action="append", help="이름=기본이름:키=값;키=값 (탐색용 변형)")
+    a = ap.parse_args()
+    return {"run": cmd_run, "neff": cmd_neff}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

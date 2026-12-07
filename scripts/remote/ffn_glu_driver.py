@@ -1,0 +1,271 @@
+"""ffn_glu 드라이버: `ffn_glu_fm`(nkidnn/kernels/ffn_glu.py). nkidnn.bench 드라이버 인터페이스(_common.py)를 따른다.
+
+검증·측정 도구 트랙이 nkidnn/bench/drivers/ffn_glu.py로 옮길 수 있게 같은 꼴로 쓴다. 그때까지는
+scripts/remote/ffn_glu_check.py가 REGISTRY에 끼워 넣어 nkidnn.bench.core.run_problem으로 돌린다.
+
+    out = x + gate * (W_d act2(W_u h + b_u, W_g h + b_g) + b_d),   h = Norm(x) * s1p + shift
+
+기술자: `ffn_glu:D=,H=,L=,B=,act=swiglu|situ,bg=,bu=,norm=rms|layer,mod=1|0,bias=0|1,res=bf16|fp32,out=bf16|fp32,
+         inp=bal|big,ga=,ua=`
+- mod=1: 변조가 있는 블록(MOSS DiT). 정규화 가중치 w(1 중심), scale, shift, gate가 bf16 값이고 커널에는 호스트가 접은
+  s1p = w * (1 + scale)(fp32)를 넘긴다.
+- mod=0: 텍스트 인코더(Qwen3.5) 꼴. 정규화 가중치 w(0 중심)만 있고 s1p = 1 + w(fp32), shift = 0, gate = 1.
+- ga, ua: g, u 가지 가중치의 표준편차 배수(기본 1/sqrt(D) x 1). SiTU의 포화 구간(tanh(g/4), tanh(u/25))을 시험하려면
+  키운다(묶음은 ga=6, ua=15). 작으면 beta를 틀려도 출력이 거의 안 바뀐다.
+
+기준(fp64): 위 식 그대로(s1p는 정확한 곱).
+모사(PyTorch BF16, refs.py 규칙):
+- act=situ(MOSS 공식 pipeline_moss_image._Block 순서):
+    y = rms(x) -> (res=bf16이면 r16) * w -> (bf16이면 r16) * r16(1 + scale) -> (r16) + shift -> r16   (fp32 잔차면
+    정규화·변조가 fp32이고 .to(bf16)에서 한 번), u = r16(lin), g = r16(lin),
+    a = r16(r16(r16(bg*r16(tanh(r16(g/bg)))) * r16(sigmoid(g))) * r16(bu*r16(tanh(r16(u/bu))))),
+    d = r16(lin(a)), upd = r16(d * gate), out = r16(x + upd)(fp32 잔차면 fp32).
+- act=swiglu(Qwen3.5 순서): y = r16(norm(x) * s1p + shift)(fp32로 계산해 한 번), g, u = r16(lin),
+    a = r16(r16(silu(g)) * u), d = r16(lin(a)), upd = r16(d * gate), out = r16(x + upd)(fp32 잔차면 fp32).
+틀린 변형: gate(gate x 인자, 기본 1.25), swap(u와 g 가중치를 뒤바꿈), beta(bu를 인자로, 기본 24. situ만),
+          s1p16(s1p를 bf16로 반올림해 넘김. 텍스트 인코더의 (1+w)를 bf16로 넘겼을 때의 오차 증가 기록용),
+          nobarrier(split=hidden의 코어 장벽을 뺌. 칩에서 다른 코어의 부분합을 쓰기 전에 읽어 틀려야 한다).
+"""
+
+import sys
+
+import numpy as np
+
+from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, positive, residual, standard_run,
+                                          to_fm, weight)
+from nkidnn.bench.judge import Item
+from nkidnn.bench.problem import Key
+from nkidnn.bench.refs import bf, bf_vals, layer_norm, linear_emul, r16, r32, silu
+
+EPS = 1e-6
+KEYS = (
+    Key("D", int), Key("H", int), Key("L", int, doc="샘플당 토큰"), Key("B", int, 1),
+    Key("act", str, "swiglu", ("swiglu", "situ")),
+    Key("bg", float, 4.0), Key("bu", float, 25.0),
+    Key("norm", str, "rms", ("rms", "layer")),
+    Key("mod", int, 1, (0, 1)),
+    Key("bias", int, 0, (0, 1)),
+    Key("res", str, "fp32", ("bf16", "fp32")),
+    Key("out", str, "fp32", ("bf16", "fp32")),
+    Key("inp", str, "bal", ("bal", "big")),
+    Key("ga", float, 1.0), Key("ua", float, 1.0),
+)
+BOOL_OPTS = ("ln_keep_d", "ln_presum", "ln_first_fp32", "ln_first_fold")
+OPTS = (Key("tok_block", int, None), Key("ln_chunk", int, None), Key("w_ring", int, None),
+        Key("ln_keep_d", bool, None), Key("x_dma_split", int, None), Key("ln_presum", bool, None),
+        Key("ln_first_fp32", bool, None), Key("split", str, None, ("auto", "tokens", "hidden")),
+        Key("ln_first_fold", bool, None), Key("x_dma", str, None, ("sync", "act")),
+        Key("io_dma", str, None, ("sync", "act")), Key("w_dma", str, None, ("sync", "act", "alt")),
+        Key("x_bufs", int, None, (1, 2)), Key("w_chunk", int, None), Key("phase_stride", int, None))
+WRONGS = {"gate": Wrong(1.25, float, "gate 벡터 x 인자"),
+          "swap": Wrong(1, int, "u와 g 가중치를 뒤바꿔 넘김"),
+          "beta": Wrong(24.0, float, "커널에 넘기는 beta_up(situ)"),
+          "s1p16": Wrong(1, int, "s1p를 bf16로 반올림해 넘김(오차 증가 기록용)"),
+          "nobarrier": Wrong(1, int, "split=hidden의 코어 장벽을 뺌(칩에서 틀려야 한다)")}
+
+
+def validate(p):
+    positive(p, "D", "H", "L", "B")
+    if p.res == "fp32" and p.out != "fp32":
+        raise ValueError("ffn_glu: res=fp32 needs out=fp32")
+
+
+def make_inputs(p, rng):
+    x = residual(rng, p.B, p.L, p.D, p.inp, p.res)
+    D, H = p.D, p.H
+    if p.mod:
+        w = bf_vals(1.0 + 0.1 * rng.standard_normal(D))                 # 1 중심 정규화 가중치
+        scale = bf_vals(0.5 * rng.standard_normal((p.B, D)))
+        shift = bf_vals(rng.standard_normal((p.B, D)))
+        gate = bf_vals(2.0 * rng.standard_normal((p.B, D)))
+    else:
+        w = bf_vals(0.1 * rng.standard_normal(D))                       # 0 중심(1 + w)
+        scale = np.zeros((p.B, D), np.float32)
+        shift = np.zeros((p.B, D), np.float32)
+        gate = np.ones((p.B, D), np.float32)
+    wg = r16(weight(rng, H, D) * p.ga)
+    wu = r16(weight(rng, H, D) * p.ua)
+    wd = weight(rng, D, H)
+    bu = bgv = bd = None
+    if p.bias:
+        bu = bf_vals(0.5 * rng.standard_normal(H))
+        bgv = bf_vals(0.5 * rng.standard_normal(H))
+        bd = bf_vals(0.5 * rng.standard_normal(D))
+    return {"x": x, "w": w, "scale": scale, "shift": shift, "gate": gate, "wg": wg, "wu": wu, "wd": wd,
+            "bu": bu, "bg": bgv, "bd": bd}
+
+
+def s1p_exact(p, x):
+    """[B, D] fp64: mod=1이면 w * (1 + scale), mod=0이면 1 + w."""
+    w = x["w"].astype(np.float64)
+    if p.mod:
+        return w[None, :] * (1.0 + x["scale"].astype(np.float64))
+    return np.broadcast_to(1.0 + w[None, :], (p.B, p.D))
+
+
+def s1p_kernel(p, x):
+    return s1p_exact(p, x).astype(np.float32)
+
+
+def _norm(p, x):
+    if p.norm == "rms":
+        return x / np.sqrt((x ** 2).mean(-1, keepdims=True) + EPS)
+    return layer_norm(x, EPS)
+
+
+def _sig(v):
+    return 0.5 * (1.0 + np.tanh(0.5 * v))
+
+
+def act2(p, u, g):
+    if p.act == "swiglu":
+        return silu(g) * u
+    return p.bg * np.tanh(g / p.bg) * _sig(g) * p.bu * np.tanh(u / p.bu)
+
+
+def _lin(h, w, b):
+    y = h @ w.T
+    return y if b is None else y + b
+
+
+def ref_fp64(p, x):
+    h = _norm(p, x["x"]) * s1p_exact(p, x)[:, None, :] + x["shift"][:, None, :]
+    g, u = _lin(h, x["wg"], x["bg"]), _lin(h, x["wu"], x["bu"])
+    y = _lin(act2(p, u, g), x["wd"], x["bd"])
+    upd = x["gate"][:, None, :] * y
+    return {"out": to_fm(x["x"] + upd), "upd": to_fm(upd)}
+
+
+def _act2_emul(p, u16, g16):
+    if p.act == "swiglu":
+        return r16(r16(silu(g16)) * u16)
+    bg, bu = p.bg, p.bu
+    a = r16(bg * r16(np.tanh(r16(g16 / bg))))
+    a = r16(a * r16(_sig(g16)))
+    b = r16(bu * r16(np.tanh(r16(u16 / bu))))
+    return r16(a * b)
+
+
+def ref_bf16_emul(p, x):
+    xn = _norm(p, x["x"])
+    w = x["w"].astype(np.float64)
+    if p.act == "situ":
+        if p.res == "bf16":
+            he = r16(r16(r16(r16(xn) * w) * r16(1.0 + x["scale"])[:, None, :]) + x["shift"][:, None, :])
+        else:
+            he = r16(xn * w * r16(1.0 + x["scale"])[:, None, :] + x["shift"][:, None, :])
+    else:
+        he = r16(xn * s1p_exact(p, x)[:, None, :] + x["shift"][:, None, :])
+    g16, u16 = linear_emul(he, x["wg"], x["bg"]), linear_emul(he, x["wu"], x["bu"])
+    d16 = linear_emul(_act2_emul(p, u16, g16), x["wd"], x["bd"])
+    upd16 = r16(d16 * x["gate"][:, None, :])
+    o = x["x"] + upd16
+    o = r16(o) if p.res == "bf16" else r32(o)
+    return {"out": to_fm(o), "upd": to_fm(upd16)}
+
+
+def ref_torch_bf16(p, x):
+    """실제 PyTorch BF16(CPU)으로 같은 순서를 돌린다(칩 모드에서 모사 대조용). torch가 없으면 None."""
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError:
+        return None
+    t16 = lambda a: torch.from_numpy(np.asarray(a, dtype=np.float32)).to(torch.bfloat16)
+    rdt = torch.bfloat16 if p.res == "bf16" else torch.float32
+    xt = torch.from_numpy(np.asarray(x["x"], dtype=np.float32)).to(rdt)
+
+    def normf(v):
+        v = v.float()
+        if p.norm == "rms":
+            return v * torch.rsqrt(v.square().mean(-1, keepdim=True) + EPS)
+        return F.layer_norm(v, (p.D,), eps=EPS)
+
+    with torch.no_grad():
+        if p.act == "situ":
+            y = normf(xt).to(rdt) * t16(x["w"])
+            y = y * (1 + t16(x["scale"]))[:, None, :] + t16(x["shift"])[:, None, :]
+            y = y.to(torch.bfloat16)
+        else:
+            s1p = torch.from_numpy(s1p_exact(p, x).astype(np.float32))
+            y = (normf(xt) * s1p[:, None, :] + torch.from_numpy(x["shift"])[:, None, :]).to(torch.bfloat16)
+        bias = lambda b: None if b is None else t16(b)
+        g = F.linear(y, t16(x["wg"]), bias(x["bg"]))
+        u = F.linear(y, t16(x["wu"]), bias(x["bu"]))
+        if p.act == "swiglu":
+            a = F.silu(g) * u
+        else:
+            a = (p.bg * torch.tanh(g / p.bg) * torch.sigmoid(g)) * (p.bu * torch.tanh(u / p.bu))
+        d = F.linear(a, t16(x["wd"]), bias(x["bd"]))
+        upd = d * t16(x["gate"])[:, None, :]
+        o = xt + upd
+    return {"out": to_fm(o.float().numpy().astype(np.float64)), "upd": to_fm(upd.float().numpy().astype(np.float64))}
+
+
+def kernel_call(p, x):
+    import nki.language as nl
+    from nkidnn.kernels.ffn import ffn_tile_weight
+    from nkidnn.kernels.ffn_glu import ffn_glu_fm, glu_tile_weight
+    # mod=0(텍스트 인코더)은 shift, gate가 없다: None으로 넘긴다(커널이 정규화를 VectorE 한 명령으로 한다).
+    args = {"x_T": kernel_residual(x["x"], p.res), "scale1p": s1p_kernel(p, x),
+            "shift": x["shift"].astype(np.float32) if p.mod else None,
+            "gate": x["gate"].astype(np.float32) if p.mod else None,
+            "w_ug_t": glu_tile_weight(bf(x["wu"]), bf(x["wg"])), "w_d_t": ffn_tile_weight(bf(x["wd"]))}
+    if p.bias:
+        args["b_u"] = x["bu"].astype(np.float32)
+        args["b_g"] = x["bg"].astype(np.float32)
+        args["b_d"] = x["bd"].astype(np.float32)
+    kw = kw_opts(p, BOOL_OPTS)
+    if kw.get("w_dma") == "alt":
+        kw["w_dma"] = (None, "sync")        # 가중치 덩어리를 software DGE와 Sync 엔진 hwdge에 번갈아
+    kw["act"] = p.act
+    kw["act_params"] = (p.bg, p.bu) if p.act == "situ" else ()
+    kw["norm"] = p.norm
+    if p.out == "fp32" and p.res == "bf16":
+        kw["out_dtype"] = nl.float32
+    return Call(ffn_glu_fm, args, kw)
+
+
+def wrongs(p):
+    from nkidnn.kernels.ffn_glu import glu_tile_weight
+
+    def gate(call, x, f):
+        g = x["gate"] if call.args["gate"] is None else call.args["gate"]
+        call.args["gate"] = (g.astype(np.float64) * f).astype(np.float32)
+        return call
+
+    def swap(call, x, _):
+        call.args["w_ug_t"] = glu_tile_weight(bf(x["wg"]), bf(x["wu"]))
+        return call
+
+    def beta(call, x, v):
+        call.kw["act_params"] = (p.bg, v)
+        return call
+
+    def s1p16(call, x, _):
+        call.args["scale1p"] = r16(call.args["scale1p"]).astype(np.float32)
+        return call
+    def nobarrier(call, x, _):
+        call.kw["xch_barrier"] = False
+        return call
+    out = {"gate": gate, "swap": swap, "s1p16": s1p16, "nobarrier": nobarrier}
+    if p.act == "situ":
+        out["beta"] = beta
+    return out
+
+
+def run(p, x, mode, art_dir=None):
+    return standard_run(sys.modules[__name__], p, x, mode, art_dir)
+
+
+def items(p, x, outs, ref, emu):
+    o = outs[0]
+    upd = None
+    if np.asarray(o).dtype == np.float32:
+        upd = (to_fm(x["x"]), ref["upd"], emu["upd"])
+    return [Item("out", o, ref["out"], emu["out"], axis=1, upd=upd)]
+
+
+def gflop(p):
+    """행렬곱 연산량(GFLOP): 첫 선형층 2개 + 둘째 1개."""
+    return 2.0 * 3 * p.B * p.L * p.D * p.H / 1e9
