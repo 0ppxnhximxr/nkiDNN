@@ -52,15 +52,7 @@ def _cdiv(a, b):
     return (a + b - 1) // b
 
 
-def attention_sbuf_bytes(dh, tk, lmax, q_block, kgroup=2, depth=2, general=False, bias_ap=False, P=128, MOV=512,
-                         STAT=128):
-    """attention_fm 구간 하나(run_heads 한 번)의 partition당 SBUF 사용량 추정(바이트). 커널이 잡는 버퍼를 그대로 센다.
-
-    lmax: 이 코어가 head 하나에서 맡는 query 구간의 최대 길이(q와 출력을 head 구간 단위로 한 번에 옮긴다. head를
-    다른 코어와 나누지 않으면 Tq다). tk: key 수. q_block: 커널의 qb(= min(q_block, Tq를 128 배수로 올림)).
-    general이면 kgroup은 1이다(커널이 그렇게 부른다). 넘치면 칩 컴파일이 NCC_INLA001로 죽는다. 긴 시퀀스(L이
-    약 1만 이상)는 Q·출력을 묶음으로 옮기는 attention2_fm을 쓴다.
-    """
+def _attention_sizes(dh, tk, q_block, kgroup, depth, P, STAT):
     nkt = _cdiv(tk, P)
     kr_last = tk - (nkt - 1) * P
     nfull = nkt if kr_last == P else nkt - 1
@@ -69,7 +61,24 @@ def attention_sbuf_bytes(dh, tk, lmax, q_block, kgroup=2, depth=2, general=False
     n_kv = 2 if ng >= depth else depth + 1
     n_raw = 2 if ng > 4 else 3
     v_row = _cdiv(dh + 1, 16) * 16
-    b = (n_kv * (2 * lmax * 2 + nkt * P * 2 + nkt * v_row * 2)   # q, 출력, K, [V|1] (bf16, head마다 n_kv벌)
+    return nkt, nsub, n_kv, n_raw, v_row
+
+
+def attention_sbuf_bytes(dh, tk, lmax, q_block, kgroup=2, depth=2, general=False, bias_ap=False, P=128, MOV=512,
+                         STAT=128, n_heads=None):
+    """attention_fm 구간 하나(run_heads 한 번)가 잡는 SBUF 버퍼의 partition당 합(바이트). 넘침 판단에는 쓰지 않는다.
+
+    lmax: 이 코어가 head 하나에서 맡는 query 구간의 최대 길이(q와 출력을 head 구간 단위로 한 번에 옮긴다. head를
+    다른 코어와 나누지 않으면 Tq다). tk: key 수. q_block: 커널의 qb(= min(q_block, Tq를 128 배수로 올림)).
+    general이면 kgroup은 1이다(커널이 그렇게 부른다). n_heads: 이 코어가 이 구간에서 맡는 head 수(q·출력·K·[V|1]은
+    n_kv벌을 잡지만 min(n_kv, n_heads)벌만 쓰인다). None이면 n_kv벌을 모두 센다.
+    이 합이 SBUF를 넘어도 컴파일되는 경우가 많다: 칩 컴파일러는 버퍼의 수명을 보고 자리를 다시 쓴다(칩 컴파일로 확인:
+    합 236,992 B인 G=4, Tq=13,568 빠른 경로가 컴파일된다). 넘침 assert는 attention_sbuf_need_bytes(하한)로 한다. 이 합은
+    커널이 쓰지 않는 정보용 값이다(인자 순서는 K1-T2 판과 같고 n_heads만 끝에 더했다).
+    """
+    nkt, nsub, n_kv, n_raw, v_row = _attention_sizes(dh, tk, q_block, kgroup, depth, P, STAT)
+    slots = n_kv if n_heads is None else max(1, min(n_kv, n_heads))
+    b = (slots * (2 * lmax * 2 + nkt * P * 2 + nkt * v_row * 2)  # q, 출력, K, [V|1] (bf16, 쓰이는 벌만)
          + (depth + 1) * kgroup * q_block * 2                       # P^T 링 (bf16)
          + n_raw * nsub * ((dh + 1) * 4 + 4 + dh * 2)               # O_raw, 역수, 정규화 출력
          + P * 4 + P * 2)                                           # iota, 단위 행렬
@@ -78,6 +87,41 @@ def attention_sbuf_bytes(dh, tk, lmax, q_block, kgroup=2, depth=2, general=False
     if bias_ap:
         b += 4
     return b
+
+
+def attention_sbuf_need_bytes(dh, tk, lmax, q_block, kgroup=2, depth=2, general=False, P=128, STAT=128):
+    """attention_fm이 SBUF에 반드시 함께 두어야 하는 텐서의 partition당 바이트(하한). SBUF assert가 쓰는 값이다.
+
+    칩 컴파일러는 텐서마다 수명을 보고 자리를 다시 쓴다(커널에서는 HBM으로 내리는 일을 하지 않는다: "Spilling is disabled
+    for kernels"). 그래서 잡은 버퍼의 합(attention_sbuf_bytes)은 실패 조건이 아니고, 실패는 수명이 겹칠 수밖에 없는
+    텐서가 한도를 넘을 때다. 여기서는 head 하나를 계산하는 동안 늘 함께 살아 있는 것만 센다(하한이라 컴파일되는 구성을
+    막지 않는다): 그 head의 q, K, [V|1](MM1과 MM2가 반복마다 번갈아 읽는다), P^T 링, O_raw(처음에 채우고 unit마다 읽는다),
+    단위 행렬(처음에 만들고 끝에서 읽는다), unit이 둘 이상이면 출력(첫 unit 뒤에 쓰고 head 끝에서 내보낸다)과 역수·정규화
+    출력(첫 unit의 정규화가 다음 unit을 위한 q, head 내내 사는 출력과 겹친다), 일반 경로면 -1 행렬과 오프셋 행렬 D.
+    다음 head를 미리 싣는 벌, iota 같은 짧게 사는 것은 세지 않는다. unit이 하나뿐이면 정규화는 K/V가 죽은 뒤라 세지 않는다.
+
+    칩 컴파일로 잰 경계(scripts/remote/k1_compile_probe.py, 2026-12-08, Trn2 LNC 2, main 커널을 컴파일만, dh 128,
+    head 2개 = 코어당 1개). 괄호는 이 함수의 값이고 예산은 212,984다. 모든 경계에서 "컴파일됨 <= 예산 < 실패"가 맞는다.
+      빠른 경로, query 128, key 길이: 49,280 컴파일(212,520) / 49,408 실패 NCC_EGCA111(213,064).
+        key 93,952 실패 EGCA111, 94,080 실패 NCC_IBIR229(402,920).
+      일반 경로, query 128, key 길이: 49,280 컴파일(212,520) / 49,408 실패 EGCA111(213,064).
+      빠른 경로, key 128, query 길이(unit 여럿): 49,152 컴파일(212,864) / 49,280 실패 EGCA111(213,376).
+        48,896, 49,024 컴파일. 49,664~50,176 실패.
+      일반 경로, key 128, query 길이: 19,840 컴파일(211,840) / 19,968 실패 EGCA111(213,120). 20,224 실패.
+      head 4개(코어당 2개) query = key 12,544~16,384 빠른 경로: 모두 컴파일(버퍼 합은 최대 236,992로 예산을 넘는다).
+    """
+    nkt, nsub, n_kv, n_raw, v_row = _attention_sizes(dh, tk, q_block, kgroup, depth, P, STAT)
+    need = (lmax * 2                                   # q 한 벌
+            + nkt * P * 2 + nkt * v_row * 2            # K, [V|1] 한 벌
+            + (depth + 1) * kgroup * q_block * 2       # P^T 링
+            + n_raw * nsub * (dh + 1) * 4              # O_raw
+            + P * 2)                                   # 단위 행렬
+    if lmax > q_block:
+        need += lmax * 2                               # 출력 한 벌(unit이 둘 이상이면 head 내내 산다)
+        need += n_raw * nsub * (4 + dh * 2)            # 역수, 정규화 출력(첫 unit의 정규화가 q·출력과 겹친다)
+    if general:
+        need += P * 2 + n_kv * lmax * 2                # -1 행렬, 오프셋 행렬 D
+    return need
 
 
 class AttentionShape:
@@ -405,9 +449,11 @@ def attention_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layou
             seg[h][1] = min(Tq, q0 + qb)
         head_order = list(seg)
         lmax = max([hi_ - lo_ for lo_, hi_ in seg.values()] or [qb])
-        need = attention_sbuf_bytes(dh, Tk, lmax, qb, s.kgroup, depth, general, bias_ap, P, s.MOV, s.STAT)
+        # 컴파일이 실패하는 크기에서 먼저 멈춘다: 함께 살 수밖에 없는 텐서가 SBUF 한도를 넘는다(attention_sbuf_need_bytes).
+        need = attention_sbuf_need_bytes(dh, Tk, lmax, qb, s.kgroup, depth, general, P, s.STAT)
         assert need <= budget, (
-            f"attention_fm SBUF per partition: need ~{need} B > {budget} B (query span {lmax}, keys {Tk}); "
+            f"attention_fm SBUF: tensors that must stay resident need ~{need} B per partition > {budget} B (query span {lmax}, "
+            f"keys {Tk}); "
             "long sequences need attention2_fm (chunked Q/output)")
 
         # SBUF 버퍼: q·K·V·출력 모두 head마다 n_kv벌 돌려 쓴다.

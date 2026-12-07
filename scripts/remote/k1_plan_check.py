@@ -5,8 +5,9 @@
 1. 계획 고정: 같은 크기에서 출력 bf16(실제 구성)과 fp32 출력 검증 변형(out_dtype=float32)의 계획이 같은가.
    커널이 부르는 계획 함수를 감싸 반환값을 기록한다(추적만 한다, source_to_mlir). pin_plan=False(예전 동작)도 같이 보인다.
 2. 자동 계획: attn_front_fm이 MOSS 폭(D=F=3072)에서 assert 없이 계획을 고르는가, Anima에서는 예전 고정값과 같은가.
-3. 음성 대조: Krea 폭(D=F=6144) attn_back_fm 기본 tok_block, 긴 시퀀스 attention_fm이 추적 단계 assert로 멈추는가
-   (컴파일까지 가지 않는다). tok_block="auto"면 들어가는 블록을 고르는가.
+3. assert 경계: attn_back_fm과 attention_fm의 SBUF assert가 칩 컴파일 결과와 맞는가(컴파일까지 가지 않는다).
+   main 커널을 칩에서 컴파일만 해 본 결과(scripts/remote/k1_compile_probe.py)로 기대값을 정했다: 컴파일되는 구성은
+   assert 없이 추적되고(ok), 컴파일이 실패하는 구성은 추적 단계 assert로 멈춘다. 리뷰에서 짚은 구성(main에서 컴파일됨)도 넣었다.
 --sim이면 MOSS 폭 attn_front_fm을 시뮬레이터로 돌려 판정(bench run)까지 한다.
 """
 
@@ -145,14 +146,30 @@ def main():
         fails += not ok
         print(f"[{'OK' if ok else 'FAIL'}] {name}: {st}; " + "; ".join(_summary(lg)))
 
-    print("\n== 3. 음성 대조: 추적 단계 assert ==")
+    print("\n== 3. assert 경계: 칩 컴파일 결과와 대조 ==")
+    # 기대값의 근거는 줄 끝 주석: "컴파일" = main 커널이 칩 컴파일을 통과, 그 밖은 실패 코드(2026-12-08).
     checks = [
-        ("b:back:D=6144,L=4096,B=1", {}, "assert"),                         # Krea 폭, 기본 tok_block 1024
-        ("b:back:D=6144,L=4096,B=1", {"tok_block": "auto"}, "ok"),          # 자동 계획은 들어가는 블록
-        ("b:back:D=3072,L=4096,B=1", {}, "ok"),                             # MOSS 폭은 기본값으로 들어간다
+        ("b:back:D=6144,L=4096,B=1", {}, "ok"),                             # Krea 폭, 기본 tok_block 1024: 컴파일
+        ("b:back:D=6144,L=4096,B=1", {"tok_block": "auto"}, "ok"),          # 자동 계획
+        ("b:back:D=6144,L=8192,B=1,tok_block=2040", {}, "ok"),              # 컴파일
+        ("b:back:D=6144,L=8192,B=1,tok_block=2048", {}, "assert"),          # NCC_IBIR229
+        ("b:back:D=6144,F=6400,L=8192,B=1,tok_block=1960", {}, "ok"),       # 컴파일
+        ("b:back:D=6144,F=6400,L=8192,B=1,tok_block=1984", {}, "assert"),   # NCC_IBIR229
+        ("b:back:D=3072,L=4096,B=1", {}, "ok"),                             # MOSS 폭
         ("b:back:D=2048,L=4096,B=2", {}, "ok"),                             # Anima
-        ("b:attn:G=2,Tq=16461,kernel=fm", {}, "assert"),                    # 긴 시퀀스 attention_fm(빠른 경로)
-        ("b:attn:G=2,Tq=10216,kernel=fm,path=general", {}, "assert"),       # 1536² + 1000, 일반 경로
+        ("b:attn:G=2,Tq=128,Tk=49280,kernel=fm", {}, "ok"),                 # 긴 key, 빠른 경로: 컴파일
+        ("b:attn:G=2,Tq=128,Tk=49408,kernel=fm", {}, "assert"),             # NCC_EGCA111
+        ("b:attn:G=2,Tq=128,Tk=49280,kernel=fm,path=general", {}, "ok"),    # 긴 key, 일반 경로: 컴파일
+        ("b:attn:G=2,Tq=128,Tk=49408,kernel=fm,path=general", {}, "assert"),  # NCC_EGCA111
+        ("b:attn:G=2,Tq=49152,Tk=128,kernel=fm", {}, "ok"),                 # 긴 query, 빠른 경로: 컴파일
+        ("b:attn:G=2,Tq=49280,Tk=128,kernel=fm", {}, "assert"),             # NCC_EGCA111
+        ("b:attn:G=2,Tq=19840,Tk=128,kernel=fm,path=general", {}, "ok"),    # 긴 query, 일반 경로: 컴파일
+        ("b:attn:G=2,Tq=19968,Tk=128,kernel=fm,path=general", {}, "assert"),  # NCC_EGCA111
+        ("b:attn:G=16,Tq=9984,kernel=fm,path=general", {}, "ok"),           # 리뷰 B1의 구성들(main에서 컴파일)
+        ("b:attn:G=2,Tq=9984,kernel=fm,path=general", {}, "ok"),
+        ("b:attn:G=2,Tq=10496,kernel=fm,path=general", {}, "ok"),
+        ("b:attn:G=2,Tq=12288,kernel=fm", {}, "ok"),
+        ("b:attn:G=2,Tq=13056,kernel=fm", {}, "ok"),
         ("b:attn:G=2,Tq=9216,kernel=fm", {}, "ok"),                         # 1536², 빠른 경로
         ("b:attn:G=16,Tq=4096,kernel=fm,path=general", {}, "ok"),           # Anima
     ]

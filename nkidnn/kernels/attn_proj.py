@@ -811,16 +811,34 @@ BACK_TOK_BLOCKS = (1024, 768, 512, 384, 256, 128)   # tok_block="auto"의 후보
 
 
 def attn_back_sbuf_bytes(D, F, B, tok_block, w_ring, x_bytes=2, out_bytes=2, n_obuf=2):
-    """attn_back_fm의 partition당 SBUF 사용량 추정(바이트). 커널이 잡는 버퍼를 그대로 센다.
+    """attn_back_fm이 잡는 SBUF 버퍼의 partition당 합(바이트). 자동 계획(tok_block="auto")이 블록을 고를 때 쓴다.
 
     tok_block은 실제로 잡는 블록 길이(코어의 블록 가운데 가장 긴 것, 첫 블록 포함)다. n_obuf: o 블록 벌 수(블록이
     하나면 1). residual 재적재와 출력 스테이징은 블록 루프 안에서 잡으므로 두 벌씩 센다(ffn_sbuf_bytes와 같은 관례).
+    이 합이 SBUF를 넘어도 컴파일되는 경우가 많다(칩 컴파일러가 수명을 보고 자리를 다시 쓴다. o 두 벌만으로 한도를 넘는
+    F=6144 tok_block 1536·2040도 컴파일됐다. 그때 두 벌이 겹쳐 실리는지는 확인하지 않았다). 자동 계획은 이 합이 예산 안에
+    드는 블록을 고르고(다음 블록 o를 미리 싣는 여유를 지키려고), assert는 attn_back_sbuf_need_bytes(하한)로 한다.
     """
     Dt, Ft = D // P, F // P
     return (n_obuf * 2 * Ft * tok_block                   # o 블록 (bf16)
             + 2 * w_ring * W_CHUNK_TILES * P              # 가중치 링 (bf16)
             + 2 * (x_bytes + out_bytes) * tok_block       # residual 재적재, 출력 스테이징
             + 4 * B * Dt)                                 # gate 벡터 (fp32)
+
+
+def attn_back_sbuf_need_bytes(D, F, B, tok_block, w_ring):
+    """attn_back_fm이 SBUF에 반드시 함께 두어야 하는 텐서의 partition당 바이트(하한). 커널 assert가 쓰는 값이다.
+
+    칩 컴파일러는 텐서마다 수명을 보고 자리를 다시 쓴다(커널에서는 HBM으로 내리지 않는다). 그래서 잡은 버퍼의 합
+    (attn_back_sbuf_bytes)은 실패 조건이 아니다. 늘 함께 사는 것: 가중치 링과 gate 벡터(커널 내내), 그리고 행렬곱이
+    읽는 o 블록 한 벌(행렬곱 명령 하나가 o 텐서 전체와 링을 함께 쓴다). 하한이라 컴파일되는 구성을 막지 않는다.
+    칩 컴파일 결과(scripts/remote/k1_compile_probe.py, 2026-12-08, Trn2, D=6144, LNC 2, main 커널을 컴파일만):
+        F=6144: tok_block 2040은 이 값 212,416 B로 컴파일되고 2048은 213,184 B로 NCC_IBIR229(한도 212,984 B).
+        F=6400: 1960(212,576 B) 컴파일, 1984(214,976 B) 실패. w_ring 8: 1872(212,672 B) 컴파일, 1888(214,208 B) 실패.
+        버퍼 합이 323,776 B인 F=6144 tok_block 1536, 221,376 B인 기본 tok_block 1024도 컴파일된다.
+    """
+    Dt, Ft = D // P, F // P
+    return 2 * Ft * tok_block + 2 * w_ring * W_CHUNK_TILES * P + 4 * B * Dt
 
 
 def attn_back_plan(D, F, B, tok_block=None, first_block=512, w_ring=4, x_bytes=2, out_bytes=2,
@@ -831,7 +849,8 @@ def attn_back_plan(D, F, B, tok_block=None, first_block=512, w_ring=4, x_bytes=2
     좋다). 바이트는 첫 블록과 큰 블록 가운데 긴 쪽, o 두 벌로 센다(토큰이 충분히 많을 때의 상한).
     pin_out_bytes: 계획 고정. 주면 블록은 출력 원소가 이 크기일 때(실제 구성)의 값으로 고르고, 돌려주는 바이트는
     out_bytes(검증 변형의 실제 출력)로 센다. 검증용 fp32 출력이 실제 구성과 다른 블록을 고르지 않게 한다.
-    Anima(D=F=2048)는 기본 tok_block 1024로 약 94 KiB, Krea 폭(D=F=6144)은 1024에서 221,376 B로 넘쳐 768을 고른다.
+    Anima(D=F=2048)는 기본 tok_block 1024로 약 94 KiB, Krea 폭(D=F=6144)은 1024에서 221,376 B라 768을 고른다(1024도
+    칩에서 컴파일된다. 자동 계획은 다음 블록 o를 미리 실을 자리를 지키려고 버퍼 합으로 고른다. 두 블록의 속도는 재지 않았다).
     """
     pb = out_bytes if pin_out_bytes is None else pin_out_bytes
     blocks = [tok_block] if tok_block is not None else list(BACK_TOK_BLOCKS)
@@ -854,8 +873,8 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
     gate:  [B, D] float32 권장.
     wo_t:  attn_tile_weight(output_proj.weight) [D/128, 128, F/128, 128] bf16.
     tok_block: 코어 안 토큰 블록. first_block: 첫 블록만 작게 해서 첫 행렬곱까지의 적재 지연을 줄인다.
-             "auto"면 attn_back_plan이 SBUF에 들어가는 가장 큰 블록을 고른다. 실제로 잡는 버퍼가 SBUF를 넘으면 추적
-             단계에서 assert로 멈춘다(넘친 채 컴파일하면 NCC_INLA001).
+             "auto"면 attn_back_plan이 버퍼 합이 SBUF 예산에 드는 가장 큰 블록을 고른다. 함께 살 수밖에 없는 텐서가
+             SBUF를 넘으면(컴파일이 실패하는 크기, attn_back_sbuf_need_bytes) 추적 단계에서 assert로 멈춘다.
     x_dma, out_dma: residual 재적재와 출력 저장의 DMA 경로(_dma_kw). "auto"는 bf16 잔차면 None(컴파일러 기본),
              fp32 잔차면 X32_BACK_DMA다(칩에서 sync/act/static 조합이 모두 기본보다 느렸다).
     w_ring:  가중치 링 깊이. "auto"는 bf16 잔차면 4, fp32 잔차면 X32_BACK_W_RING(잔차 DMA가 두 배라 링을 깊게 한다).
@@ -907,10 +926,10 @@ def attn_back_fm(x_T, o_T, gate, wo_t, o_layout="sample", tok_block=1024, first_
         blocks.append((t, sz))
         t += sz
     tb_max = max([n for _, n in blocks] + [1])
-    need = attn_back_sbuf_bytes(D, F, B, tb_max, w_ring, x_bytes, out_bytes, min(2, len(blocks)) or 1)
+    need = attn_back_sbuf_need_bytes(D, F, B, tb_max, w_ring)
     assert need <= budget, (
-        f"attn_back_fm SBUF per partition: need ~{need} B > {budget} B (F {F}, block {tb_max}); "
-        "lower tok_block/first_block or pass tok_block='auto'")
+        f"attn_back_fm SBUF: tensors that must stay resident need ~{need} B per partition > {budget} B (F {F}, block {tb_max}, "
+        f"w_ring {w_ring}); lower tok_block/first_block or pass tok_block='auto'")
 
     gate_sb = nl.ndarray((P, B, Dt), dtype=fp32, buffer=nl.sbuf)
     # o 블록은 두 벌: 이번 블록을 읽는 동안 다음 블록을 싣는다.
