@@ -17,22 +17,23 @@
     FfnHalf glu                ffn_glu_fm(gate형 FFN 커널. 아직 없다: NotImplementedError)
 
 계획의 StagePlan.params는 그 커널에 키워드 인자로 그대로 넘긴다(tok_block 같은 일정 인자, attention2_fm의
-score_max). 생성기가 명세에서 정하는 인자(head_dim, eps, norm_eps, x_norm, act, softmax_scale, heads)는
-params에 둘 수 없다.
+score_max). 커널마다 허용 목록(ALLOWED_PARAMS)의 일정 인자만 둘 수 있다: 단계 사이의 배치나 dtype을 바꾸는 인자
+(layout, o_layout, out_dtype 등)와 생성기가 명세에서 정하는 인자(head_dim, eps, norm_eps, x_norm, act, softmax_scale,
+heads)는 거부한다. 텐서 모양은 명세와 대조한다(check_shapes). 블록 출력의 dtype은 spec.residual과 같다(assert).
 
-장벽: LNC 2에서는 두 물리 코어가 프로그램을 나눠 실행하는데, 커널마다 나누는 축이 다르다. 앞단·뒷단·크로스
-절반·FFN은 토큰 구간(코어 c가 [c*per_core, (c+1)*per_core), per_core = ceil(ceil(T/2)/64)*64로 모두 같은 식),
-어텐션은 head다(SPLIT). 나누는 축이 바뀌는 단계 경계에서는 한 코어가 다른 코어가 쓴 HBM을 읽으므로
-nki.lnc.core_barrier가 있어야 한다(없으면 출력이 틀어진다: CLAUDE.md의 17% 사례). plan.barriers는 장벽을 둘
-단계 경계(그 번호의 단계 뒤)이고, 축이 바뀌는 경계를 모두 포함해야 한다(아니면 ValueError). 축이 같은 경계의
-장벽은 더 둘 수 있다(block.py는 모든 경계에 둔다). 장벽은 경계 단계의 출력 텐서마다 하나씩 낸다. LNC 1이면
-장벽을 내지 않는다(LNC 1에서 core_barrier는 오류다).
+장벽: LNC 2에서는 두 물리 코어가 프로그램을 나눠 실행하는데, 단계마다 나누는 방법이 다르다(stage_split: 앞단·뒷단·
+크로스 절반·FFN은 split.core_token_range가 정하는 토큰 구간, 어텐션은 (head, query 블록) 단위 구간). 이웃한 두 단계의
+분할이 다르거나 하나라도 모르면 한 코어가 다른 코어가 쓴 HBM을 읽을 수 있으므로 nki.lnc.core_barrier가 있어야 한다.
+plan.barriers는 장벽을 둘 단계 경계(그 번호의 단계 뒤)이고, 그런 경계를 모두 포함해야 한다(check_plan, 그리고 추적 때 실제
+T와 코어 수로 한 번 더. 아니면 ValueError). 분할이 같다고 확인된 경계의 장벽은 생략할 수 있다(block.py는 모든 경계에
+둔다). 장벽은 경계 단계의 출력 텐서마다 하나씩 낸다. LNC 1이면 장벽을 내지 않는다(LNC 1에서 core_barrier는 오류다).
 
-장벽이 빠지면 생기는 것은 경쟁이라 일정에 따라 드러나기도 숨기도 한다(칩, Anima 블록, 배치 1, LNC 2, nki.execute):
-장벽을 모두 빼면 출력 원소의 46%가 달랐다(L=4096, bf16 잔차). 앞단 뒤 장벽 하나만 빼면 토큰이 두 코어에 고르게 나뉘는
-L=4096에서는 같은 바이트가 나왔고, 코어 0이 64토큰을 더 맡는 L=4160(fp32 잔차)에서는 원소의 99.8%가 달랐다. 그래서
-출력 대조에 기대지 않고 check_plan이 축이 바뀌는 경계의 장벽을 강제한다. 축이 같은 경계(뒷단 -> 크로스 -> FFN)의
-장벽을 빼도 같은 바이트가 나오는 것은 토큰 구간 식이 같아서다(코어마다 자기가 쓴 토큰만 읽는다).
+장벽이 빠지면 생기는 것은 경쟁이라 칩 출력으로는 드러나기도 숨기도 한다(앞 호출이 HBM에 남긴 값이 가린다. 칩에서 장벽을
+모두 뺀 변형이 L=4096 bf16에서는 원소의 46%가 달랐지만 리뷰의 L=320 fp32에서는 세 번 모두 같은 바이트였다). 그래서 출력
+대조에 기대지 않는다: check_plan이 분할 규칙으로 장벽을 강제하고, 컴파일 시점 코어 장벽 검사기(barrier_check,
+kernel.enable_core_barrier_checker)가 최종 안전망이다. 명세 기반 실행기는 처음 만드는 블록 커널마다 검사기를 한 번 통과시킨다
+(ensure_barrier_checked: 커널 구성마다 한 번, 통과 기록은 디스크에 남는다). 장벽을 뺀 변이가 검사기에서 NCC_IXLB034로 걸리는
+것을 scripts/remote/spec_block_check.py barrier-check가 확인한다.
 
 텐서 자리(절반 번호 i = 0, 1, 2. 그 절반 종류가 쓰는 것만 준다. 나머지는 None. 빠졌거나 남는 자리는 ValueError:
 check_slots):
@@ -60,23 +61,46 @@ from nkidnn.kernels.attention2 import attention2_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
 from nkidnn.kernels.cross_half import cross_half_fm
 from nkidnn.kernels.ffn import ffn_half_fm
+from nkidnn.kernels.split import core_token_ranges
 from nkidnn.spec.blockspec import AttnHalf, BlockPlan, BlockSpec, FfnHalf, StagePlan
 
 MAX_HALVES = 3
 SLOT_NAMES = ("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo", "kT", "v", "cb", "w1", "w2")
 
-# 단계 커널이 LNC 코어 사이에 일을 나누는 축
-SPLIT = {
-    "attn_front_fm": "token",
-    "attention2_fm": "head",
-    "attn_back_fm": "token",
-    "cross_half_fm": "token",
-    "ffn_half_fm": "token",
-    "ffn_glu_fm": "token",
-}
+# 단계 커널이 LNC 코어 사이에 일을 나누는 방법(stage_split). 이웃한 두 단계의 값이 같으면(그리고 None이 아니면) 뒤
+# 단계의 각 코어는 앞 단계가 같은 코어에서 쓴 HBM만 읽으므로 장벽이 필요 없다. 다르거나 모르면 장벽을 둔다.
+# 토큰 커널 넷은 코어 경계를 모두 split.core_token_range(T, nl.num_programs(), nl.program_id(0))로 정한다(K1-T5).
+# 그래서 분할은 그 함수가 주는 구간(core_token_ranges)이고, T를 모를 때도 같은 함수라는 표시로 서로 같다. 일정 인자
+# (tok_block, first_block 등)는 이 분할을 바꾸지 않는다(블록은 코어 구간 안에서 나뉜다). attention2_fm은 (샘플·head,
+# query 블록) unit의 연속 구간을 코어마다 준다(토큰 구간과 다른 축).
+# 토큰이 아닌 축을 나누는 커널은 이 함수 밖이다: ffn_glu_fm(gate형 FFN)은 토큰이 적으면 은닉 타일을 나눈다(split="hidden").
+# 그 커널이 고른 분할을 알려 줄 때까지 모르는 것(None)으로 둔다: 앞뒤에 늘 장벽.
+TOKEN_KERNELS = ("attn_front_fm", "attn_back_fm", "cross_half_fm", "ffn_half_fm")
+TOKEN_SPLIT = ("token", "split.core_token_ranges")
+HEAD_UNIT_SPLIT = ("head_qblock", "contiguous range of (sample*head, query block) units per core")
 
 # 생성기가 명세에서 정하는 인자: 계획의 params에 둘 수 없다
 RESERVED_PARAMS = ("head_dim", "eps", "norm_eps", "x_norm", "act", "softmax_scale", "heads")
+
+# 계획(StagePlan.params)이 커널에 넘길 수 있는 일정 인자. 단계 사이의 배치나 dtype을 바꾸는 인자(layout, v_layout,
+# o_layout, out_dtype, pin_plan, check 등)와 명세에서 정하는 인자는 없다. 여기 없는 이름은 check_plan이 거부한다.
+ALLOWED_PARAMS = {
+    "attn_front_fm": ("tok_block", "first_block", "w_ring", "x_dma_split", "ln_presum", "ln_keep_d", "rsqrt_engine",
+                      "store_dma", "w_dma", "store_merge", "qk_stat", "ln_sum_on_pe", "ln_presum_engine", "ln_spread",
+                      "psum_ring", "v_last", "qk_defer", "qk_store", "x_dma"),
+    "attention2_fm": ("score_max", "q_block", "seg_tiles", "kblock", "gp_cols", "egroup", "exp_lag", "gp_lag",
+                      "mm2_cap", "n_kv", "chunk_q", "kv_chunk", "n_pg", "copy_lag", "gp_batch", "kv_first",
+                      "seg_barrier", "v_dma0", "tail_te", "k_first", "direct_norm", "oaug_pack", "te_tr", "tr_defer",
+                      "n_oaug", "norm_gp"),
+    "attn_back_fm": ("tok_block", "first_block", "w_ring", "o_dma_split", "x_dma", "out_dma"),
+    "cross_half_fm": ("tok_block", "first_block", "w_ring", "keep_d", "n_hn", "x_dma_split", "no_reorder",
+                      "epi_engine", "io_dma", "w_dma", "x_dma", "x0_dma", "kv_dma", "out_dma", "x32_load",
+                      "x32_load_frac", "x32_a_shift", "v_dma", "vec_dma", "ln0_affine", "v_stage", "rms_rstd",
+                      "ln_rstd", "ln_sum_pe", "ln1_pe", "defer_last_o", "rms_lag", "apply_lag", "epi_lag",
+                      "evac_lag", "xr_ahead", "ln_a_frac", "ln_b_frac", "io_slots", "xr_early", "xr_first"),
+    "ffn_half_fm": ("tok_block", "w_ring", "w_dma", "mod_dma", "ln_keep_d", "x_dma_split", "ln_presum",
+                    "ln_first_fp32", "x_dma", "io_dma"),
+}
 
 _ATTN_STAGES = ("attn_front_fm", "attention2_fm", "attn_back_fm")
 
@@ -99,9 +123,27 @@ def expected_stages(spec):
     return [(i, k) for i, h in enumerate(spec.halves) for k in half_stages(h)]
 
 
-def split_changes(kernels):
-    """나누는 축이 바뀌는 단계 경계(그 번호의 단계 뒤): 장벽이 꼭 있어야 하는 곳."""
-    return tuple(i for i in range(len(kernels) - 1) if SPLIT[kernels[i]] != SPLIT[kernels[i + 1]])
+def stage_split(kernel, params=(), n_tokens=None, n_cores=None):
+    """단계가 실제로 쓰는 분할. 토큰 커널: n_tokens·n_cores를 주면 ("token", split.core_token_ranges(n_tokens,
+    n_cores)), 아니면 TOKEN_SPLIT(같은 함수라는 표시). attention2_fm: HEAD_UNIT_SPLIT. 모르면 None.
+    params는 지금 분할을 바꾸지 않는다(위 설명)."""
+    if kernel in TOKEN_KERNELS:
+        if n_tokens is None:
+            return TOKEN_SPLIT
+        return ("token", tuple(core_token_ranges(n_tokens, n_cores)))
+    if kernel == "attention2_fm":
+        return HEAD_UNIT_SPLIT
+    return None
+
+
+def split_changes(stages, n_tokens=None, n_cores=None):
+    """장벽이 꼭 있어야 하는 단계 경계(그 번호의 단계 뒤): 이웃한 두 단계의 분할이 다르거나 하나라도 모를 때.
+
+    stages: StagePlan들 또는 커널 이름들. n_tokens, n_cores: 주면 토큰 분할을 실제 구간으로 비교한다."""
+    splits = [stage_split(s.kernel if isinstance(s, StagePlan) else s, s.params if isinstance(s, StagePlan) else (),
+                          n_tokens, n_cores) for s in stages]
+    return tuple(i for i in range(len(splits) - 1)
+                 if splits[i] is None or splits[i + 1] is None or splits[i] != splits[i + 1])
 
 
 def check_plan(spec, plan):
@@ -120,10 +162,30 @@ def check_plan(spec, plan):
         bad = [k for k, _ in s.params if k in RESERVED_PARAMS]
         if bad:
             raise ValueError(f"stage {i} ({s.kernel}): params {bad} are set from the spec")
-    need = split_changes([s.kernel for s in plan.stages])
+        allowed = ALLOWED_PARAMS.get(s.kernel, ())
+        bad = [k for k, _ in s.params if k not in allowed]
+        if bad:
+            raise ValueError(f"stage {i} ({s.kernel}): params {bad} are not schedule parameters the plan may set "
+                             f"(allowed: {allowed})")
+    need = split_changes(plan.stages)
     missing = [b for b in need if b not in plan.barriers]
     if missing:
         raise ValueError(f"plan.barriers {plan.barriers} misses split-axis changes after stages {missing}")
+
+
+# 실수(float)여야 하는 일정 인자. 정수로 줘도 float로 바꿔 같은 값이 같은 repr(같은 캐시 키)이 되게 한다.
+FLOAT_PARAMS = ("score_max", "ln_spread", "x32_load_frac", "ln_a_frac", "ln_b_frac")
+
+
+def canon_param(name, v):
+    """계획 인자 값의 정규화: numpy 스칼라 -> 파이썬 값, FLOAT_PARAMS는 float(-0.0은 0.0), 튜플은 원소마다."""
+    if isinstance(v, tuple):
+        return tuple(canon_param(name, e) for e in v)
+    if hasattr(v, "item") and not isinstance(v, (bool, int, float, str)):
+        v = v.item()                     # numpy 스칼라
+    if name in FLOAT_PARAMS and isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v) + 0.0
+    return v
 
 
 def simple_plan(spec, score_max=None, barriers="split", params=None, mask_tail=0):
@@ -135,11 +197,11 @@ def simple_plan(spec, score_max=None, barriers="split", params=None, mask_tail=0
     """
     stages = []
     for half, kernel in expected_stages(spec):
-        kw = dict((params or {}).get((half, kernel), {}))
+        kw = {k: canon_param(k, v) for k, v in dict((params or {}).get((half, kernel), {})).items()}
         if kernel == "attention2_fm":
             c = score_max.get(half) if isinstance(score_max, dict) else score_max
             if c is not None:
-                kw["score_max"] = float(c)
+                kw["score_max"] = canon_param("score_max", c)
         stages.append(StagePlan(half=half, kernel=kernel, params=tuple(kw.items())))
     kernels = [s.kernel for s in stages]
     if barriers == "split":
@@ -181,6 +243,57 @@ def check_slots(spec, given, rope_given):
     need_rope = any(type(h) is AttnHalf and h.kind == "self" and h.rope == "split_half" for h in spec.halves)
     if need_rope != rope_given:
         raise ValueError(f"block_gen_fm: rope_T {'missing' if need_rope else 'given but unused'}")
+
+
+def check_shapes(spec, x_shape, slots, rope_shape):
+    """텐서 모양이 명세와 맞는지(싼 검사): 잔차 폭, 절반들 사이의 샘플 수, 가중치 폭(heads*head_dim, hidden),
+    정규화 가중치, 프롬프트 K/V, RoPE 표. slots: 절반 번호 -> {자리: 모양}. 어기면 ValueError."""
+    from nkidnn.kernels.attn_proj import attn_v_group
+    P = 128
+    D, T = x_shape
+    if D != spec.dim:
+        raise ValueError(f"block_gen_fm: x_T has {D} features, spec.dim = {spec.dim}")
+    batches = {tuple(slots[i][n])[0] for i in range(len(spec.halves)) for n in ("s1p", "shift", "gate")}
+    if len(batches) != 1:
+        raise ValueError(f"block_gen_fm: the halves' modulation vectors disagree on the sample count: {sorted(batches)}")
+    B = batches.pop()
+    if T % B:
+        raise ValueError(f"block_gen_fm: {T} tokens are not a multiple of {B} samples")
+    L = T // B
+
+    def want(i, name, shape):
+        got = tuple(slots[i][name])
+        if got != tuple(shape):
+            raise ValueError(f"block_gen_fm: h{i}_{name} has shape {got}, the spec needs {tuple(shape)}")
+
+    for i, h in enumerate(spec.halves):
+        for n in ("s1p", "shift", "gate"):
+            want(i, n, (B, D))
+        if type(h) is AttnHalf:
+            F = h.heads * h.head_dim
+            want(i, "wq", (F // P, P, D // P, P))
+            want(i, "wo", (D // P, P, F // P, P))
+            if h.qk_norm == "rms":
+                want(i, "qn", (h.head_dim,))
+            if h.kind == "self":
+                want(i, "wk", (F // P, P, D // P, P))
+                g = attn_v_group(F)
+                want(i, "wv", (F // g, P, D // P, g))
+                if h.qk_norm == "rms":
+                    want(i, "kn", (h.head_dim,))
+                if h.rope == "split_half" and tuple(rope_shape) != (2, h.head_dim // 2, L):
+                    raise ValueError(f"block_gen_fm: rope_T has shape {tuple(rope_shape)}, the spec needs "
+                                     f"{(2, h.head_dim // 2, L)}")
+            else:
+                kt = tuple(slots[i]["kT"])
+                if len(kt) != 2 or kt[0] != B * F:
+                    raise ValueError(f"block_gen_fm: h{i}_kT has shape {kt}, the spec needs ({B * F}, context)")
+                want(i, "v", (kt[1], B * F))
+                if h.fused:
+                    want(i, "cb", (1,))
+        else:
+            want(i, "w1", (h.hidden // P, P, D // P, P))
+            want(i, "w2", (D // P, P, h.hidden // P, P))
 
 
 def _one(t):
@@ -226,8 +339,19 @@ def block_gen_fm(x_T, spec, plan, rope_T=None,
     slots = [{n: args[f"h{i}_{n}"] for n in SLOT_NAMES} for i in range(MAX_HALVES)]
     check_slots(spec, {(i, n) for i in range(MAX_HALVES) for n in SLOT_NAMES if slots[i][n] is not None},
                 rope_T is not None)
+    check_shapes(spec, tuple(x_T.shape),
+                 {i: {n: tuple(slots[i][n].shape) for n in half_slots(h)} for i, h in enumerate(spec.halves)},
+                 tuple(rope_T.shape) if rope_T is not None else None)
 
-    barriers = plan.barriers if nl.num_programs() > 1 else ()
+    n_cores = nl.num_programs()
+    if n_cores > 1:
+        # 분할 전제 검사: 이 T와 코어 수에서 실제 분할(split.core_token_ranges 등)이 바뀌는 경계에 장벽이 있는가
+        need = split_changes(plan.stages, T, n_cores)
+        missing = [b for b in need if b not in plan.barriers]
+        if missing:
+            raise ValueError(f"block_gen_fm: no core barrier after stages {missing}, where the split changes "
+                             f"(T={T}, {n_cores} cores)")
+    barriers = plan.barriers if n_cores > 1 else ()
     x = x_T
     q = k = v = o = None
     for si, st in enumerate(plan.stages):
@@ -275,4 +399,142 @@ def block_gen_fm(x_T, spec, plan, rope_T=None,
         if si in barriers:
             for t in outs:
                 lnc.core_barrier(t, (0, 1))
+    assert x.dtype == want, f"block output dtype {x.dtype} does not match spec.residual={spec.residual!r}"
     return x
+
+
+# ---------------------------------------------------------------- 컴파일 시점 코어 장벽 검사(neuronx-cc가 있는 곳)
+
+def barrier_check(kernel, kwargs, artifacts_dir=None):
+    """kernel(**kwargs)를 LNC 코어 장벽 검사기(kernel.enable_core_barrier_checker())를 켜고 컴파일만 한다. 코어를
+    쓰지 않는다(neuronx-cc가 있어야 한다: 인스턴스). 검사기는 두 물리 코어의 메모리 접근 쌍을 모두 비교해, 한 코어가
+    쓴 곳을 다른 코어가 장벽 없이 읽거나 쓰면 NCC_IXLB034로 컴파일을 멈춘다. 그때 RuntimeError(컴파일러 메시지 포함).
+
+    kwargs의 텐서(torch 또는 numpy)는 모양과 dtype만 쓴다(0으로 채운 numpy 배열로 바꾼다). 출력 대조와 달리 경쟁이
+    실제로 일어났는지와 무관하게 잡는다(칩 출력으로는 앞 호출이 HBM에 남긴 값이 경쟁을 가렸다).
+    nki 0.8.0의 내부 함수를 쓴다(공개 API에 "검사기를 켜고 컴파일만"이 없다). 버전을 올리면 다시 확인한다.
+    """
+    import dataclasses
+    import shutil
+    import sys
+    import tempfile
+
+    import numpy as np
+    from nki._standalone.execute import _resolve_framework_and_get_kernel_frontend
+    from nki.compiler.driver import _compile_bir_to_neff, _tensor_inputs
+    from nki.framework.compiled import compile_kernel_to_nir
+
+    def zeros(t):
+        if not hasattr(t, "shape") or not hasattr(t, "dtype"):
+            return t
+        dt = str(t.dtype).replace("torch.", "")
+        if dt == "bfloat16":
+            import ml_dtypes
+            return np.zeros(tuple(t.shape), ml_dtypes.bfloat16)
+        return np.zeros(tuple(t.shape), np.dtype(dt))
+
+    allkw = {k: zeros(v) for k, v in kwargs.items()}
+    kern, frontend = _resolve_framework_and_get_kernel_frontend(kernel, sys._getframe(0), **allkw)
+    kern = kern.enable_core_barrier_checker()
+    inputs = kern._bind_args((), allkw)
+    tmp = artifacts_dir or tempfile.mkdtemp(prefix="nkidnn_barrier_check_")
+    try:
+        opts = kern._compile_opts()
+        opts = dataclasses.replace(opts, artifacts_dir=tmp, output_path=f"{tmp}/kernel.neff")
+        try:
+            nir = compile_kernel_to_nir(kern, inputs=inputs, compile_opts=opts, frontend=frontend, enable_cache=False)
+            _compile_bir_to_neff(nir, opts, _tensor_inputs(inputs))
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            i = msg.find("NCC_")
+            raise RuntimeError("core barrier check failed: " + (msg[max(0, i - 20):i + 600] if i >= 0 else msg[-800:])) \
+                from e
+    finally:
+        if artifacts_dir is None:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _dtype_name(t):
+    return str(t.dtype).replace("torch.", "")
+
+
+_SOURCES_HASH = []
+
+
+def kernel_sources_hash():
+    """nkidnn/kernels/*.py 내용의 sha256(생성기가 인라인하는 커널이 모두 여기 있다). 프로세스에서 한 번 읽는다."""
+    if _SOURCES_HASH:
+        return _SOURCES_HASH[0]
+    import hashlib
+    import os
+    d = os.path.dirname(os.path.abspath(__file__))
+    h = hashlib.sha256()
+    for name in sorted(os.listdir(d)):
+        if name.endswith(".py"):
+            h.update(name.encode())
+            with open(os.path.join(d, name), "rb") as f:
+                h.update(f.read())
+    _SOURCES_HASH.append(h.hexdigest())
+    return _SOURCES_HASH[0]
+
+
+def barrier_check_key(kernel, kwargs, lnc):
+    """검사 기록의 키: 커널 이름, 명세·계획(repr), 텐서 모양·dtype, LNC, 커널 소스 해시, nki 버전."""
+    import hashlib
+    sig = []
+    for k in sorted(kwargs):
+        v = kwargs[k]
+        if hasattr(v, "shape") and hasattr(v, "dtype"):
+            sig.append((k, tuple(int(n) for n in v.shape), _dtype_name(v)))
+        else:
+            sig.append((k, repr(v)))
+    name = getattr(kernel, "__name__", None) or getattr(getattr(kernel, "func", None), "__name__", repr(kernel))
+    text = repr((name, tuple(sig), int(lnc), kernel_sources_hash(), getattr(nki, "__version__", "?")))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+_CHECK_LOCK = None
+_CHECKED = set()
+
+
+def ensure_barrier_checked(kernel, kwargs, lnc=None, record_dir=None):
+    """barrier_check를 커널 구성(barrier_check_key)마다 한 번만 한다. 통과 기록은 record_dir(기본
+    $NKIDNN_BARRIER_CHECK_DIR 또는 ~/.cache/nkidnn/barrier_check)에 남아 다음 프로세스도 건너뛴다. 실패는 기록하지
+    않고 RuntimeError를 그대로 낸다(그 커널을 돌리지 않는다). LNC 1이면 장벽이 없으므로 하지 않는다.
+    -> {"key", "cached", "seconds"}"""
+    import json
+    import os
+    import threading
+    import time
+    global _CHECK_LOCK
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1")) if lnc is None else int(lnc)
+    if lnc <= 1:
+        return {"key": None, "cached": True, "seconds": 0.0, "skipped": "lnc 1"}
+    if _CHECK_LOCK is None:
+        _CHECK_LOCK = threading.Lock()
+    key = barrier_check_key(kernel, kwargs, lnc)
+    if key in _CHECKED:
+        return {"key": key, "cached": True, "seconds": 0.0}
+    rd = os.path.expanduser(record_dir or os.environ.get("NKIDNN_BARRIER_CHECK_DIR", "~/.cache/nkidnn/barrier_check"))
+    path = os.path.join(rd, key + ".json")
+    with _CHECK_LOCK:
+        if key in _CHECKED:
+            return {"key": key, "cached": True, "seconds": 0.0}
+        if os.path.exists(path):
+            _CHECKED.add(key)
+            return {"key": key, "cached": True, "seconds": 0.0}
+        t0 = time.time()
+        barrier_check(kernel, kwargs)
+        sec = round(time.time() - t0, 1)
+        os.makedirs(rd, exist_ok=True)
+        spec, plan = kwargs.get("spec"), kwargs.get("plan")
+        rec = {"ok": True, "seconds": sec, "lnc": lnc, "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+               "spec_key": spec.key() if hasattr(spec, "key") else None, "plan": repr(plan),
+               "tensors": {k: [list(v.shape), _dtype_name(v)] for k, v in kwargs.items()
+                           if hasattr(v, "shape") and hasattr(v, "dtype")}}
+        tmp = path + f".tmp{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(rec, f, indent=1)
+        os.replace(tmp, path)
+        _CHECKED.add(key)
+        return {"key": key, "cached": False, "seconds": sec}

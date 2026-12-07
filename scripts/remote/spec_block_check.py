@@ -15,11 +15,15 @@
   compare  <a.npz> <b.npz> [--expect-differ]: 바이트가 같으면(또는 --expect-differ면 다르면) 종료 코드 0
   time     --neff-root <폴더> [--configs 1:bf16,...] [--variants ref,gen]: <폴더>/<변형>_b<B>_<res>/kernel.neff를 같은
            입력으로 번갈아 잰다(nrtpy device). 성능 확정은 corerun.sh --perf 한 번 안에서
+  barrier-check --shape --B --res --cross [--variants gen,gen_all,ref,plan,bar0,bar1,bar01]: 컴파일 시점 코어 장벽
+           검사기(block_gen.barrier_check, 컴파일만 하고 코어를 쓰지 않는다. neuronx-cc가 있는 인스턴스). gen·gen_all·
+           ref와 계획기 일정의 구간(plan)은 통과해야 하고, 장벽을 뺀 변이(bar<경계>)는 축이 바뀌는 경계를 뺐으면
+           NCC_IXLB034로 걸려야 한다. 변이는 block_gen.py의 장벽 내기 줄만 바꾼 소스 사본으로 하위 프로세스에서 돈다
 
-시뮬레이터는 코어 사이의 경쟁을 흉내 내지 않는다(장벽을 뺀 변형도 시뮬레이터에서는 같은 바이트가 나왔다). 장벽 변이는
-칩에서만 걸러진다. 장벽 하나를 뺀 경쟁은 토큰이 두 코어에 고르게 나뉘는 --shape anima(L=4096)에서는 드러나지 않았고,
---shape anima_odd(L=4160, 코어 0이 64토큰 더)에서 드러났다. 변이는 nkidnn/kernels/block_gen.py에 패치를 적용한 사본을
-NKIDNN_SRC로 주고 돌린다. --mode eager는 neuron 텐서로 직접 부른다(실행기 경로).
+시뮬레이터는 코어 사이의 경쟁을 흉내 내지 않는다(장벽을 뺀 변형도 시뮬레이터에서는 같은 바이트가 나왔다). 칩 출력도
+경쟁을 늘 드러내지는 않는다(앞 호출이 HBM에 남긴 값이 가린다: 장벽 하나를 뺀 변이가 L=4096에서는 같은 바이트였고
+L=4160에서만 달랐다). 그래서 장벽 변이의 판정 기준은 출력이 아니라 barrier-check의 검사기 결과다.
+--mode eager는 neuron 텐서로 직접 부른다(실행기 경로).
 
 --halves(예: sa / ca,ff / sa,ca)는 gen을 절반 부분집합으로 만든다(컴파일 실패의 원인 찾기용). --attn fm은 ref의 셀프
 어텐션을 attention_fm으로 한다.
@@ -468,6 +472,38 @@ def cmd_sim_gate(a):
     expect("extra_slot", ValueError, h0_cb=args["h1_cb"])
     expect("missing_rope", ValueError, rope_T=None)
 
+    # 단계 사이의 배치나 dtype을 바꾸는 인자는 계획에 둘 수 없다(허용 목록 밖)
+    def with_param(stage, name, value):
+        st = list(plan.stages)
+        st[stage] = StagePlan(half=st[stage].half, kernel=st[stage].kernel,
+                              params=st[stage].params + ((name, value),))
+        return BlockPlan(stages=tuple(st), barriers=plan.barriers, mask_tail=0)
+
+    stage_of = {s.kernel: n for n, s in enumerate(plan.stages)}
+    expect("front_layout_global", ValueError, plan=with_param(stage_of["attn_front_fm"], "layout", "global"))
+    expect("back_o_layout_global", ValueError, plan=with_param(stage_of["attn_back_fm"], "o_layout", "global"))
+    expect("back_out_dtype_fp32", ValueError, plan=with_param(stage_of["attn_back_fm"], "out_dtype", "float32"))
+    expect("attn_check_flag", ValueError, plan=with_param(stage_of["attention2_fm"], "check", True))
+    expect("ffn_unknown_param", ValueError, plan=with_param(stage_of["ffn_half_fm"], "not_a_param", 1))
+    # 텐서 모양이 명세와 맞지 않으면 ValueError(check_shapes)
+    hs = spec.halves[0]
+    wide = dataclasses.replace(spec, halves=(dataclasses.replace(hs, heads=hs.heads * 2, kv_heads=hs.kv_heads * 2),)
+                               + spec.halves[1:])
+    expect("self_heads_vs_weight_width", ValueError, spec=wide)
+    hc = spec.halves[1]
+    wide_c = dataclasses.replace(spec, halves=(spec.halves[0], dataclasses.replace(
+        hc, heads=hc.heads * 2, kv_heads=hc.kv_heads * 2)) + spec.halves[2:])
+    expect("cross_heads_vs_weight_width", ValueError, spec=wide_c)
+    # 크로스 K/V만 폭이 틀린 경우(가중치는 맞음): 프롬프트 K/V를 다른 head 수로 만든 배선 실수
+    expect("cross_kv_width", ValueError, h1_kT=np.ascontiguousarray(args["h1_kT"][:-128]),
+           h1_v=np.ascontiguousarray(args["h1_v"][:, :-128]))
+    big_ffn = dataclasses.replace(spec, halves=spec.halves[:2] + (dataclasses.replace(
+        spec.halves[2], hidden=spec.halves[2].hidden + 128),))
+    expect("ffn_hidden_vs_weight", ValueError, spec=big_ffn)
+    two = {n: np.concatenate([args[f"h2_{n}"]] * 2) for n in ("s1p", "shift", "gate")}
+    expect("batch_mismatch_across_halves", ValueError, h2_s1p=two["s1p"], h2_shift=two["shift"], h2_gate=two["gate"])
+    expect("rope_length", ValueError, rope_T=np.ascontiguousarray(args["rope_T"][:, :, :-64]))
+
     summary = {"lnc": lnc, "shape": a.shape, "checks": len(checks), "passed": len(checks) - len(fails),
                "failed": fails}
     print(json.dumps(summary))
@@ -475,6 +511,144 @@ def cmd_sim_gate(a):
         with open(os.path.expanduser(a.out), "w") as f:
             json.dump({"summary": summary, "checks": checks}, f, indent=1)
     return 0 if not fails else 1
+
+
+# ---------------------------------------------------------------- 컴파일 시점 코어 장벽 검사(인스턴스, 코어 안 씀)
+
+MUT_LINE = "        if si in barriers:\n"      # block_gen_fm이 장벽을 내는 줄(변이는 이 줄만 바꾼다)
+
+
+def mutant_src(drop, root):
+    """block_gen.py의 장벽 내기 줄을 바꿔 drop 경계의 장벽을 빼는 소스 사본을 root 아래에 만든다. 계획(plan.barriers)은
+    그대로라 check_plan은 지나고, 커널에서만 장벽이 빠진다(리뷰가 쓴 변이와 같은 방식)."""
+    import shutil
+    dst = os.path.join(root, "src_bar" + "".join(map(str, drop)))
+    if os.path.exists(dst):
+        shutil.rmtree(dst)
+    shutil.copytree(os.path.join(SRC, "nkidnn"), os.path.join(dst, "nkidnn"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    path = os.path.join(dst, "nkidnn", "kernels", "block_gen.py")
+    with open(path) as f:
+        text = f.read()
+    if text.count(MUT_LINE) != 1:
+        raise RuntimeError(f"mutation site not found exactly once in {path}")
+    text = text.replace(MUT_LINE, f"        if si in barriers and si not in {tuple(drop)!r}:  # MUT: 장벽 {drop}을 뺀다\n")
+    with open(path, "w") as f:
+        f.write(text)
+    return dst
+
+
+def cross_core_dependency(B, L, lnc):
+    """어텐션 경계에서 한 코어가 다른 코어가 쓴 것을 읽는가. 토큰 커널은 split.core_token_ranges의 구간을 맡고
+    attention2_fm은 (샘플·head, query 블록) unit을 고르게 나눈다. 샘플 수가 코어 수의 배수이고 토큰 구간이 정확히 샘플
+    경계(코어마다 샘플 B/n개)면 두 분할이 같은 샘플 묶음을 같은 코어에 줘서 의존이 없다(그때 장벽을 빼도 검사기는
+    통과한다. 계획기는 이 경우에도 장벽을 둔다: 분할이 같다고 확인된 경계만 생략한다)."""
+    from nkidnn.kernels.split import core_token_ranges
+    if lnc <= 1:
+        return False
+    if B % lnc:
+        return True
+    per = B // lnc * L                      # 코어마다 샘플 B/n개
+    return core_token_ranges(B * L, lnc) != [(c * per, per) for c in range(lnc)]
+
+
+def _check_one(kern, kwargs):
+    from nkidnn.kernels.block_gen import barrier_check
+    t0 = time.time()
+    try:
+        barrier_check(kern, kwargs)
+        return {"result": "OK", "seconds": round(time.time() - t0, 1)}
+    except RuntimeError as e:
+        msg = str(e)
+        i = msg.find("NCC_")
+        code = msg[i:i + 11] if i >= 0 else None
+        return {"result": "FAILED", "code": code, "seconds": round(time.time() - t0, 1),
+                "msg": msg[:500].replace("\n", " | ")}
+
+
+def plan_segments(inp, spec, lnc):
+    """계획기 일정의 커널 구간: [(이름, 커널, 인자, 키워드, 계획)]. 컴파일러 구간은 빠진다."""
+    from nkidnn.kernels.block_gen import block_gen_fm
+    from nkidnn.spec.planner import PlanInput, plan_block
+    D, F, dh, H, L, N = SHAPES[inp["shape"]]
+    sched = plan_block(spec, PlanInput(tokens=L, batch=inp["B"], lnc=lnc, n_ctx=N), inp["c_self"], inp["c_cross"])
+    out = []
+    for n, seg in enumerate(sched.segments):
+        if seg.kind != "kernel":
+            continue
+        roles = tuple(ROLES[h] for h in seg.halves)
+        out.append((f"plan_seg{n}_h{''.join(map(str, seg.halves))}", block_gen_fm, gen_args(inp, seg.spec, roles),
+                    {"spec": seg.spec, "plan": seg.plan}, seg.plan))
+    return out, sched
+
+
+def cmd_barrier_check(a):
+    """변형마다 block_gen.barrier_check(컴파일만, 코어 장벽 검사기)를 돌린다. 기대: gen·gen_all·ref·plan(계획기 일정의
+    구간마다)은 통과, 장벽을 뺀 변이(barN...)는 축이 바뀌는 경계를 하나라도 뺐으면 NCC_IXLB034로 실패(아니면 통과).
+    결과는 한 줄에 하나의 JSON(RESULT). 기대와 모두 맞으면 종료 코드 0."""
+    import subprocess
+    import tempfile
+
+    from nkidnn.kernels.block_gen import split_changes
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
+    ns = argparse.Namespace(shape=a.shape, B=a.B, res=a.res, cross=a.cross, seed=a.seed)
+    inp, spec = build(ns)
+    inp["shape"] = a.shape
+    base = {"shape": a.shape, "B": a.B, "res": a.res, "cross": a.cross, "lnc": lnc}
+    rows = []
+
+    def emit(row):
+        row = {**base, **row}
+        if "expect" in row:
+            row["as_expected"] = (row["result"] == "OK") == (row["expect"] == "OK") and (
+                row["expect"] == "OK" or row.get("code") == "NCC_IXLB034")
+        rows.append(row)
+        print("RESULT " + json.dumps(row), flush=True)
+
+    for v in a.variants.split(","):
+        if v in ("gen", "gen_all", "ref"):
+            k, args, kw, plan = variant_call(v, inp, spec)
+            r = _check_one(k, {**args, **kw})
+            emit({"variant": v, "barriers": list(plan.barriers) if plan is not None else "all(block.py)",
+                  "expect": "OK", **r})
+        elif v == "plan":
+            segs, sched = plan_segments(inp, spec, lnc)
+            for name, k, args, kw, plan in segs:
+                r = _check_one(k, {**args, **kw})
+                emit({"variant": name, "barriers": list(plan.barriers),
+                      "fallbacks": [list(map(str, f)) for f in sched.fallbacks], "expect": "OK", **r})
+        elif v.startswith("bar"):
+            drop = tuple(int(c) for c in v[3:])
+            plan = variant_call("gen", inp, spec)[3]
+            need = set(split_changes(plan.stages))
+            dep = cross_core_dependency(a.B, SHAPES[a.shape][4], lnc)
+            expect = "FAILED" if (need & set(drop)) and dep else "OK"
+            root = tempfile.mkdtemp(prefix="nkidnn_mut_")
+            src = mutant_src(drop, root)
+            cmd = [sys.executable, os.path.abspath(__file__), "barrier-check", "--shape", a.shape, "--B", str(a.B),
+                   "--res", a.res, "--cross", a.cross, "--seed", str(a.seed), "--variants", "gen"]
+            p = subprocess.run(cmd, env=dict(os.environ, NKIDNN_SRC=src), capture_output=True, text=True)
+            got = [json.loads(ln[7:]) for ln in p.stdout.splitlines() if ln.startswith("RESULT ")]
+            if not got:
+                emit({"variant": v, "result": "ERROR", "expect": expect, "dropped": list(drop),
+                      "msg": (p.stderr or p.stdout)[-600:]})
+                continue
+            g = got[0]
+            emit({"variant": v, "dropped": list(drop), "barriers": [b for b in g["barriers"] if b not in drop],
+                  "expect": expect, "dropped_split_change": sorted(need & set(drop)), "cross_core_dependency": dep,
+                  **{k: g[k] for k in ("result", "code", "seconds", "msg") if k in g}})
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+        else:
+            raise SystemExit(f"unknown variant {v}")
+    bad = [r["variant"] for r in rows if not r.get("as_expected", False)]
+    print(json.dumps({"summary": {**base, "checked": len(rows), "not_as_expected": bad}}), flush=True)
+    if a.out:
+        os.makedirs(os.path.dirname(os.path.abspath(os.path.expanduser(a.out))), exist_ok=True)
+        with open(os.path.expanduser(a.out), "a") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+    return 0 if not bad else 1
 
 
 def _thermal():
@@ -523,6 +697,15 @@ def main():
     g.add_argument("--shape", choices=sorted(SHAPES), default="small")
     g.add_argument("--seed", type=int, default=0)
     g.add_argument("--out", default=None)
+    b = sub.add_parser("barrier-check")
+    b.add_argument("--shape", choices=sorted(SHAPES), default="anima")
+    b.add_argument("--B", type=int, default=1)
+    b.add_argument("--res", choices=["bf16", "fp32"], default="bf16")
+    b.add_argument("--cross", choices=["fused", "unfused"], default="fused")
+    b.add_argument("--seed", type=int, default=0)
+    b.add_argument("--variants", default="gen,gen_all,ref,plan,bar0,bar1,bar01",
+                   help="gen, gen_all, ref, plan(계획기 일정의 구간마다), bar<경계 번호들>(장벽을 뺀 변이, 예: bar0, bar01)")
+    b.add_argument("--out", default=None, help="결과 JSON 줄을 덧붙일 파일")
     a = p.parse_args()
     if a.cmd == "run":
         if not a.out:
@@ -532,6 +715,8 @@ def main():
         return cmd_compare(a)
     if a.cmd == "sim-gate":
         return cmd_sim_gate(a)
+    if a.cmd == "barrier-check":
+        return cmd_barrier_check(a)
     return cmd_time(a)
 
 

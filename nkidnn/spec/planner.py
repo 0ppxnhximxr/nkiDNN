@@ -18,7 +18,8 @@
    돌리고 이유를 기록한다(폴백). CPU로 넘기지 않는다. 그 블록은 구간 여럿으로 나뉜다.
 4. 한 커널로 컴파일되지 않는 것으로 알려진 구성(measured.KNOWN_SINGLE_KERNEL_FAILURES)은 블록을 생성기 호출 여럿으로
    나눈다(폴백, 이유 기록).
-5. 장벽: 기본은 나누는 축이 바뀌는 경계에만("split"). "all"이면 모든 단계 경계(block.py와 같다).
+5. 장벽: 기본은 분할이 바뀌거나 모르는 경계에만("split", block_gen.split_changes). "all"이면 모든 단계 경계(block.py와
+   같다). 컴파일 시점 코어 장벽 검사기(block_gen.barrier_check)가 최종 안전망이다(실행기가 처음 만드는 커널마다).
 
 Anima·MOSS 1024²에서 폴백(규칙 3, 4)이 생기면 실패다(판정 12). 호출 쪽이 schedule.fallbacks를 보고 판정한다.
 """
@@ -243,4 +244,4 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
 
 def required_barriers(plan):
     """계획에서 꼭 있어야 하는 장벽(나누는 축이 바뀌는 경계)."""
-    return split_changes([s.kernel for s in plan.stages])
+    return split_changes(plan.stages)

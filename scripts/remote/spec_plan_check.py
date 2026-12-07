@@ -4,6 +4,9 @@
             bf16 배치 2와 고르게 안 나뉘는 토큰 수는 알려진 실패 표로 나뉨(폴백 기록), fp32는 나뉘지 않음, 긴 context는
             크로스 세 커널(폴백 아님), 안 들어가는 shape는 assert가 아니라 컴파일러 경로와 이유, barriers="all",
             KernelDiT의 선택 규칙(cross_half_fits, 셀프 상수)과 같은지. MOSS 결합·텍스트 블록의 일정과 폴백 이유.
+            단계 분할 규칙(토큰 커널끼리 같은 식, 어텐션은 다름, gate형 FFN은 모름 -> 앞뒤 장벽), 모든 구간의 장벽이
+            분할이 바뀌는 경계를 덮는지, 허용 목록 밖의 계획 인자(layout, o_layout, out_dtype, ...) 거부, 인자 값 정규화.
+    계획기 일정의 컴파일 시점 코어 장벽 검사는 인스턴스에서 spec_block_check.py barrier-check --variants plan으로 한다.
     trace   MOSS 폭(D 3072, head 24)의 단계 커널을 추적해(compile to BIR, 실행 없음) SBUF assert가 없는지 본다:
             해상도 {1024², 1456², 2048²} x 텍스트 버킷 {128, 512, 4096}. 단계 인자는 계획기가 그 길이에 고른 것이다.
             attention2_fm은 head를 줄여(SBUF는 head 수와 무관) 빠른·일반 경로 둘 다. gate형 FFN 커널은 아직 없어 빠진다.
@@ -164,11 +167,86 @@ def cmd_rules(a):
             s = plan_block(probe, PlanInput(tokens=hw + b, batch=1), 41.6, None)
             ck(f"moss_width_{res_key}_b{b}:kernels_fit", s.single_kernel and not s.fallbacks,
                json.dumps(s.describe())[:200])
+    review_rules(ck)
     print(json.dumps({"checks": len(ck.items), "failed": ck.failed}))
     if a.out:
         with open(os.path.expanduser(a.out), "w") as f:
             json.dump({"checks": ck.items, "plans": out}, f, indent=1)
     return 0 if not ck.failed else 1
+
+
+def review_rules(ck):
+    """리뷰 권고: 장벽은 실제 분할로 정하고, 계획 인자는 허용 목록의 일정 인자만, 값은 정규화한다."""
+    import importlib
+    import inspect
+
+    from nkidnn.kernels.block_gen import TOKEN_KERNELS, TOKEN_SPLIT, check_plan, simple_plan, split_changes, stage_split
+    from nkidnn.kernels.split import core_token_ranges
+    from nkidnn.spec import BlockPlan, StagePlan
+    # 분할: 토큰 커널끼리는 같은 함수(split.core_token_range, 장벽 없음), 어텐션과는 다르다, 모르는 커널(gate형 FFN)은
+    # 앞뒤 모두 장벽
+    ck("split:token_kernels_share_function", all(stage_split(k) == TOKEN_SPLIT for k in TOKEN_KERNELS))
+    for T, n in ((4096, 2), (4160, 2), (8192, 2), (1100, 2), (65, 2), (4096, 1)):
+        ck(f"split:ranges_T{T}_n{n}", all(stage_split(k, (), T, n) == ("token", tuple(core_token_ranges(T, n)))
+                                          for k in TOKEN_KERNELS))
+    # 전제: 토큰 커널 소스가 실제로 core_token_range로 코어 경계를 정한다(파일에 그 호출이 있고 옛 식이 없다)
+    for mod in ("attn_proj", "cross_half", "ffn"):
+        src = inspect.getsource(importlib.import_module(f"nkidnn.kernels.{mod}"))
+        ck(f"split:{mod}_uses_core_token_range", "core_token_range(T, nl.num_programs(), nl.program_id(0))" in src)
+    ck("split:anima_fused_with_T", split_changes(["attn_front_fm", "attention2_fm", "attn_back_fm", "cross_half_fm",
+                                                  "ffn_half_fm"], 4160, 2) == (0, 1))
+    ck("split:attention_differs", stage_split("attention2_fm") not in (None, TOKEN_SPLIT))
+    ck("split:glu_unknown", stage_split("ffn_glu_fm") is None)
+    ck("split:anima_fused", split_changes(["attn_front_fm", "attention2_fm", "attn_back_fm", "cross_half_fm",
+                                           "ffn_half_fm"]) == (0, 1))
+    ck("split:glu_both_sides", split_changes(["attn_back_fm", "ffn_glu_fm", "attn_front_fm"]) == (0, 1))
+    ck("split:unfused_cross", split_changes(["attn_front_fm", "attention2_fm", "attn_back_fm", "attn_front_fm",
+                                             "attention2_fm", "attn_back_fm", "ffn_half_fm"]) == (0, 1, 3, 4))
+    # 계획기가 내는 모든 커널 구간의 장벽은 분할이 바뀌는 경계를 덮는다
+    cases = [(anima_block(r), PlanInput(tokens=L, batch=B, n_ctx=n), c)
+             for r in ("bf16", "fp32") for B, L, n in ((1, 4096, 512), (2, 4096, 512), (1, 4160, 512), (4, 4096, 640))
+             for c in (27.7, None)]
+    ok = True
+    for spec, inp, c in cases:
+        for seg in plan_block(spec, inp, c, 16.6).segments:
+            if seg.kind == "kernel" and not set(split_changes(seg.plan.stages)) <= set(seg.plan.barriers):
+                ok = False
+    ck("planner:barriers_cover_split_changes", ok, f"{len(cases)} cases")
+    # 계획 인자: 배치·dtype을 바꾸는 인자, 명세가 정하는 인자, 모르는 인자는 거부
+    spec = anima_block("bf16")
+    base = simple_plan(spec, score_max=27.7)
+    for stage, name, value in ((0, "layout", "global"), (2, "o_layout", "global"), (2, "out_dtype", "float32"),
+                               (0, "v_layout", "tm"), (1, "check", True), (4, "pin_plan", True), (4, "act", "silu"),
+                               (3, "head_dim", 64), (4, "nonexistent", 1)):
+        st = list(base.stages)
+        st[stage] = StagePlan(half=st[stage].half, kernel=st[stage].kernel, params=((name, value),))
+        bad = BlockPlan(stages=tuple(st), barriers=base.barriers, mask_tail=0)
+        try:
+            check_plan(spec, bad)
+            ck(f"params:reject_{st[stage].kernel}_{name}", False, "accepted")
+        except ValueError as e:
+            ck(f"params:reject_{st[stage].kernel}_{name}", True, str(e)[:120])
+    # 허용 목록의 이름은 모두 그 커널의 키워드 인자다(오타·없어진 인자를 잡는다)
+    import inspect
+
+    from nkidnn.kernels.attention2 import attention2_fm
+    from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+    from nkidnn.kernels.block_gen import ALLOWED_PARAMS, RESERVED_PARAMS
+    from nkidnn.kernels.cross_half import cross_half_fm
+    from nkidnn.kernels.ffn import ffn_half_fm
+    kernels = {"attn_front_fm": attn_front_fm, "attention2_fm": attention2_fm, "attn_back_fm": attn_back_fm,
+               "cross_half_fm": cross_half_fm, "ffn_half_fm": ffn_half_fm}
+    for name, kern in kernels.items():
+        sig = set(inspect.signature(getattr(kern, "func", kern)).parameters)
+        unknown = [p for p in ALLOWED_PARAMS[name] if p not in sig]
+        ck(f"params:allowed_are_kwargs_{name}", not unknown and not set(ALLOWED_PARAMS[name]) & set(RESERVED_PARAMS),
+           f"unknown {unknown}")
+    # 값 정규화: 28, 28.0, numpy float는 같은 계획(같은 repr = 같은 캐시 키)
+    plans = {repr(simple_plan(spec, score_max=v)) for v in (28, 28.0, np.float64(28.0), np.float32(28.0))}
+    ck("params:score_max_normalized", len(plans) == 1, f"{len(plans)} distinct reprs")
+    p1 = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 28, 16)
+    p2 = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), np.float64(28.0), 16.0)
+    ck("planner:constant_normalized", repr(p1.segments) == repr(p2.segments))
 
 
 def cmd_trace(a):
