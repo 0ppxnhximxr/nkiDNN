@@ -33,13 +33,8 @@ from nkidnn.spec.variants import one_field_variants  # noqa: E402
 
 
 def load_anima():
-    """nkidnn/models/specs/anima.py를 파일 경로로 읽는다. nkidnn.models 패키지는 import할 때 torch를
-    불러오므로(cosmos_predict2) torch 없는 환경에서는 패키지 경로로 import할 수 없다."""
-    path = os.path.join(ROOT, "nkidnn", "models", "specs", "anima.py")
-    s = importlib.util.spec_from_file_location("_spec_selftest_anima", path)
-    m = importlib.util.module_from_spec(s)
-    s.loader.exec_module(m)
-    return m
+    """nkidnn.models.specs.anima. nkidnn.models 패키지가 torch를 지연 import하므로 torch 없이 불러온다."""
+    return importlib.import_module("nkidnn.models.specs.anima")
 
 
 # MOSS-Image(스펙 6.1 예시). 정본은 MOSS 배선 파일(nkidnn/models/specs/moss_image.py) 몫이다.
@@ -146,6 +141,8 @@ def main():
     ck("anima_from_config", am.block_spec_from_config(_Cfg()) == am.ANIMA_BLOCK)
     ck("anima_fp32_differs", am.anima_block("fp32") != am.ANIMA_BLOCK and am.anima_block("fp32").residual == "fp32")
     ck("anima_num_blocks", am.ANIMA_NUM_BLOCKS == 28)
+    # nkidnn.models.specs를 import해도 torch를 불러오지 않는다(nkidnn/models/__init__.py의 지연 import)
+    ck("specs_import_without_torch", "torch" not in sys.modules, "torch was imported by nkidnn.models.specs")
     for n, b in bases.items():
         ck(f"{n}_is_blockspec", type(b) is BlockSpec)
 

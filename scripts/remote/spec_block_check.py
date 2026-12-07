@@ -1,0 +1,539 @@
+"""L-T2 검증: 생성기 block_gen_fm(블록 명세)을 지금의 블록 커널과 바이트 단위로 대조한다.
+
+변형(--variant). 모두 같은 seed의 같은 입력을 쓴다:
+  ref       dit_block_fused_fm(attn="a2")(nkidnn/kernels/block.py). 회귀 기준. 장벽이 모든 단계 경계에 있다
+  gen       block_gen_fm(spec, simple_plan(barriers="split")): 나누는 축이 바뀌는 경계에만 장벽
+  gen_all   block_gen_fm(spec, simple_plan(barriers="all")): block.py와 같은 자리에 장벽
+  seq       같은 절반 커널을 하나씩 따로 부른다(커널 사이에서 실행이 끝나므로 장벽이 필요 없다)
+  --cross unfused면 크로스 절반을 attn_front_fm(q만) -> attention2_fm -> attn_back_fm으로 한다(ref 없음)
+
+명령:
+  sim-gate [--shape small]: 시뮬레이터 게이트(LNC는 환경 변수). 배치 1·2 x 잔차 bf16·fp32 x 크로스 융합·비융합에서
+           gen·gen_all·seq(·LNC 2면 ref)를 바이트 대조하고, 맞지 않는 명세·계획이 추적 단계에서 멈추는지 본다
+  run      --mode sim|chip|eager --variant ... --shape small|anima|anima_odd --B 1|2 --res bf16|fp32 --out <npz> [--art <폴더>]
+           출력 바이트를 npz로 저장하고 sha256을 찍는다. chip은 nki.execute(NKI_ARTIFACTS_DIR=<폴더>, kernel.neff가 남는다)
+  compare  <a.npz> <b.npz> [--expect-differ]: 바이트가 같으면(또는 --expect-differ면 다르면) 종료 코드 0
+  time     --neff-root <폴더> [--configs 1:bf16,...] [--variants ref,gen]: <폴더>/<변형>_b<B>_<res>/kernel.neff를 같은
+           입력으로 번갈아 잰다(nrtpy device). 성능 확정은 corerun.sh --perf 한 번 안에서
+
+시뮬레이터는 코어 사이의 경쟁을 흉내 내지 않는다(장벽을 뺀 변형도 시뮬레이터에서는 같은 바이트가 나왔다). 장벽 변이는
+칩에서만 걸러진다. 장벽 하나를 뺀 경쟁은 토큰이 두 코어에 고르게 나뉘는 --shape anima(L=4096)에서는 드러나지 않았고,
+--shape anima_odd(L=4160, 코어 0이 64토큰 더)에서 드러났다. 변이는 nkidnn/kernels/block_gen.py에 패치를 적용한 사본을
+NKIDNN_SRC로 주고 돌린다. --mode eager는 neuron 텐서로 직접 부른다(실행기 경로).
+
+--halves(예: sa / ca,ff / sa,ca)는 gen을 절반 부분집합으로 만든다(컴파일 실패의 원인 찾기용). --attn fm은 ref의 셀프
+어텐션을 attention_fm으로 한다.
+
+WSL 시뮬레이터(LNC 1, 2):
+  wsl.exe -d Ubuntu -- bash -lc "cd /mnt/d/Claude_Project/nkiDNN-wt/link && OMP_NUM_THREADS=1 NEURON_LOGICAL_NC_CONFIG=2 \\
+    NKIDNN_SRC=. bash scripts/sim.sh scripts/remote/spec_block_check.py sim-gate"
+인스턴스(논리 코어 2, 잠금 래퍼):
+  NKIDNN_SRC=~/nkidnn/link/src bash ~/nkidnn/remote/corerun.sh 2 bash ~/nkidnn/remote/run.sh \\
+    ~/nkidnn/link/remote/spec_block_check.py run --mode chip --variant gen --shape anima --B 1 --res bf16 \\
+    --out ~/nkidnn/out/link/l_t2/chip/gen_b1_bf16.npz --art ~/nkidnn/out/link/l_t2/neff/gen_b1_bf16
+"""
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+SRC = os.path.abspath(os.path.expanduser(os.environ.get("NKIDNN_SRC", "~/nkidnn/src")))
+sys.path.insert(0, SRC)
+
+import nki  # noqa: E402
+
+from nkidnn.bench.drivers._common import kernel_residual, mods, residual, s1p, unit_rows, weight  # noqa: E402
+from nkidnn.bench.refs import bf, bf_vals, r16  # noqa: E402
+from nkidnn.kernels.attention import qk_norm_score_bound  # noqa: E402
+from nkidnn.kernels.attn_proj import (attn_rope_table_fm, attn_tile_qk_weight, attn_tile_v_weight_tm,  # noqa: E402
+                                      attn_tile_weight)
+from nkidnn.kernels.cross_half import cross_score_bias, cross_tile_weight  # noqa: E402
+from nkidnn.kernels.ffn import ffn_tile_weight  # noqa: E402
+from nkidnn.models.specs.anima import anima_block  # noqa: E402
+from nkidnn.spec import AttnHalf, BlockSpec, FfnHalf  # noqa: E402
+
+SHAPES = {   # D, F(=heads*dh), dh, H(FFN 은닉), L(샘플당 토큰), N(크로스 context)
+    "small": (256, 256, 128, 1024, 512, 512),
+    "anima": (2048, 2048, 128, 8192, 4096, 512),
+    # 토큰 수가 LNC 코어 사이에 고르게 나뉘지 않는 꼴(코어 0이 64토큰 더 맡는다): 장벽을 뺀 변형의 경쟁이 드러나게
+    "anima_odd": (2048, 2048, 128, 8192, 4160, 512),
+}
+LN2 = math.log(2.0)
+EPS = 1e-6
+
+
+ROLES = ("sa", "ca", "ff")      # 기준 블록의 절반 역할: 셀프, 크로스, FFN
+
+
+def make_spec(shape, res, cross="fused", roles=ROLES):
+    """roles로 절반을 골라(순서대로) 부분 블록 명세를 만든다(원인 찾기용. 기본은 블록 전체)."""
+    full = _full_spec(shape, res, cross)
+    return full if tuple(roles) == ROLES else dataclasses.replace(
+        full, halves=tuple(full.halves[ROLES.index(r)] for r in roles))
+
+
+def _full_spec(shape, res, cross):
+    D, F, dh, H, L, N = SHAPES[shape]
+    if shape.startswith("anima") and cross == "fused":
+        return anima_block(res)
+    common = dict(heads=F // dh, kv_heads=F // dh, head_dim=dh, norm="layer", norm_eps=EPS, qk_norm="rms",
+                  qk_norm_eps=EPS, qkv_bias=False, out_bias=False, key_mask=False, softmax_scale=None)
+    return BlockSpec(dim=D, residual=res, halves=(
+        AttnHalf(kind="self", rope="split_half", fused=False, **common),
+        AttnHalf(kind="cross", rope="none", fused=(cross == "fused"), **common),
+        FfnHalf(norm="layer", norm_eps=EPS, hidden=H, kind="plain", act="gelu", act_params=(), bias=False),
+    ))
+
+
+def self_score_max(qn, kn, dh, window=59.0, step=8 * LN2):
+    """실행기(kernelized.block_score_max)와 같은 규칙: 상한을 8 ln2 간격으로 올리고 창을 넘으면 일반 경로(None)."""
+    b = qk_norm_score_bound(qn, kn, dh, rope_split_half=True)
+    c = math.ceil(b / step) * step
+    return float(c) if c <= window else None
+
+
+def make_inputs(shape, B, res, seed=0):
+    """블록 하나의 입력(넘파이). 모든 변형이 같은 값을 받는다."""
+    D, F, dh, H, L, N = SHAPES[shape]
+    rng = np.random.default_rng(seed)
+    x = kernel_residual(residual(rng, B, L, D, "big", res), res)
+    t = {}
+    for p in ("sa", "ca", "ff"):
+        scale, shift, gate = mods(rng, B, D)
+        t[p] = {"s1p": s1p(scale), "shift": shift, "gate": gate}
+    wq, wk, wv = (weight(rng, F, D) for _ in range(3))
+    wo = weight(rng, D, F)
+    qn = bf_vals(1.0 + 0.2 * rng.standard_normal(dh))
+    kn = bf_vals(1.0 + 0.2 * rng.standard_normal(dh))
+    ang = rng.uniform(-math.pi, math.pi, size=(L, dh // 2))
+    rope = attn_rope_table_fm(np.stack([np.cos(ang), np.sin(ang)]).astype(np.float32))
+    t["sa"].update(wq=attn_tile_qk_weight(bf(wq), dh), wk=attn_tile_qk_weight(bf(wk), dh),
+                   wv=attn_tile_v_weight_tm(bf(wv)), qn=qn, kn=kn, wo=attn_tile_weight(bf(wo)))
+    c_self = self_score_max(qn, kn, dh)
+    # 크로스: q 가중치, q 정규화, 출력 가중치. 프롬프트 K/V(정규화한 k, v)
+    cq, co = weight(rng, F, D), weight(rng, D, F)
+    cqn = bf_vals(1.0 + 0.2 * rng.standard_normal(dh))
+    Hh = F // dh
+    k = r16(unit_rows(rng, (B, Hh, N, dh), 1.0))
+    v = r16(rng.standard_normal((B, Hh, N, dh)))
+    c_cross = (1.0 / math.sqrt(dh)) * dh * float(np.abs(cqn).max()) * (1 + 2.0 ** -8) ** 2
+    t["ca"].update(wq_fused=cross_tile_weight(bf(cq)), wq_paired=attn_tile_qk_weight(bf(cq), dh), qn=cqn,
+                   wo=attn_tile_weight(bf(co)),
+                   kT=bf(np.ascontiguousarray(k.transpose(0, 1, 3, 2).reshape(B * F, N))),
+                   v=bf(np.ascontiguousarray(v.transpose(2, 0, 1, 3).reshape(N, B * F))),
+                   cb=cross_score_bias(c_cross))
+    w1, w2 = weight(rng, H, D), weight(rng, D, H)
+    t["ff"].update(w1=ffn_tile_weight(bf(w1)), w2=ffn_tile_weight(bf(w2)))
+    return {"x": x, "rope": rope, "t": t, "c_self": c_self, "c_cross": c_cross, "B": B}
+
+
+# ---------------------------------------------------------------- 변형별 호출
+
+def ref_args(inp, spec, attn="a2"):
+    """dit_block_fused_fm의 인자: 실행기(KernelDiT._blocks, chain="block", fused)가 부르는 꼴 그대로."""
+    sa, ca, ff = inp["t"]["sa"], inp["t"]["ca"], inp["t"]["ff"]
+    hs = spec.halves[0]
+    args = {"x_T": inp["x"], "sa_s1p": sa["s1p"], "sa_shift": sa["shift"], "sa_gate": sa["gate"],
+            "sa_wq": sa["wq"], "sa_wk": sa["wk"], "sa_wv": sa["wv"], "sa_qn": sa["qn"], "sa_kn": sa["kn"],
+            "rope_T": inp["rope"], "sa_wo": sa["wo"],
+            "ca_s1p": ca["s1p"], "ca_shift": ca["shift"], "ca_gate": ca["gate"], "ca_wq": ca["wq_fused"],
+            "ca_qn": ca["qn"], "ca_wo": ca["wo"], "k_T": ca["kT"], "v": ca["v"], "ca_bias": ca["cb"],
+            "ff_s1p": ff["s1p"], "ff_shift": ff["shift"], "ff_gate": ff["gate"], "ff_w1": ff["w1"], "ff_w2": ff["w2"]}
+    kw = {"heads": inp["B"] * hs.heads, "head_dim": hs.head_dim, "self_score_max": inp["c_self"], "eps": EPS,
+          "attn": attn}
+    return args, kw
+
+
+def gen_args(inp, spec, roles=ROLES):
+    sa, ca, ff = inp["t"]["sa"], inp["t"]["ca"], inp["t"]["ff"]
+    a = {"x_T": inp["x"]}
+    for j, r in enumerate(roles):
+        if r == "sa":
+            a["rope_T"] = inp["rope"]
+            for n in ("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo"):
+                a[f"h{j}_{n}"] = sa[n]
+        elif r == "ca":
+            fused = spec.halves[j].fused
+            for n in ("s1p", "shift", "gate", "qn", "wo", "kT", "v"):
+                a[f"h{j}_{n}"] = ca[n]
+            a[f"h{j}_wq"] = ca["wq_fused"] if fused else ca["wq_paired"]
+            if fused:
+                a[f"h{j}_cb"] = ca["cb"]
+        else:
+            for n in ("s1p", "shift", "gate", "w1", "w2"):
+                a[f"h{j}_{n}"] = ff[n]
+    return a
+
+
+def plan_for(spec, inp, barriers, roles=ROLES):
+    from nkidnn.kernels.block_gen import simple_plan
+    c = {j: (inp["c_self"] if r == "sa" else inp["c_cross"]) for j, r in enumerate(roles) if r in ("sa", "ca")}
+    return simple_plan(spec, score_max=c, barriers=barriers)
+
+
+def _to_neuron(a):
+    import ml_dtypes
+    import torch
+    if isinstance(a, np.ndarray):
+        if a.dtype == ml_dtypes.bfloat16:
+            t = torch.from_numpy(np.ascontiguousarray(a).view(np.int16)).view(torch.bfloat16)
+        else:
+            t = torch.from_numpy(np.ascontiguousarray(a))
+        return t.to("neuron")
+    return a
+
+
+def _from_torch(y):
+    import ml_dtypes
+    import torch
+    torch.neuron.synchronize()
+    y = y.cpu()
+    if y.dtype == torch.bfloat16:
+        return y.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+    return y.numpy()
+
+
+def call(kernel, mode, args, kw):
+    if mode == "sim":
+        return nki.simulate(kernel)(**args, **kw)
+    if mode == "eager":       # TorchNeuron eager(실행기가 블록 커널을 부르는 경로)
+        import torch_neuronx  # noqa: F401
+        return _from_torch(kernel(**{k: _to_neuron(v) for k, v in args.items()}, **kw))
+    return nki.execute(kernel, **args, **kw)
+
+
+def run_seq(inp, spec, mode):
+    """절반 커널을 하나씩 따로 부른다(같은 인자)."""
+    from nkidnn.kernels.attention2 import attention2_fm
+    from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+    from nkidnn.kernels.cross_half import cross_half_fm
+    from nkidnn.kernels.ffn import ffn_half_fm
+    sa, ca, ff = inp["t"]["sa"], inp["t"]["ca"], inp["t"]["ff"]
+    hs, hc, hf = spec.halves
+    heads = inp["B"] * hs.heads
+    x = inp["x"]
+    q, k, v = call(attn_front_fm, mode, dict(x_T=x, scale1p=sa["s1p"], shift=sa["shift"], wq_t=sa["wq"], wk_t=sa["wk"],
+                                             wv_t=sa["wv"], q_norm_w=sa["qn"], k_norm_w=sa["kn"], rope_T=inp["rope"]),
+                   dict(head_dim=hs.head_dim, eps=hs.norm_eps, norm_eps=hs.qk_norm_eps, x_norm=hs.norm))
+    o = call(attention2_fm, mode, dict(q_T=q, k_T=k, v=v), dict(heads=heads, score_max=inp["c_self"]))
+    x = call(attn_back_fm, mode, dict(x_T=x, o_T=o, gate=sa["gate"], wo_t=sa["wo"]), {})
+    if hc.fused:
+        x = call(cross_half_fm, mode, dict(x_T=x, scale1p=ca["s1p"], shift=ca["shift"], gate=ca["gate"],
+                                           wq_t=ca["wq_fused"], q_norm_w=ca["qn"], wo_t=ca["wo"], k_T=ca["kT"],
+                                           v=ca["v"], score_bias=ca["cb"]),
+                 dict(head_dim=hc.head_dim, eps=hc.norm_eps, norm_eps=hc.qk_norm_eps, x_norm=hc.norm))
+    else:
+        q2 = call(attn_front_fm, mode, dict(x_T=x, scale1p=ca["s1p"], shift=ca["shift"], wq_t=ca["wq_paired"],
+                                            q_norm_w=ca["qn"]),
+                  dict(head_dim=hc.head_dim, eps=hc.norm_eps, norm_eps=hc.qk_norm_eps, x_norm=hc.norm))
+        q2 = q2[0] if isinstance(q2, (tuple, list)) else q2
+        o2 = call(attention2_fm, mode, dict(q_T=q2, k_T=ca["kT"], v=ca["v"]),
+                  dict(heads=heads, score_max=inp["c_cross"]))
+        x = call(attn_back_fm, mode, dict(x_T=x, o_T=o2, gate=ca["gate"], wo_t=ca["wo"]), {})
+    return call(ffn_half_fm, mode, dict(x_T=x, scale1p=ff["s1p"], shift=ff["shift"], gate=ff["gate"],
+                                        w1_t=ff["w1"], w2_t=ff["w2"]),
+                dict(act=hf.act, eps=hf.norm_eps, x_norm=hf.norm))
+
+
+def build(args_ns):
+    inp = make_inputs(args_ns.shape, args_ns.B, args_ns.res, args_ns.seed)
+    spec = make_spec(args_ns.shape, args_ns.res, args_ns.cross, _roles(args_ns))
+    return inp, spec
+
+
+def _roles(args_ns):
+    return tuple(getattr(args_ns, "halves", ",".join(ROLES)).split(","))
+
+
+def variant_call(variant, inp, spec, roles=ROLES, attn="a2"):
+    """(커널, 인자 dict, 키워드 dict, 계획). ref는 생성기가 없는 소스(예: 생성기 이전 main)에서도 돈다."""
+    if variant == "ref":
+        from nkidnn.kernels.block import dit_block_fused_fm
+        assert tuple(roles) == ROLES and spec.halves[1].fused, "ref (dit_block_fused_fm) is the full fused-cross block"
+        a, kw = ref_args(inp, spec, attn)
+        return dit_block_fused_fm, a, kw, None
+    if variant in ("gen", "gen_all"):
+        from nkidnn.kernels.block_gen import block_gen_fm
+        plan = plan_for(spec, inp, "split" if variant == "gen" else "all", roles)
+        return block_gen_fm, gen_args(inp, spec, roles), {"spec": spec, "plan": plan}, plan
+    raise ValueError(variant)
+
+
+def out_bytes(y):
+    y = np.asarray(y)
+    raw = y.view(np.uint16) if y.dtype.itemsize == 2 else y
+    return y, raw
+
+
+def cmd_run(a):
+    inp, spec = build(a)
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
+    if a.art:
+        os.makedirs(os.path.expanduser(a.art), exist_ok=True)
+        os.environ["NKI_ARTIFACTS_DIR"] = os.path.abspath(os.path.expanduser(a.art))
+    t0 = time.perf_counter()
+    plan = None
+    if a.variant == "seq" and (a.mode == "eager" or _roles(a) != ROLES):
+        raise SystemExit("seq is for --mode sim|chip and the full block")
+    if a.variant == "seq":
+        y = run_seq(inp, spec, a.mode)
+    else:
+        kern, args, kw, plan = variant_call(a.variant, inp, spec, _roles(a), a.attn)
+        y = call(kern, a.mode, args, kw)
+    wall = time.perf_counter() - t0
+    y, raw = out_bytes(y)
+    meta = {"variant": a.variant, "mode": a.mode, "shape": a.shape, "B": a.B, "res": a.res, "cross": a.cross,
+            "halves": a.halves, "attn": a.attn,
+            "seed": a.seed, "lnc": lnc, "dtype": str(y.dtype), "out_shape": list(y.shape),
+            "sha256": hashlib.sha256(np.ascontiguousarray(raw).tobytes()).hexdigest(),
+            "finite": bool(np.isfinite(y.astype(np.float32)).all()), "wall_s": round(wall, 2),
+            "c_self": inp["c_self"], "c_cross": inp["c_cross"], "spec_key": spec.key()[:16],
+            "plan": repr(plan) if plan is not None else None, "src": SRC}
+    out = os.path.expanduser(a.out)
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    np.savez(out, raw=raw, meta=json.dumps(meta))
+    print(json.dumps(meta))
+    return 0 if meta["finite"] else 1
+
+
+def load_out(path):
+    d = np.load(os.path.expanduser(path))
+    meta = json.loads(str(d["meta"]))
+    raw = d["raw"]
+    if meta["dtype"] == "bfloat16":
+        import ml_dtypes
+        val = raw.view(ml_dtypes.bfloat16).astype(np.float64)
+    else:
+        val = raw.astype(np.float64)
+    return raw, val, meta
+
+
+def cmd_compare(a):
+    ra, va, ma = load_out(a.a)
+    rb, vb, mb = load_out(a.b)
+    same_dtype = ma["dtype"] == mb["dtype"] and ra.shape == rb.shape
+    same = same_dtype and ra.tobytes() == rb.tobytes()
+    res = {"a": ma["variant"], "b": mb["variant"], "a_sha": ma["sha256"][:16], "b_sha": mb["sha256"][:16],
+           "same_dtype_shape": same_dtype, "bytes_equal": same}
+    if same_dtype:
+        diff = np.abs(va - vb)
+        res.update(n_diff=int((ra != rb).sum()), frac_diff=float((ra != rb).mean()), max_abs=float(diff.max()),
+                   rel_l2=float(np.linalg.norm(va - vb) / max(np.linalg.norm(vb), 1e-30)))
+    print(json.dumps(res))
+    ok = (not same) if a.expect_differ else same
+    return 0 if ok else 1
+
+
+def _time_config(a, B, res, variants):
+    """한 구성(B, res)에서 변형들의 NEFF를 같은 입력으로 번갈아 잰다(nrtpy device)."""
+    from nrtpy import NrtpyModel, NrtpyTensor
+    ns = argparse.Namespace(shape=a.shape, B=B, res=res, cross="fused", seed=a.seed)
+    inp, spec = build(ns)
+    models = {}
+    for v in variants:
+        path = os.path.join(os.path.expanduser(a.neff_root), f"{v}_b{B}_{res}", "kernel.neff")
+        _, args, _, _ = variant_call(v, inp, spec)
+        m = NrtpyModel.load_from_neff(path)
+        feed = {}
+        for tname in m.input_tensors_info:
+            if tname not in args:
+                raise KeyError(f"{v}: NEFF input {tname!r} not in kernel args {sorted(args)}")
+            feed[tname] = NrtpyTensor.from_numpy(np.ascontiguousarray(args[tname]), name=tname)
+        models[v] = (m, feed, path)
+    res_ = {k: [] for k in models}
+    for _ in range(a.rounds):
+        for v, (m, feed, _p) in models.items():
+            st = m.benchmark(inputs=feed, warmup_iter=a.warmup, benchmark_iter=a.iters, mode="device")
+            res_[v].append({"mean_ms": round(st.mean_ms, 4), "min_ms": round(st.min_ms, 4)})
+    out = {}
+    for v, rs in res_.items():
+        means = sorted(x["mean_ms"] for x in rs)
+        out[v] = {"median_of_means_ms": means[len(means) // 2], "min_ms": min(x["min_ms"] for x in rs),
+                  "rounds": rs, "neff": models[v][2]}
+    if len(variants) == 2:
+        a0, b0 = out[variants[0]]["median_of_means_ms"], out[variants[1]]["median_of_means_ms"]
+        out[f"diff_pct_{variants[1]}_vs_{variants[0]}"] = round(100 * (b0 - a0) / a0, 3)
+    out["thermal_after"] = _thermal()
+    return out
+
+
+def cmd_time(a):
+    """구성마다 변형 NEFF(<neff_root>/<변형>_b<B>_<res>/kernel.neff)를 번갈아 잰다. 한 프로세스(--perf 한 번)에 모은다."""
+    summ = {"condition": {"shape": a.shape, "rounds": a.rounds, "iters": a.iters, "warmup": a.warmup,
+                          "cores": os.environ.get("NEURON_RT_VISIBLE_CORES"), "thermal_before": _thermal()}}
+    variants = a.variants.split(",")
+    for cfg in a.configs.split(","):
+        B, res = cfg.split(":")
+        key = f"b{B}_{res}"
+        summ[key] = _time_config(a, int(B), res, variants)
+        print(json.dumps({key: {v: summ[key][v]["median_of_means_ms"] for v in variants}}), flush=True)
+    print(json.dumps(summ, indent=1))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(summ, f, indent=1)
+    return 0
+
+
+def _sim_out(kern, args, kw):
+    y = np.asarray(nki.simulate(kern)(**args, **kw))
+    return y
+
+
+def cmd_sim_gate(a):
+    """시뮬레이터 게이트(한 프로세스, LNC는 환경 변수 그대로). 바이트 대조와 거부 시험. 종료 코드 0이면 통과."""
+    from nkidnn.kernels.block_gen import block_gen_fm, simple_plan
+    from nkidnn.spec import BlockPlan, StagePlan
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
+    checks, fails = [], []
+
+    def rec(name, ok, detail=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            fails.append(name)
+        print(("PASS " if ok else "FAIL ") + name + (f"  {detail}" if detail else ""), flush=True)
+
+    def bytes_eq(y1, y2):
+        return y1.dtype == y2.dtype and y1.shape == y2.shape and y1.tobytes() == y2.tobytes()
+
+    cases = [(B, res, cross) for cross in ("fused", "unfused") for B in (1, 2) for res in ("bf16", "fp32")]
+    for B, res, cross in cases:
+        ns = argparse.Namespace(shape=a.shape, B=B, res=res, cross=cross, seed=a.seed)
+        inp, spec = build(ns)
+        tag = f"lnc{lnc}_B{B}_{res}_{cross}"
+        t0 = time.perf_counter()
+        ys = {}
+        ys["seq"] = np.asarray(run_seq(inp, spec, "sim"))
+        for v in ("gen", "gen_all") + (("ref",) if cross == "fused" and lnc > 1 else ()):
+            k, args, kw, _ = variant_call(v, inp, spec)
+            ys[v] = _sim_out(k, args, kw)
+        for v, y in ys.items():
+            rec(f"{tag}:{v}_finite", np.isfinite(y.astype(np.float32)).all())
+        base = "ref" if "ref" in ys else "seq"
+        for v in ys:
+            if v != base:
+                rec(f"{tag}:{v}=={base}", bytes_eq(ys[v], ys[base]),
+                    f"sha {hashlib.sha256(ys[v].tobytes()).hexdigest()[:12]} vs "
+                    f"{hashlib.sha256(ys[base].tobytes()).hexdigest()[:12]}")
+        rec(f"{tag}:dtype", str(ys[base].dtype) == ("float32" if res == "fp32" else "bfloat16"), str(ys[base].dtype))
+        print(f"  {tag}: {time.perf_counter() - t0:.1f} s", flush=True)
+
+    # LNC 1에서 기준 커널(장벽을 늘 낸다)은 돌지 않는다. 생성기는 장벽을 내지 않아 돈다(위)
+    ns = argparse.Namespace(shape=a.shape, B=1, res="bf16", cross="fused", seed=a.seed)
+    inp, spec = build(ns)
+    if lnc == 1:
+        k, args, kw, _ = variant_call("ref", inp, spec)
+        try:
+            _sim_out(k, args, kw)
+            rec("lnc1:ref_raises", False, "dit_block_fused_fm ran at LNC 1")
+        except Exception as e:  # noqa: BLE001
+            rec("lnc1:ref_raises", True, f"{type(e).__name__}: {str(e)[:120]}")
+
+    # 거부 시험: 명세·계획이 맞지 않으면 추적 단계에서 멈춘다
+    k, args, kw, plan = variant_call("gen", inp, spec)
+
+    def expect(name, exc, **over):
+        kw2 = dict(kw, **{kk: vv for kk, vv in over.items() if kk in ("spec", "plan")})
+        args2 = dict(args, **{kk: vv for kk, vv in over.items() if kk not in ("spec", "plan")})
+        try:
+            _sim_out(k, args2, kw2)
+            rec(f"reject:{name}", False, "no exception")
+        except exc as e:
+            rec(f"reject:{name}", True, f"{type(e).__name__}: {str(e)[:140]}")
+        except Exception as e:  # noqa: BLE001
+            rec(f"reject:{name}", False, f"unexpected {type(e).__name__}: {str(e)[:200]}")
+
+    expect("residual_mismatch", AssertionError, spec=dataclasses.replace(spec, residual="fp32"))
+    expect("missing_split_barrier", ValueError,
+           plan=BlockPlan(stages=plan.stages, barriers=tuple(b for b in plan.barriers if b != 0), mask_tail=0))
+    expect("stage_order", ValueError,
+           plan=BlockPlan(stages=(plan.stages[1], plan.stages[0]) + plan.stages[2:], barriers=plan.barriers,
+                          mask_tail=0))
+    expect("reserved_param", ValueError,
+           plan=BlockPlan(stages=(StagePlan(half=0, kernel="attn_front_fm", params=(("eps", 1e-5),)),)
+                          + plan.stages[1:], barriers=plan.barriers, mask_tail=0))
+    glu = dataclasses.replace(spec, halves=spec.halves[:2] + (dataclasses.replace(
+        spec.halves[2], kind="glu", act="silu"),))
+    expect("glu_not_yet", NotImplementedError, spec=glu, plan=simple_plan(glu, score_max=inp["c_self"]))
+    masked = dataclasses.replace(spec, halves=(dataclasses.replace(spec.halves[0], key_mask=True),) + spec.halves[1:])
+    expect("key_mask_not_yet", NotImplementedError, spec=masked, plan=plan)
+    expect("x_dim_mismatch", AssertionError, spec=dataclasses.replace(spec, dim=spec.dim + 128))
+    expect("missing_slot", ValueError, h2_w2=None)
+    expect("extra_slot", ValueError, h0_cb=args["h1_cb"])
+    expect("missing_rope", ValueError, rope_T=None)
+
+    summary = {"lnc": lnc, "shape": a.shape, "checks": len(checks), "passed": len(checks) - len(fails),
+               "failed": fails}
+    print(json.dumps(summary))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump({"summary": summary, "checks": checks}, f, indent=1)
+    return 0 if not fails else 1
+
+
+def _thermal():
+    base = "/sys/devices/virtual/neuron_device/neuron0"
+    out = {}
+    for rel in ("stats/hardware/temperature", "stats/hardware/power/utilization"):
+        try:
+            with open(os.path.join(base, rel)) as f:
+                out[rel.split("/")[-1]] = f.read().strip()
+        except OSError:
+            pass
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--shape", choices=sorted(SHAPES), default="small")
+    r.add_argument("--B", type=int, default=1)
+    r.add_argument("--res", choices=["bf16", "fp32"], default="bf16")
+    r.add_argument("--cross", choices=["fused", "unfused"], default="fused")
+    r.add_argument("--seed", type=int, default=0)
+    r.add_argument("--out", default=None)
+    r.add_argument("--mode", choices=["sim", "chip", "eager"], required=True,
+                   help="chip: nki.execute(NEFF가 --art에 남는다). eager: neuron 텐서로 직접 호출(실행기 경로)")
+    r.add_argument("--variant", choices=["ref", "gen", "gen_all", "seq"], required=True)
+    r.add_argument("--art", default=None)
+    r.add_argument("--halves", default=",".join(ROLES), help="gen의 절반 부분집합(예: sa / ca,ff). 원인 찾기용")
+    r.add_argument("--attn", default="a2", choices=["a2", "fm"], help="ref의 셀프 어텐션 커널")
+    t = sub.add_parser("time")
+    t.add_argument("--shape", choices=sorted(SHAPES), default="anima")
+    t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--out", default=None)
+    t.add_argument("--neff-root", required=True, help="<변형>_b<B>_<res>/kernel.neff가 있는 폴더")
+    t.add_argument("--configs", default="1:bf16,1:fp32,2:bf16,2:fp32")
+    t.add_argument("--variants", default="ref,gen")
+    t.add_argument("--rounds", type=int, default=5)
+    t.add_argument("--iters", type=int, default=20)
+    t.add_argument("--warmup", type=int, default=5)
+    c = sub.add_parser("compare")
+    c.add_argument("a")
+    c.add_argument("b")
+    c.add_argument("--expect-differ", action="store_true")
+    g = sub.add_parser("sim-gate")
+    g.add_argument("--shape", choices=sorted(SHAPES), default="small")
+    g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--out", default=None)
+    a = p.parse_args()
+    if a.cmd == "run":
+        if not a.out:
+            p.error("run needs --out")
+        return cmd_run(a)
+    if a.cmd == "compare":
+        return cmd_compare(a)
+    if a.cmd == "sim-gate":
+        return cmd_sim_gate(a)
+    return cmd_time(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
