@@ -101,11 +101,9 @@ case "$cmd" in
         read -r ami subnet sg key itype vol dev <<< "$($AWS ec2 describe-instances \
             --filters "Name=tag:Name,Values=$BASE_NAME" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
             --query "Reservations[0].Instances[0].[ImageId,SubnetId,SecurityGroups[0].GroupId,KeyName,InstanceType,BlockDeviceMappings[0].Ebs.VolumeId,BlockDeviceMappings[0].DeviceName]" \
-            --output text | tr -d '
-')"
+            --output text | tr -d '\r')"
         read -r vsize vtype <<< "$($AWS ec2 describe-volumes --volume-ids "$vol" \
-            --query "Volumes[0].[Size,VolumeType]" --output text | tr -d '
-')"
+            --query "Volumes[0].[Size,VolumeType]" --output text | tr -d '\r')"
         $AWS ec2 run-instances --image-id "$ami" --instance-type "$itype" --key-name "$key" \
             --subnet-id "$subnet" --security-group-ids "$sg" \
             --block-device-mappings "[{\"DeviceName\":\"$dev\",\"Ebs\":{\"VolumeSize\":$vsize,\"VolumeType\":\"$vtype\",\"DeleteOnTermination\":true}}]" \
