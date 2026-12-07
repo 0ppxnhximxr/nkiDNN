@@ -98,9 +98,20 @@ case "$cmd" in
         # persistent, 중단 동작 stop이다(중지했다가 다시 켤 수 있다).
         [ "$NAME" != "$BASE_NAME" ] || { echo "set NKIDNN_INSTANCE_NAME to a new name"; exit 1; }
         [ -z "$(iid)" ] || { echo "instance $NAME already exists"; exit 1; }
-        read -r ami subnet sg key itype vol dev <<< "$($AWS ec2 describe-instances             --filters "Name=tag:Name,Values=$BASE_NAME" "Name=instance-state-name,Values=pending,running,stopping,stopped"             --query "Reservations[0].Instances[0].[ImageId,SubnetId,SecurityGroups[0].GroupId,KeyName,InstanceType,BlockDeviceMappings[0].Ebs.VolumeId,BlockDeviceMappings[0].DeviceName]"             --output text | tr -d '')"
-        read -r vsize vtype <<< "$($AWS ec2 describe-volumes --volume-ids "$vol"             --query "Volumes[0].[Size,VolumeType]" --output text | tr -d '')"
-        $AWS ec2 run-instances --image-id "$ami" --instance-type "$itype" --key-name "$key"             --subnet-id "$subnet" --security-group-ids "$sg"             --block-device-mappings "[{\"DeviceName\":\"$dev\",\"Ebs\":{\"VolumeSize\":$vsize,\"VolumeType\":\"$vtype\",\"DeleteOnTermination\":true}}]"             --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}'             --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME}]" "ResourceType=volume,Tags=[{Key=Name,Value=$NAME}]"             --query "Instances[0].State.Name" --output text
+        read -r ami subnet sg key itype vol dev <<< "$($AWS ec2 describe-instances \
+            --filters "Name=tag:Name,Values=$BASE_NAME" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query "Reservations[0].Instances[0].[ImageId,SubnetId,SecurityGroups[0].GroupId,KeyName,InstanceType,BlockDeviceMappings[0].Ebs.VolumeId,BlockDeviceMappings[0].DeviceName]" \
+            --output text | tr -d '
+')"
+        read -r vsize vtype <<< "$($AWS ec2 describe-volumes --volume-ids "$vol" \
+            --query "Volumes[0].[Size,VolumeType]" --output text | tr -d '
+')"
+        $AWS ec2 run-instances --image-id "$ami" --instance-type "$itype" --key-name "$key" \
+            --subnet-id "$subnet" --security-group-ids "$sg" \
+            --block-device-mappings "[{\"DeviceName\":\"$dev\",\"Ebs\":{\"VolumeSize\":$vsize,\"VolumeType\":\"$vtype\",\"DeleteOnTermination\":true}}]" \
+            --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}' \
+            --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME}]" "ResourceType=volume,Tags=[{Key=Name,Value=$NAME}]" \
+            --query "Instances[0].State.Name" --output text
         $AWS ec2 wait instance-running --instance-ids "$(iid)"
         echo "running ($itype, $vsize GB $vtype)"
         ;;
