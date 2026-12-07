@@ -1,0 +1,506 @@
+"""attention2_fm 키 마스크 실험(K2-T1) 탐침: 두 후보 (가) mask_mode="bias", (나) "vcol"의 정확성 판정.
+
+    # WSL 시뮬레이터(head 2)
+    wsl.exe -d Ubuntu -- bash -lc "cd /mnt/d/Claude_Project/nkiDNN-wt/k2-attn && OMP_NUM_THREADS=1 \
+        NEURON_LOGICAL_NC_CONFIG=2 NKIDNN_SRC=. bash scripts/sim.sh scripts/remote/a2_mask_probe.py \
+        --mode sim --case c1 --path fast --mask none,bias,vcol --wrong ones,tail"
+    # 칩(head 24, 논리 코어 하나). 칩 판정 전부는 a2_mask_device.sh가 이 탐침을 (경우, 경로, 마스크)마다 부른다:
+    # 기준값은 칩 잠금 밖에서 --refs-only --cache로 먼저 만들고, none 호출이 정확한 길이·마스크 없는 출력을 캐시에 남긴다.
+    NKIDNN_SRC=~/nkidnn/k2-attn/src bash ~/nkidnn/remote/corerun.sh 1 bash ~/nkidnn/remote/run.sh \
+        ~/nkidnn/k2-attn/remote/a2_mask_probe.py --mode device --case c1 --path fast --mask none,bias,vcol \
+        --wrong ones,tail --art ~/nkidnn/out/k2-attn/neff/c1
+    # 마스크 없는 경로가 main의 attention2.py와 출력 바이트까지 같은지
+    ... a2_mask_probe.py --mode sim --case base --base-file <main의 attention2.py 사본>
+
+셀프 어텐션 하나(Tq = Tk = N = 이미지 + 버킷). 앞 이미지 + 유효 텍스트 n' 토큰이 유효하고 나머지(채운 토큰)는 key_mask 0이다.
+입력은 08_attention_check.py의 make_inputs와 같은 방식(head별 RMS 정규화 q, k x 1.5, 2 %의 key를 query 방향으로 돌린 봉우리,
+v 정규 분포)이고 채운 토큰도 같은 분포의 유한한 값이다. adv 경우는 일반 경로를 깨려는 입력이다(아래 make_adv).
+
+판정(케이스 x 경로 x 마스크마다):
+  J1 정확한 길이 기준: 같은 q·k·v에서 채운 토큰을 잘라낸 입력(길이 n')을 NumPy fp64로 계산하고 유효 query 행만 비교.
+     커널 상대 L2 <= 1.5 x BF16 모사 오차.
+  J2 버킷 대조: 같은 커널을 마스크 없이 길이 n'로 돌린 출력과 유효 행의 상대 L2 <= 0.1 x BF16 모사 오차.
+  J3 채운 query 행을 포함한 출력 전체가 유한.
+  J4 (ones 경우) 마스크를 켰지만 채운 키가 없으면 마스크 없는 커널과 출력 바이트가 같다.
+  J5 틀린 변형(--wrong)은 J1에서 FAIL이어야 한다: ones = 마스크 입력을 전부 1로(마스크 무시),
+     tail = mask_tail을 채운 키 수의 절반으로(채운 키 일부가 꼬리 밖에 남는다).
+BF16 모사(분모): torch CPU BF16 SDPA(flash 커널)의 반올림 자리를 따른다. q·k·v bf16, 점수 S = fp32(q k^T) x scale,
+E = exp(S - max) fp32, 합 fp32, O = bf16(fp32(bf16(E) v) / 합). (점수를 bf16으로 반올림하는 math 경로 모사는 실제 torch보다
+오차가 약 5배 커서 판정이 느슨해진다.) torch가 있으면(인스턴스) 실제 torch BF16 SDPA의 오차와 두 분모의 비를 같이 적는다.
+"""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import sys
+import time
+
+import ml_dtypes
+import numpy as np
+
+sys.path.insert(0, os.path.expanduser(os.environ.get("NKIDNN_SRC", "~/nkidnn/src")))
+
+import nki  # noqa: E402
+
+from nkidnn.kernels import attention2 as a2mod  # noqa: E402
+
+BF16 = ml_dtypes.bfloat16
+
+# 경우: img(이미지 토큰), bucket(텍스트 버킷 = mask_tail), valid(샘플별 유효 텍스트), paths. 플랜 K2-T1의 표 + 추가 셋.
+CASES = {
+    "c1": dict(img=4096, bucket=128, valid=[62], paths=("fast", "general")),
+    "c2": dict(img=4096, bucket=128, valid=[10], paths=("fast",)),
+    "c3": dict(img=4096, bucket=512, valid=[62], paths=("fast",)),
+    "c4": dict(img=4096, bucket=4096, valid=[2049], paths=("fast", "general")),
+    "c5": dict(img=8281, bucket=128, valid=[34], paths=("fast",)),
+    "t1": dict(img=0, bucket=128, valid=[62], paths=("fast",)),
+    "t2": dict(img=0, bucket=512, valid=[300], paths=("fast",)),
+    "adv": dict(img=4096, bucket=128, valid=[62], paths=("general",), adv=-70.0),
+    "ones": dict(img=4096, bucket=128, valid=[128], paths=("fast", "general")),
+    # 플랜 밖 추가: 실제 최대 점수가 -100인 적대 입력(일반 경로의 넘침 한계), 샘플 둘(마스크가 다르고 K/V 버퍼를 샘플끼리 다시 씀)
+    "adv100": dict(img=4096, bucket=128, valid=[62], paths=("general",), adv=-100.0),
+    "b2": dict(img=1024, bucket=128, valid=[62, 10], paths=("fast", "general")),
+    # 작은 디버그 경우(짧은 key 배치: key 타일 5개)
+    "d1": dict(img=512, bucket=128, valid=[30], paths=("fast", "general")),
+}
+
+
+def rms_norm(x):
+    return x / np.sqrt((x ** 2).mean(-1, keepdims=True) + 1e-6)
+
+
+def make_inputs(G, dh, N, gain, peak_frac, seed):
+    """08_attention_check.make_inputs와 같은 방식(Tq = Tk = N). 반환 bf16 [G, N, dh] 셋."""
+    rng = np.random.default_rng(seed)
+    q = rms_norm(rng.standard_normal((G, N, dh))) * gain
+    k = rms_norm(rng.standard_normal((G, N, dh))) * gain
+    n_peak = int(peak_frac * N)
+    if n_peak > 0:
+        for g in range(G):
+            idx_k = rng.choice(N, n_peak, replace=False)
+            idx_q = rng.choice(N, n_peak, replace=True)
+            mix = rng.uniform(0.3, 1.0, size=(n_peak, 1))
+            k[g, idx_k] = rms_norm(mix * q[g, idx_q] / gain + (1 - mix) * rng.standard_normal((n_peak, dh))) * gain
+    v = rng.standard_normal((G, N, dh))
+    return tuple(x.astype(np.float32).astype(BF16) for x in (q, k, v))
+
+
+def make_adv(G, dh, N, n_valid, real, pad, seed):
+    """일반 경로 적대 입력. query 절반은 -e 방향(모든 유효 키와 반대, 실제 최대 점수 약 real), 절반은 보통.
+    유효 키는 e 방향 성분이 크고, 채운 키는 -e 방향이라 '반대' query에게 점수 약 pad(> 0)다. 점수는 scale을 곱한 값.
+    n_valid는 head별 유효 토큰 수 목록."""
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / math.sqrt(dh)
+    alpha = 40.0
+    beta = -real / (alpha * scale)
+    gamma = pad / (alpha * scale)
+    q = np.empty((G, N, dh))
+    k = np.empty((G, N, dh))
+    for g in range(G):
+        e = rng.standard_normal(dh)
+        e /= np.linalg.norm(e)
+        nk = rng.standard_normal((N, dh))
+        nk -= (nk @ e)[:, None] * e[None, :]
+        k[g] = beta * e + nk
+        nv = n_valid[g]
+        k[g, nv:] = -gamma * e + 0.3 * nk[nv:]
+        kind = rng.integers(0, 2, size=N)
+        anti = -alpha * e + 0.3 * rng.standard_normal((N, dh))
+        norm = 1.5 * rng.standard_normal((N, dh))
+        q[g] = np.where((kind == 0)[:, None], anti, norm)
+    v = rng.standard_normal((G, N, dh))
+    return tuple(x.astype(np.float32).astype(BF16) for x in (q, k, v))
+
+
+def bf(x):
+    return np.asarray(x, dtype=np.float32).astype(BF16).astype(np.float32)
+
+
+def ref_head(qh, kh, vh, scale):
+    """fp64 정확값과 BF16 모사. 입력 bf16 [n, dh]."""
+    q64, k64, v64 = (x.astype(np.float64) for x in (qh, kh, vh))
+    s = (q64 @ k64.T) * scale
+    s -= s.max(-1, keepdims=True)
+    p = np.exp(s)
+    p /= p.sum(-1, keepdims=True)
+    ref = p @ v64
+    q32, k32, v32 = (x.astype(np.float32) for x in (qh, kh, vh))
+    # torch CPU BF16 SDPA(flash 커널)의 반올림 자리: 점수·exp·합은 fp32, P V 행렬곱의 입력 P만 bf16, 출력 bf16
+    s = (q32 @ k32.T) * np.float32(scale)
+    e = np.exp(s - s.max(-1, keepdims=True))
+    den = e.sum(-1, keepdims=True, dtype=np.float32)
+    emu = bf((bf(e) @ v32) / den)
+    return ref, emu
+
+
+def torch_bf16_head(qh, kh, vh):
+    try:
+        import torch
+    except ImportError:
+        return None
+    with torch.inference_mode():
+        t = [torch.from_numpy(x.astype(np.float32)).bfloat16()[None] for x in (qh, kh, vh)]
+        return torch.nn.functional.scaled_dot_product_attention(*t)[0].float().numpy()
+
+
+def to_kernel(q, k, v):
+    G, N, dh = q.shape
+    q_T = np.ascontiguousarray(q.transpose(0, 2, 1).reshape(G * dh, N))
+    k_T = np.ascontiguousarray(k.transpose(0, 2, 1).reshape(G * dh, N))
+    v_in = np.ascontiguousarray(v.transpose(1, 0, 2).reshape(N, G * dh))
+    return q_T, k_T, v_in
+
+
+def from_kernel(o, G, dh, N):
+    return np.asarray(o).astype(np.float32).reshape(G, dh, N).transpose(0, 2, 1)
+
+
+class Runner:
+    def __init__(self, mode, art):
+        self.mode = mode
+        self.art = art
+
+    def __call__(self, kernel, name, q, k, v, **kw):
+        q_T, k_T, v_in = to_kernel(q, k, v)
+        t0 = time.time()
+        if self.mode == "sim":
+            res = nki.simulate(kernel)(q_T, k_T, v_in, **kw)
+        else:
+            if self.art:
+                d = os.path.join(os.path.expanduser(self.art), name)
+                os.makedirs(d, exist_ok=True)
+                os.environ["NKI_ARTIFACTS_DIR"] = d
+            res = nki.execute(kernel, q_T, k_T, v_in, **kw)
+        dt = round(time.time() - t0, 1)
+        if isinstance(res, tuple):
+            res = res[0]
+        raw = np.asarray(res)
+        return raw, dt
+
+
+def run_neff(neff, arrays):
+    """컴파일된 NEFF를 nrtpy로 다시 실행한다(같은 NEFF, 다른 실행 중 입력). arrays: 커널 인자 이름 -> NumPy 배열.
+    출력이 하나라고 보고 원시 배열(bf16)을 돌려준다."""
+    from nrtpy import NrtpyModel, NrtpyTensor
+    model = NrtpyModel.load_from_neff(neff)
+    info = model.input_tensors_info
+    inputs = {}
+    for n in info:
+        a = np.ascontiguousarray(arrays[n])
+        assert tuple(a.shape) == tuple(info[n].shape), (n, a.shape, info[n].shape)
+        inputs[n] = NrtpyTensor.from_numpy(a, name=n)
+    outs = model(inputs=inputs)
+    assert len(outs) == 1, list(outs)
+    o = np.asarray(next(iter(outs.values())).numpy())
+    if o.dtype != BF16:
+        o = o.view(np.uint8).view(BF16)
+    return o
+
+
+def rel_l2(a, b):
+    return float(np.linalg.norm((a - b).ravel()) / max(np.linalg.norm(b.ravel()), 1e-30))
+
+
+def run_case(args, case):
+    cfg = CASES[case]
+    H, dh = args.heads, 128
+    B = len(cfg["valid"])
+    G = B * H
+    img, bucket = cfg["img"], cfg["bucket"]
+    N = img + bucket
+    n_valid = [img + v for v in cfg["valid"]]          # 샘플별 유효 토큰 수
+    nv_head = [n_valid[g // H] for g in range(G)]
+    scale = 1.0 / math.sqrt(dh)
+    if "adv" in cfg:
+        q, k, v = make_adv(G, dh, N, nv_head, cfg["adv"], 20.0, args.seed)
+    else:
+        q, k, v = make_inputs(G, dh, N, 1.5, 0.02, args.seed)
+    mask = np.zeros((B, N), dtype=np.float32)
+    for b in range(B):
+        mask[b, :n_valid[b]] = 1.0
+    qn = np.linalg.norm(q.astype(np.float32), axis=-1)
+    kn = np.linalg.norm(k.astype(np.float32), axis=-1)
+    cs = float(qn.max() * kn.max() * scale)
+
+    # 기준(fp64, BF16 모사, 참고용 torch BF16): 샘플별 정확한 길이. --cache가 있으면 저장·재사용한다(칩 잠금 밖에서
+    # --refs-only로 먼저 만들어 두면 칩을 쥔 호출이 짧아진다).
+    tag = f"{case}_s{args.seed}_h{H}"
+    cpath = os.path.join(os.path.expanduser(args.cache), f"{tag}_refs.npz") if args.cache else None
+    t0 = time.time()
+    if cpath and os.path.exists(cpath):
+        z = np.load(cpath)
+        ref_cat = z["ref_cat"]
+        emu_err = float(z["emu_err"])
+        tb_err = None if np.isnan(z["tb_err"]) else float(z["tb_err"])
+        row_max = [tuple(x) for x in z["row_max"]]
+    else:
+        refs, emus, tbs = [], [], []
+        row_max = []
+        for g in range(G):
+            n = nv_head[g]
+            r, e = ref_head(q[g, :n], k[g, :n], v[g, :n], scale)
+            refs.append(r)
+            emus.append(e)
+            if not args.no_torch:
+                tbs.append(torch_bf16_head(q[g, :n], k[g, :n], v[g, :n]))
+            s = q[g, :n].astype(np.float64) @ k[g, :n].astype(np.float64).T * scale
+            row_max.append((float(s.max(-1).min()), float(s.max(-1).max())))
+        ref_cat = np.concatenate([r.ravel() for r in refs])
+        emu_err = rel_l2(np.concatenate([e.ravel() for e in emus]), ref_cat)
+        tb_err = None
+        if tbs and all(t is not None for t in tbs):
+            tb_err = rel_l2(np.concatenate([t.ravel() for t in tbs]), ref_cat)
+        if cpath:
+            os.makedirs(os.path.dirname(cpath), exist_ok=True)
+            np.savez(cpath, ref_cat=ref_cat, emu_err=emu_err, tb_err=np.nan if tb_err is None else tb_err,
+                     row_max=np.array(row_max))
+    ref_s = round(time.time() - t0, 1)
+    if args.refs_only:
+        info = dict(case=case, refs_only=True, emu_bf16_rel_l2=emu_err, torch_bf16_rel_l2=tb_err, ref_s=ref_s,
+                    cache=cpath)
+        print(json.dumps(info), flush=True)
+        return []
+
+    run = Runner(args.mode, args.art)
+    kern = a2mod.attention2_fm
+    results = []
+    paths = cfg["paths"] if args.path == "all" else tuple(p for p in cfg["paths"] if p == args.path)
+    for path in paths:
+        sm = cs if path == "fast" else None
+        base_kw = dict(heads=G, score_max=sm, **args.kw)
+        info = dict(case=case, path=path, mode=args.mode, heads_per_sample=H, B=B, N=N, n_valid=n_valid,
+                    mask_tail=bucket, score_max=None if sm is None else round(sm, 3),
+                    valid_row_max_range=[round(min(a for a, _ in row_max), 2), round(max(b for _, b in row_max), 2)],
+                    emu_bf16_rel_l2=emu_err, torch_bf16_rel_l2=tb_err,
+                    emu_over_torch=None if tb_err is None else round(emu_err / tb_err, 4), ref_s=ref_s,
+                    lnc=os.environ.get("NEURON_LOGICAL_NC_CONFIG"), seed=args.seed, kw=args.kw)
+
+        # 정확한 길이, 마스크 없음(J2). 샘플마다 길이가 다르면 샘플별로.
+        kwtag = "".join(f"_{k_}{v_}" for k_, v_ in sorted(args.kw.items()))
+        epath = (os.path.join(os.path.expanduser(args.cache), f"{tag}_{path}{kwtag}_{args.mode}_exact.npy")
+                 if args.cache else None)
+        if epath and os.path.exists(epath):
+            ex_cat = np.load(epath)
+            info["exact_from_cache"] = epath
+        else:
+            exact = {}
+            for nl_ in sorted(set(n_valid)):
+                hs = [g for g in range(G) if nv_head[g] == nl_]
+                raw, dt = run(kern, f"exact_{path}_{nl_}", q[hs, :nl_], k[hs, :nl_], v[hs, :nl_],
+                              heads=len(hs), score_max=sm, **args.kw)
+                o = from_kernel(raw, len(hs), dh, nl_)
+                for j, g in enumerate(hs):
+                    exact[g] = o[j]
+                info.setdefault("run_s", {})[f"exact_{nl_}"] = dt
+            ex_cat = np.concatenate([exact[g].ravel() for g in range(G)])
+            if epath:
+                np.save(epath, ex_cat)
+        info["exact_kernel_rel_l2"] = rel_l2(ex_cat, ref_cat)
+
+        def judge(o_full, tag):
+            valid = np.concatenate([o_full[g, :nv_head[g]].ravel() for g in range(G)])
+            e1 = rel_l2(valid, ref_cat)
+            e2 = rel_l2(valid, ex_cat)
+            fin = bool(np.isfinite(o_full).all())
+            return dict(rel_l2=e1, ratio_emu=round(e1 / emu_err, 4),
+                        ratio_torch=None if tb_err is None else round(e1 / tb_err, 4),
+                        j1=bool(fin and e1 <= 1.5 * emu_err),
+                        bucket_rel_l2=e2, bucket_ratio_emu=round(e2 / emu_err, 5),
+                        j2=bool(fin and e2 <= 0.1 * emu_err), j3=fin,
+                        n_nonfinite=int((~np.isfinite(o_full)).sum()))
+
+        raws = {}
+        for mm in args.mask:
+            kw = dict(base_kw)
+            if mm != "none":
+                kw.update(key_mask=mask, mask_tail=bucket, mask_mode=mm)
+            raw, dt = run(kern, f"{mm}_{path}", q, k, v, **kw)
+            raws[mm] = raw
+            if mm == "none" and args.cache:
+                np.save(os.path.join(os.path.expanduser(args.cache), f"{tag}_{path}{kwtag}_{args.mode}_none_raw.npy"),
+                        np.asarray(raw).view(np.uint16))
+            r = judge(from_kernel(raw, G, dh, N), mm)
+            r["run_s"] = dt
+            r["sha"] = hashlib.sha256(np.ascontiguousarray(raw).tobytes()).hexdigest()[:16]
+            info[mm] = r
+        none_raw = np.asarray(raws["none"]).view(np.uint16) if "none" in raws else None
+        npath = (os.path.join(os.path.expanduser(args.cache), f"{tag}_{path}{kwtag}_{args.mode}_none_raw.npy")
+                 if args.cache else None)
+        if none_raw is None and npath and os.path.exists(npath):
+            none_raw = np.load(npath)
+        if none_raw is not None:
+            for mm in ("bias", "vcol"):
+                if mm in raws:
+                    info[mm]["bytes_equal_none"] = bool(np.array_equal(np.asarray(raws[mm]).view(np.uint16), none_raw))
+        n_pad = min(N - n for n in n_valid)
+        for w in (args.wrong if n_pad > 0 else []):     # 채운 키가 없으면(ones) 틀린 변형이 틀리지 않는다
+            for mm in [m for m in args.mask if m != "none"]:
+                kw = dict(base_kw, mask_mode=mm)
+                if w == "ones":
+                    kw.update(key_mask=np.ones_like(mask), mask_tail=bucket)
+                elif w == "tail":
+                    if n_pad < 2:
+                        continue
+                    kw.update(key_mask=mask, mask_tail=n_pad // 2)
+                else:
+                    raise ValueError(w)
+                neff = os.path.join(os.path.expanduser(args.art), f"{mm}_{path}", "kernel.neff") if args.art else None
+                if w == "ones" and args.mode == "device" and neff and os.path.exists(neff):
+                    # 마스크 무시 = 같은 NEFF에 마스크 입력만 1로(다시 컴파일하지 않는다). 같은 NEFF를 올바른 마스크로
+                    # 다시 돌려 nki.execute 출력과 바이트가 같은지도 본다(이 경로가 같은 계산이라는 확인).
+                    t0 = time.time()
+                    q_T, k_T, v_in = to_kernel(q, k, v)
+                    arrs = {"q_T": q_T, "k_T": k_T, "v": v_in}
+                    same = run_neff(neff, dict(arrs, key_mask=mask))
+                    info[mm]["neff_rerun_bytes_equal"] = bool(np.array_equal(same.reshape(-1).view(np.uint16),
+                                                                             np.asarray(raws[mm]).reshape(-1).view(np.uint16)))
+                    raw = run_neff(neff, dict(arrs, key_mask=np.ones_like(mask))).reshape(G * dh, N)
+                    dt = round(time.time() - t0, 1)
+                    via = "nrtpy_same_neff"
+                else:
+                    raw, dt = run(kern, f"wrong_{w}_{mm}_{path}", q, k, v, **kw)
+                    via = "nki"
+                r = judge(from_kernel(raw, G, dh, N), f"wrong_{w}")
+                r["run_s"] = dt
+                r["via"] = via
+                r["caught"] = not r["j1"]
+                info[f"wrong_{w}_{mm}"] = r
+
+        ok = True
+        for mm in args.mask:
+            if mm == "none":
+                continue
+            r = info[mm]
+            ok = ok and r["j1"] and r["j2"] and r["j3"]
+            if case == "ones":
+                ok = ok and r.get("bytes_equal_none", False)
+            if "neff_rerun_bytes_equal" in r:
+                ok = ok and r["neff_rerun_bytes_equal"]
+        for key, r in info.items():
+            if key.startswith("wrong_"):
+                ok = ok and r["caught"]
+        info["pass"] = bool(ok)
+        results.append(info)
+        print(json.dumps(info), flush=True)
+    return results
+
+
+BASE_CFGS = {
+    # 이름: (Tq, Tk, 빠른 경로인가, 추가 인자)
+    "self": (4096, 4096, True, {}),
+    "cross": (4096, 512, True, {}),
+    "gen": (4096, 4096, False, {}),
+    "odd": (4173, 4173, True, {}),
+    "short_gen": (300, 200, False, {}),
+    "check": (1000, 1000, True, {"check": True}),
+    "seg": (2048, 2048, True, {"seg_tiles": 40}),
+    "moss": (4224, 4224, True, {}),
+}
+
+
+def run_base(args):
+    spec = importlib.util.spec_from_file_location("a2base", os.path.expanduser(args.base_file))
+    base = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(base)
+    run = Runner(args.mode, args.art)
+    out = []
+    ok_all = True
+    for name in args.base_cfg:
+        Tq, Tk, fast, extra = BASE_CFGS[name]
+        G, dh = args.heads, 128
+        rng_q = make_inputs(G, dh, max(Tq, Tk), 1.5, 0.02, args.seed)
+        q, k, v = rng_q[0][:, :Tq], rng_q[1][:, :Tk], rng_q[2][:, :Tk]
+        scale = 1.0 / math.sqrt(dh)
+        cs = float(np.linalg.norm(q.astype(np.float32), axis=-1).max()
+                   * np.linalg.norm(k.astype(np.float32), axis=-1).max() * scale)
+        kw = dict(heads=G, score_max=cs if fast else None, **extra)
+
+        def call(kernel, tag):
+            q_T = np.ascontiguousarray(q.transpose(0, 2, 1).reshape(G * dh, Tq))
+            k_T = np.ascontiguousarray(k.transpose(0, 2, 1).reshape(G * dh, Tk))
+            v_in = np.ascontiguousarray(v.transpose(1, 0, 2).reshape(Tk, G * dh))
+            t0 = time.time()
+            if args.mode == "sim":
+                res = nki.simulate(kernel)(q_T, k_T, v_in, **kw)
+            else:
+                if args.art:
+                    d = os.path.join(os.path.expanduser(args.art), f"base_{name}_{tag}")
+                    os.makedirs(d, exist_ok=True)
+                    os.environ["NKI_ARTIFACTS_DIR"] = d
+                res = nki.execute(kernel, q_T, k_T, v_in, **kw)
+            res = res if isinstance(res, tuple) else (res,)
+            return [np.asarray(x) for x in res], round(time.time() - t0, 1)
+
+        rb, tb = call(base.attention2_fm, "main")
+        rn, tn = call(a2mod.attention2_fm, "new")
+        eq = all(np.array_equal(np.ascontiguousarray(a).view(np.uint8), np.ascontiguousarray(b).view(np.uint8))
+                 for a, b in zip(rb, rn))
+        fin = all(bool(np.isfinite(np.asarray(x, dtype=np.float32)).all()) for x in rn)
+        sha = hashlib.sha256(b"".join(np.ascontiguousarray(x).tobytes() for x in rn)).hexdigest()[:16]
+        info = dict(case="base", cfg=name, mode=args.mode, heads=G, tq=Tq, tk=Tk, fast=fast, extra=extra,
+                    n_outputs=len(rn), bytes_equal=bool(eq), finite=fin, run_s=[tb, tn], sha=sha,
+                    lnc=os.environ.get("NEURON_LOGICAL_NC_CONFIG"))
+        info["pass"] = bool(eq and fin)
+        ok_all = ok_all and info["pass"]
+        print(json.dumps(info), flush=True)
+        out.append(info)
+    return out, ok_all
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--mode", choices=["sim", "device"], required=True)
+    p.add_argument("--case", required=True, help="경우 이름(쉼표로 여럿) 또는 base")
+    p.add_argument("--path", choices=["fast", "general", "all"], default="all")
+    p.add_argument("--mask", default="bias,vcol", help="none,bias,vcol 중 쉼표 목록")
+    p.add_argument("--wrong", default="", help="ones,tail 중 쉼표 목록(틀린 변형)")
+    p.add_argument("--heads", type=int, default=None, help="샘플당 head 수(기본: sim 2, device 24)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--art", default=None, help="device: 실행마다 NEFF를 남길 폴더")
+    p.add_argument("--out", default=None, help="결과 JSONL을 덧붙일 파일")
+    p.add_argument("--no-torch", action="store_true")
+    p.add_argument("--cache", default=None, help="기준값·정확한 길이 출력·마스크 없는 출력을 저장·재사용할 폴더")
+    p.add_argument("--refs-only", action="store_true", help="기준값만 만들어 --cache에 저장하고 끝낸다(칩 안 씀)")
+    p.add_argument("--base-file", default=None, help="--case base: 비교할 main의 attention2.py 경로")
+    p.add_argument("--base-cfg", default="self,cross,gen,odd,short_gen,check,seg")
+    p.add_argument("--kw", action="append", default=[], help="커널 추가 인자 key=value(모든 실행에 같이 넘긴다)")
+    args = p.parse_args()
+    kw = {}
+    for item in args.kw:
+        key, val = item.split("=", 1)
+        vv = {"true": True, "false": False, "none": None}.get(val.lower(), "x")
+        if vv == "x":
+            try:
+                vv = float(val) if "." in val else int(val)
+            except ValueError:
+                vv = val
+        kw[key] = vv
+    args.kw = kw
+    args.mask = [m for m in args.mask.split(",") if m]
+    args.wrong = [w for w in args.wrong.split(",") if w]
+    args.base_cfg = [c for c in args.base_cfg.split(",") if c]
+    if args.heads is None:
+        args.heads = 2 if args.mode == "sim" else 24
+    ok = True
+    res = []
+    if args.case == "base":
+        res, ok = run_base(args)
+    else:
+        for case in args.case.split(","):
+            r = run_case(args, case)
+            res += r
+            ok = ok and all(x["pass"] for x in r)
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(os.path.expanduser(args.out))), exist_ok=True)
+        with open(os.path.expanduser(args.out), "a") as f:
+            for r in res:
+                f.write(json.dumps(r) + "\n")
+    print(json.dumps({"summary": True, "n": len(res), "n_pass": sum(1 for r in res if r["pass"]), "pass": ok}))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
