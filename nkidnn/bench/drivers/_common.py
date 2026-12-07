@@ -136,8 +136,8 @@ def residual_items(p, x, outs, ref, emu):
 
 def xround_wrong(call, x, _):
     """fp32 잔차 입력을 bf16 값으로 반올림해 넘긴다(dtype은 fp32 그대로. 잔차를 bf16으로 읽는 커널). 잔차를 다시 쓰는
-    커널(ffn, back, cross)은 res=fp32, inp=big에서 수치로 걸린다. 출력이 bf16인 front는 수치로 걸리지 않고(사용법의 한계
-    절) 기록해 둔 출력과의 바이트 대조(golden)가 거른다."""
+    커널(ffn, back, cross)은 res=fp32, inp=big에서 수치로 걸린다(반올림이 출력 잔차에 그대로 남는다). LayerNorm만
+    거치는 front는 반올림이 공통 이동의 크기에 비례하므로 토큰별 공통 이동이 큰 inp=shift에서 걸린다."""
     call.args["x_T"] = bf(call.args["x_T"]).astype(np.float32)
     return call
 
@@ -183,6 +183,7 @@ def residual_wrongs(p):
 # ----------------------------------------------------------------------------- 입력 도우미
 
 TINY = 2.0 ** -10       # inp=tiny의 배율(2의 거듭제곱이라 bf16 값이 bf16 값으로 남는다)
+SHIFT = 8192.0          # inp=shift의 토큰별 공통 이동(bf16 간격 64)
 
 
 def _inp_default(vals):
@@ -192,7 +193,7 @@ def _inp_default(vals):
 
 
 def inp_key():
-    return Key("inp", str, _inp_default, ("bal", "big", "tiny"),
+    return Key("inp", str, _inp_default, ("bal", "big", "tiny", "shift"),
                doc="입력 분포(_common.residual). 기본: res=fp32면 big, 아니면 bal")
 
 
@@ -204,13 +205,18 @@ def residual(rng, B, L, D, kind, res):
          잔차 반올림이 좌우한다. res=fp32의 기본값이다.
     tiny: bal x 2^-10(토큰별 분산이 약 1e-6 = LayerNorm eps). 정규화 eps의 오류가 보이는 입력. 드라이버는 q, k
          가중치도 2^-10배 해 head별 RMSNorm 입력의 제곱 평균을 norm_eps 근처에 둔다.
+    shift: big + 토큰별 공통 이동 SHIFT(8192). LayerNorm은 공통 이동을 fp32에서 정확히 지우지만 잔차를 bf16으로
+         반올림하면 이동의 크기만큼(간격 64) 정밀도를 잃는다. 출력이 bf16인 front에서도 잔차 입력의 bf16 반올림
+         (xround)이 수치로 보이는 입력이다.
     """
     if kind in ("bal", "tiny"):
         x = rng.standard_normal((B, L, D)) + 0.5 * rng.standard_normal((B, L, 1))
         if kind == "tiny":
             x = x * TINY
-    elif kind == "big":
+    elif kind in ("big", "shift"):
         x = 200.0 * rng.standard_normal((B, L, D)) + 50.0 * rng.standard_normal((B, L, 1))
+        if kind == "shift":
+            x = x + SHIFT
     else:
         raise ValueError(kind)
     return r16(x) if res == "bf16" else r32(x)

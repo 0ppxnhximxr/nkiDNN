@@ -76,12 +76,13 @@ def _read_git_head(root):
 
 
 def git_info(root=None):
-    """-> {"commit", "commit_source", "dirty"}. dirty는 git이 될 때만(nkidnn/ 아래 추적 파일 수정 여부)."""
+    """-> {"commit", "commit_source", "dirty"}. dirty는 git이 될 때만(nkidnn/ 아래 수정되거나 추적되지 않은 파일이
+    있는지. 무시 목록의 파일은 빼고). git이 안 되면 None(모름)."""
     root = Path(root or repo_root())
     try:
         r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=10)
         if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", r.stdout.strip()):
-            d = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--", "nkidnn"], cwd=root,
+            d = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal", "--", "nkidnn"], cwd=root,
                                capture_output=True, text=True, timeout=10)
             return {"commit": r.stdout.strip(), "commit_source": "git",
                     "dirty": bool(d.stdout.strip()) if d.returncode == 0 else None}

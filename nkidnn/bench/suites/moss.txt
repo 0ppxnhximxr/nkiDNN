@@ -2,6 +2,7 @@
 # 4224 = 1024² + 128, 8192 = 1024² + 4096, 12377 = 1456²(8281) + 4096, 20480 = 2048² + 4096. LNC 2.
 # 아직 커널에 없는 기능은 `todo <태스크>`로 둔다(PASS가 아니면 TODO, PASS면 TODO_PASS로 게이트 실패 = todo를 지울 때).
 # 드라이버가 아직 없는 것(gate형 FFN `ffn_glu_fm`, K3-T2)은 줄이 없다. 그 드라이버를 만들 때 이 묶음에 더한다.
+# golden이 없으므로 fp32 잔차의 bf16 반올림은 수치 판정으로 본다(끝의 틀린 변형).
 #   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/remote/corerun.sh 0 bash ~/nkidnn/remote/run.sh \
 #       ~/nkidnn/bench/remote/bench.py gate moss --mode chip --part k/6
 
@@ -38,3 +39,10 @@ front:D=3072,F=256,L=4096,B=1,proj=v,norm=rms,res=fp32  todo K1-T3
 # ---- FFN: MOSS는 gate형(SiTU)이라 ffn_glu 드라이버가 필요하다(K3-T2). 아래는 같은 폭의 가지 하나 FFN(SBUF 계획 확인용)
 ffn:D=3072,H=8192,L=4224,B=1,res=fp32,out=fp32
 ffn:D=3072,H=8192,L=4224,B=1,norm=rms,res=fp32,out=fp32  todo K1-T3
+
+# ---- 틀린 변형: fp32 잔차의 bf16 반올림(xround: 잔차 입력, outround: 출력). golden이 없으므로 수치 판정이 거른다.
+# front는 토큰별 공통 이동이 큰 inp=shift에서 걸린다. MOSS 크기 front는 아직 SBUF assert(K1-T2)라 K1-T2 뒤에 더한다:
+#   front:D=3072,L=4224,B=1,res=fp32,inp=shift,wrong=xround
+back:D=3072,L=4224,B=1,res=fp32,out=fp32,wrong=xround
+back:D=3072,L=4224,B=1,res=fp32,out=fp32,wrong=outround
+ffn:D=3072,H=8192,L=4224,B=1,res=fp32,out=fp32,wrong=xround

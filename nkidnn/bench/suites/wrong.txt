@@ -59,6 +59,9 @@ cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,wrong=gate:1.05
 cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,wrong=gaterow
 cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,wrong=updtail
 front:D=256,L=4173,B=2,res=fp32,wrong=rope
+# front의 잔차 입력 bf16 반올림: 출력이 bf16이어도 토큰별 공통 이동이 크면(inp=shift, 8192) 수치로 걸린다
+front:D=256,L=4173,B=2,res=fp32,inp=shift,wrong=xround
+front:D=256,L=4173,B=2,proj=v,res=fp32,inp=shift,wrong=xround
 # 정규화 eps x 10(LayerNorm eps, q·k RMSNorm norm_eps). 단위 크기 입력에서는 eps가 분산보다 훨씬 작아 보이지 않으므로
 # inp=tiny(잔차 x 2^-10, q·k 가중치 x 2^-10: 분산과 제곱 평균이 eps 근처)에서 본다
 ffn:D=256,H=1024,L=4173,B=2,inp=tiny,wrong=eps

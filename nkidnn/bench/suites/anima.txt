@@ -4,8 +4,8 @@
 #       ~/nkidnn/bench/remote/bench.py gate anima --mode chip --part k/8 [--golden-save <이름> | --golden <이름>]
 # 회귀 기준(스펙 8.3, 판정 2): 기준 커밋에서 --golden-save로 출력 해시를 기록하고 바꾼 뒤 --golden으로 바이트 대조한다.
 # fp32 잔차(res=fp32)의 기본 입력은 inp=big이다. 잔차를 다시 쓰는 커널(ffn, back, cross)은 bf16 반올림(xround: 잔차
-# 입력을 bf16 값으로, outround: 출력을 bf16 값으로)이 수치 판정으로 걸린다. 출력이 bf16인 front의 xround는 수치로
-# 걸리지 않아 바이트 대조만 거른다(끝의 golden_only 변형. --golden이 없으면 고르지 않는다).
+# 입력을 bf16 값으로, outround: 출력을 bf16 값으로)이 수치 판정으로 걸린다. front의 xround는 토큰별 공통 이동이 큰
+# inp=shift에서 수치로 걸린다(LayerNorm은 공통 이동을 fp32에서 정확히 지우지만 bf16 반올림은 이동만큼 정밀도를 잃는다).
 
 # ---- 배치 1(토큰 4096)
 # 패치 임베딩(d_in 64 -> 2048). fp32 잔차 구성은 fp32 출력
@@ -65,5 +65,5 @@ ffn:D=2048,H=8192,L=4096,B=1,res=fp32,out=fp32,wrong=xround
 ffn:D=2048,H=8192,L=4096,B=1,res=fp32,out=fp32,wrong=outround
 back:D=2048,L=4096,B=1,res=fp32,out=fp32,wrong=xround
 cross:D=2048,N=512,L=4096,B=1,pad=1,res=fp32,out=fp32,wrong=xround
-# ---- golden으로만 거르는 틀림: front(출력 bf16)의 잔차 입력을 bf16 값으로 한 번 반올림
-front:D=2048,L=4096,B=1,res=fp32,wrong=xround  golden_only
+# ---- front의 잔차 입력 bf16 반올림: 토큰별 공통 이동(8192)이 큰 inp=shift에서 수치 판정이 거른다
+front:D=2048,L=4096,B=1,res=fp32,inp=shift,wrong=xround

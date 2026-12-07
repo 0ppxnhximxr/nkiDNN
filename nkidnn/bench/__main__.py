@@ -4,7 +4,7 @@
         [--torch-check] [--prepare] [--force] [--warmup N] [--iters N] [--rounds N] [--profile]
     gate <묶음 이름|파일> [--mode ...] [-j N] [--timeout 초] [--out 파일] [--filter 문자열] [--part K/N]
         [--torch-check auto|none|first|all] [--prepare] [--force] [--warmup N] [--iters N] [--rounds N] [--profile]
-        [--golden-save [이름]] [--golden 이름]
+        [--golden-save [이름]] [--golden 이름] [--golden-overwrite] [--skip-golden-only]
     list <묶음 이름|파일> [--part K/N]   묶음의 문제(정규형)와 기대를 출력한다(실행하지 않는다)
     show "<문제>"                  정규형, 해시, 이 문제에 걸 수 있는 틀린 변형
     denom ["<문제>" ...] [--suite 묶음] [--out 파일]
@@ -13,9 +13,11 @@
                                    같은 문제의 두 기록(판정, 비율, 출력 바이트, 시간) 대조
   golden(회귀 비교, nkidnn/bench/golden.py): 기준 커밋에서 `gate <묶음> --golden-save`로 출력 해시를 기록하고, 나중에
   `gate <묶음> --golden <이름>`으로 바이트 대조한다. fp32 잔차 구성의 회귀 기준은 수치 판정과 이 바이트 대조 둘이다.
-  잔차를 다시 쓰는 커널(ffn, back, cross)은 res=fp32, inp=big(기본)에서 bf16 반올림이 수치로 걸리지만(xround, outround),
-  출력이 bf16인 front의 잔차 반올림은 바이트 대조만 거른다(묶음의 golden_only 변형이 그 음성 대조. --golden이 없으면
-  고르지 않는다).
+  fp32 잔차의 bf16 반올림(xround: 잔차 입력, outround: 출력)은 수치 판정이 거른다: 잔차를 다시 쓰는 커널(ffn, back,
+  cross)은 res=fp32의 기본 inp=big에서, front는 토큰별 공통 이동이 큰 inp=shift에서(golden이 없는 MOSS에서도).
+  기준은 조용히 바뀌지 않는다: 이름을 주지 않았는데 커밋을 모르거나 작업 트리가 더러우면 저장을 거부하고, 이미 기록된
+  문제를 다른 코드로 덮어쓰려면 --golden-overwrite가 있어야 한다(golden.py). golden_only 줄은 --golden 없이는 돌지
+  않고 종료 코드 3이다(--skip-golden-only로 명시적으로 뺄 때만 0).
 
 시뮬레이터(WSL):
     OMP_NUM_THREADS=1 bash scripts/sim.sh -m nkidnn.bench gate edges --mode sim -j 6
@@ -44,9 +46,11 @@ BF16 모사의 오차)과 128토큰 타일의 최악값이다. 그래서 아래�
   변조 뒤바뀜. 갱신항의 오류는 res=bf16이면 inp=bal(기본)로, 실제 크기의 잔차는 res=fp32(기본 inp=big)로 본다. res=fp32
   출력은 잔차 반올림이 없어 같은 종류의 오류(gate x 1.05, 특징 하나의 갱신 빠짐, 마지막 타일 x 1.02)와 bf16 반올림(잔차
   입력 xround, 출력 outround)이 수치로 걸린다(suites/wrong.txt).
-- front(res=fp32)가 잔차를 bf16으로 읽는 오류: 출력 q, k, v가 bf16이라 LayerNorm 앞의 반올림이 출력 반올림에 묻힌다
-  (시뮬레이터, D 256, L 4173, B 2, inp=big: 비율 q 0.66 -> 0.75, v 0.87 -> 0.99로 통과). fp32 잔차의 읽기는 잔차를 다시
-  쓰는 커널(ffn, back, cross)의 xround로 본다.
+- front(res=fp32)가 잔차를 bf16으로 읽는 오류는 입력 분포에 따라 보이거나 묻힌다. 원인은 출력 dtype이 아니라 입력의
+  토큰별 공통 이동이다: LayerNorm은 공통 이동을 fp32에서 정확히 지우지만 bf16 반올림은 이동의 크기만큼 정밀도를 잃는다.
+  inp=big(공통 이동 약 50)에서는 묻히고(시뮬레이터, D 256, L 4173, B 2: 비율 q 0.66 -> 0.75, v 0.87 -> 0.99), inp=shift
+  (공통 이동 8192)에서는 걸린다(q 15.3, v 20.2. 정상 커널은 0.869 그대로). 그래서 front의 xround는 inp=shift로 본다.
+  공통 이동이 작은 실제 입력에서 생긴 같은 종류의 오류는 수치로 보이지 않을 수 있다.
 - 128토큰 타일 안의 원소 몇 개의 손상: 상대 L2가 타일의 원소 수로 희석된다(리뷰: 원소 1개는 통과, 8개부터 걸렸다). 원소
   단위의 최대 오차 판정은 없다.
 - 정규화 eps의 오류: 단위 크기 입력에서는 분산(약 1)이 eps(1e-6)보다 훨씬 커서 보이지 않는다(리뷰: LayerNorm eps 1e-6 ->
@@ -93,6 +97,9 @@ def _opts(a, **extra):
     for k in ("golden_save", "golden"):
         if getattr(a, k, None) is not None:
             o[k] = getattr(a, k)
+    for k in ("golden_overwrite", "skip_golden_only"):
+        if getattr(a, k, False):
+            o[k] = True
     o.update(extra)
     return o
 
@@ -264,6 +271,10 @@ def main(argv=None):
     g.add_argument("--golden-save", nargs="?", const=True, default=None, metavar="NAME",
                    help="출력 해시를 golden/<NAME>에 기록(이름을 빼면 커밋 앞 12자리)")
     g.add_argument("--golden", default=None, metavar="NAME", help="golden/<NAME>과 출력 바이트를 대조")
+    g.add_argument("--golden-overwrite", action="store_true",
+                   help="--golden-save가 이미 기록된 문제(다른 코드, 다른 바이트)를 새 값으로 바꾸게 한다(명시적으로만)")
+    g.add_argument("--skip-golden-only", action="store_true",
+                   help="--golden 없이 돌 때 golden_only 줄을 명시적으로 뺀다(없으면 그 줄 때문에 종료 코드 3)")
     g.add_argument("--torch-check", default="auto", choices=["auto", "none", "first", "all"],
                    help="분모 대조: auto(chip이면 드라이버마다 첫 큰 문제, 아니면 안 함), first, all, none")
     _perf_args(g)

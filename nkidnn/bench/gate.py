@@ -14,11 +14,13 @@
                                         base는 게이트가 자동으로 더 돌린다. 변형이 PASS면 MISSED, base가 PASS가
                                         아니면 BASEFAIL로 게이트 실패(base가 원래 틀려서 걸린 것을 변형이 걸렀다고
                                         세지 않는다). --golden이 있으면 base 기록과 바이트가 달라도 걸러진 것이다.
-    <문제 + wrong=...>  golden_only     --golden이 있을 때만 고르는 틀린 변형(없으면 --filter처럼 고르지 않고 그
-                                        수를 알린다). 수치 판정으로 가를 수 없는 틀림(출력이 bf16인 front의
-                                        xround 등, golden.py)
+    <문제 + wrong=...>  golden_only     --golden이 있을 때만 판정할 수 있는 틀린 변형(수치 판정으로 가를 수 없는
+                                        틀림, golden.py). --golden 없이 고르면 돌리지 않고 종료 코드 3(판정한 것
+                                        없음)이다. --skip-golden-only를 주면 그 줄을 명시적으로 빼고 판정한다.
 golden(회귀 비교, golden.py): --golden-save [이름]은 상태 ok인 문제의 출력 해시를 기록하고, --golden 이름은 같은 모드의
-기록과 바이트 대조한다. 다르면 GOLDEN_DIFF, 기록이 없으면 NOGOLDEN으로 게이트 실패.
+기록과 바이트 대조한다. 다르면 GOLDEN_DIFF, 기록이 없으면 NOGOLDEN으로 게이트 실패. 저장은 기준을 조용히 바꾸지
+않는다: 이름을 정할 수 없으면(커밋 모름, 더러운 작업 트리) 거부, 다른 코드의 기록을 덮어쓰려 하면 실행 전에 거부
+(--golden-overwrite만 허용), 같은 코드인데 바이트가 다르면 쓰지 않고 GOLDEN_CONFLICT로 게이트 실패.
 실행 방식
 - sim: 문제마다 하위 프로세스(`python -m nkidnn.bench run ... --json --no-record`)를 -j개까지 함께 띄운다. 그 환경에는
   문제의 LNC를 NEURON_LOGICAL_NC_CONFIG로 두고, OMP/OPENBLAS/MKL 스레드가 정해져 있지 않으면 1로 둔다(병렬
@@ -36,13 +38,15 @@ golden(회귀 비교, golden.py): --golden-save [이름]은 상태 ok인 문제�
   더했든 함께 남긴다(base 없이 변형만 돌면 변형을 걸렀다고 셀 수 없다).
 - --part K/N: select_part.
 - 꼬리표를 달지 못한 줄(결과나 base 결과가 없음)은 UNJUDGED로 게이트 실패다. 틀린 변형이 잡히지 않은 채 0으로 끝나는
-  길은 없다: 변형이 PASS면 MISSED, base가 PASS가 아니면 BASEFAIL, base가 없으면 UNJUDGED, 변형이 SKIP이면 종료 코드 3.
+  길은 없다: 변형이 PASS면 MISSED, base가 PASS가 아니면 BASEFAIL, base가 없으면 UNJUDGED, 변형이 SKIP이거나
+  golden_only라 돌지 않았으면 종료 코드 3(--skip-golden-only로 명시적으로 뺀 경우만 예외).
 
 종료 코드(먼저 맞는 것)
     1 FAILED              GATE_FAIL 꼬리표가 하나라도 있다.
     5 EMPTY PART          --part K/N이 고른 줄이 없다(묶음의 무리 수가 N보다 적다). 다른 조각이 돌았으면 정상이다.
     3 NOTHING JUDGED      고른 줄이 없거나(--filter가 아무것도 안 고름, 빈 묶음), 모든 줄이 SKIP이거나, 틀린 변형이
-                          하나라도 SKIP이다(돌지 않은 변형은 거른 것이 아니다). 통과가 아니다.
+                          하나라도 SKIP이거나, --golden 없이 고른 golden_only 줄이 있다(돌지 않은 변형은 거른 것이
+                          아니다). 통과가 아니다.
     4 TIMING UNCONFIRMED  perf 모드에서 expect_ms 줄의 시간을 --perf 잠금 밖에서 쟀다(PERF_INFO). 정확성은 통과했어도
                           시간 판정을 하지 않았으므로 통과가 아니다. --prepare면 시간을 재지 않으므로 해당하지 않는다.
     0 PASSED              위에 해당하지 않고, SKIP이 아닌 줄이 하나 이상이다.
@@ -64,7 +68,7 @@ from nkidnn.bench.problem import parse
 
 SUITES = Path(__file__).resolve().parent / "suites"
 GATE_FAIL = {"FAIL", "ERROR", "ASSERT", "TIMEOUT", "CRASH", "XPASS", "MISSED", "BASEFAIL", "BADXFAIL", "NOASSERT",
-             "DENOM", "PERF_OFF", "UNJUDGED", "GOLDEN_DIFF", "NOGOLDEN", "TODO_PASS"}
+             "DENOM", "PERF_OFF", "UNJUDGED", "GOLDEN_DIFF", "NOGOLDEN", "TODO_PASS", "GOLDEN_CONFLICT"}
 EXIT_PASS, EXIT_FAIL, EXIT_USAGE, EXIT_NOTHING, EXIT_UNCONFIRMED, EXIT_EMPTY_PART = 0, 1, 2, 3, 4, 5
 VERDICT = {EXIT_PASS: "PASSED", EXIT_FAIL: "FAILED", EXIT_NOTHING: "NOTHING JUDGED",
            EXIT_UNCONFIRMED: "TIMING UNCONFIRMED", EXIT_EMPTY_PART: "EMPTY PART"}
@@ -311,13 +315,13 @@ def missing_bases(entries):
     return [e for e in entries if e.kind == "wrong" and e.problem.base().canon() not in have]
 
 
-def exit_code(entries, labels, selected_before_part):
-    """꼬리표 -> 종료 코드(모듈 설명 "종료 코드")."""
+def exit_code(entries, labels, selected_before_part, held=0):
+    """꼬리표 -> 종료 코드(모듈 설명 "종료 코드"). held: 돌리지 않은 golden_only 줄 수(명시적으로 뺀 것은 0)."""
     if any(lb in GATE_FAIL for lb in labels):
         return EXIT_FAIL
     if not entries:
         return EXIT_EMPTY_PART if selected_before_part else EXIT_NOTHING
-    if all(lb == "SKIP" for lb in labels) or \
+    if held or all(lb == "SKIP" for lb in labels) or \
             any(e.kind == "wrong" and lb == "SKIP" for e, lb in zip(entries, labels)):
         return EXIT_NOTHING
     if any(lb == "PERF_INFO" for lb in labels):
@@ -361,6 +365,16 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
     path, entries = load_suite(name)
     from nkidnn.bench import golden
     gsave, gref = opts.pop("golden_save", None), opts.pop("golden", None)
+    goverwrite = opts.pop("golden_overwrite", False)
+    skip_go = opts.pop("skip_golden_only", False)
+    if goverwrite and not gsave:
+        raise ValueError("--golden-overwrite needs --golden-save")
+    if gsave is True:
+        gsave = golden.default_label()              # 이름을 정할 수 없으면 ValueError(사용법 오류)
+    elif gsave:
+        golden.check_name(gsave)
+    if gsave and gref and gsave == gref:
+        raise ValueError(f"--golden-save and --golden name the same record {gsave!r}")
     gold_index = golden.load(gref, out_path) if gref else None
     if gold_index is not None:
         def gold(p, rec):
@@ -369,12 +383,13 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         gold = None
     if filt:
         entries = apply_filter(entries, filt)
-    # golden_only 줄은 --golden이 있을 때만 고른다(그 base는 남으므로 --part의 무리 나누기는 바뀌지 않는다)
-    held = [e for e in entries if e.golden_only and gold is None]
-    entries = [e for e in entries if not (e.golden_only and gold is None)]
     selected_before_part = len(entries)
     if part:
         entries = select_part(entries, *parse_part(part))
+    # golden_only 줄은 --golden이 있을 때만 판정할 수 있다. 없으면 돌리지 않고(그 base는 남는다) 종료 코드 3이다.
+    # --skip-golden-only면 명시적으로 뺀 것이라 종료 코드에 넣지 않는다.
+    held = [e for e in entries if e.golden_only and gold is None]
+    entries = [e for e in entries if not (e.golden_only and gold is None)]
     orphans = missing_bases(entries)
     probs, tags = {}, {}
     for e in entries:
@@ -395,23 +410,27 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         targets = {c: probs[c].driver for c in probs}
     out_path = Path(out_path) if out_path else results.default_path()
     inproc = mode in ("chip", "perf")
-    if gsave is not None and gsave is True:
-        gsave = golden.default_label()
+    gold_have = None
+    if gsave:                                           # 다른 코드의 기록을 덮어쓰려 하면 실행 전에 거부
+        keys = {golden.key(e.problem, mode) for e in entries if e.kind != "wrong"}
+        gold_have = golden.check_save(gsave, keys, results.code_hashes(), out_path, goverwrite)
     log(f"gate {name}{f' part {part}' if part else ''} ({path}), mode {mode}, {len(entries)} entries, "
         f"{len(probs)} problems, "
         + ("in-process" if inproc else f"-j {jobs}")
         + (f", denominator check on {len(targets)} problem(s)" if targets else "")
         + (f", golden save -> {gsave}" if gsave else "") + (f", golden compare <- {gref}" if gref else ""))
     if held:
-        log(f"  {len(held)} golden_only line(s) not selected (they are judged only with --golden): "
-            + ", ".join(str(e.lineno) for e in held))
+        log(f"  {len(held)} golden_only line(s) not run: they can be judged only with --golden"
+            + (" (left out by --skip-golden-only)" if skip_go else " -> exit 3 unless --skip-golden-only")
+            + ": lines " + ", ".join(str(e.lineno) for e in held))
     for e in orphans:
         log(f"  tool defect: wrong variant on line {e.lineno} has no base among the selected lines (-> UNJUDGED)")
     t0 = time.time()
     recs = {}
     labels = [None] * len(entries)
     done = [0]
-    saved = [0]
+    gstat = {"saved": 0, "same": 0, "conflict": 0}
+    conflicts = set()
 
     def settle():
         """결과가 다 모인 줄에 꼬리표를 달고 바로 기록한다(중간에 끊겨도 끝난 줄은 남는다)."""
@@ -428,6 +447,8 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
             rec = recs[e.problem.canon()]
             lb = label(e, rec, base_rec, mode, opts.get("prepare", False),
                        gold if e.kind in ("normal", "base", "wrong") else None)
+            if e.problem.canon() in conflicts and lb not in GATE_FAIL:
+                lb = "GOLDEN_CONFLICT"                  # 같은 코드인데 기록과 바이트가 다르다(쓰지 않았다)
             labels[i] = lb
             g = {"suite": str(name), "part": part, "line": e.lineno, "expect": e.expect, "kind": e.kind,
                  "note": e.note, "label": lb, "gate_fail": lb in GATE_FAIL}
@@ -440,8 +461,12 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
     def finish(p, rec):
         recs[p.canon()] = rec
         done[0] += 1
-        if gsave and golden.save(gsave, p, mode, rec, out_path):
-            saved[0] += 1
+        if gsave:
+            st = golden.save(gsave, p, mode, rec, gold_have, out_path, goverwrite)
+            if st is not None:
+                gstat[st] += 1
+            if st == "conflict":
+                conflicts.add(p.canon())
         tag = " ".join(tags.get(p.canon(), []))
         log(f"[{done[0]:3d}/{len(probs)}] {core.summary_line(rec)}" + (f"  {tag}" if tag else ""))
         settle()
@@ -481,7 +506,7 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         rows.append((e, rec, lb))
         if lb in GATE_FAIL:
             failed.append((e, rec, lb))
-    code = exit_code(entries, labels, selected_before_part)
+    code = exit_code(entries, labels, selected_before_part, 0 if skip_go else len(held))
     log("")
     log(f"gate {name}{f' part {part}' if part else ''}: {VERDICT[code]}  entries {len(entries)}  "
         f"wall {wall:.0f}s  -> {out_path}")
@@ -493,7 +518,9 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
     for drv, d in sorted(by_drv.items()):
         log(f"  {drv:6s} " + "  ".join(f"{k} {v}" for k, v in sorted(d.items())))
     if gsave:
-        log(f"golden: saved {saved[0]} problem(s) -> {golden.root(out_path) / gsave}")
+        log(f"golden: saved {gstat['saved']}, already recorded with the same bytes {gstat['same']}, "
+            f"conflicting (not written) {gstat['conflict']} -> {golden.root(out_path) / gsave}"
+            + (" (--golden-overwrite)" if goverwrite else ""))
     if gold is not None:
         n_eq = sum(1 for e, rec, lb in rows if e.kind in ("normal", "base") and rec.get("outputs_sha256")
                    and gold(e.problem, rec).get("equal") is True)
@@ -519,6 +546,9 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
                 log(f"           base: {core.summary_line(recs[e.problem.base().canon()])}")
             if lb == "GOLDEN_DIFF" and gold is not None:
                 log(f"           golden: {gold(e.problem, rec)}")
+            if lb == "GOLDEN_CONFLICT":
+                log(f"           golden {gsave!r} already records other bytes for this problem from the same code "
+                    f"(not overwritten; nondeterministic output?)")
             if lb == "UNJUDGED" and e.kind == "wrong":
                 log("           the base of this wrong variant was not run (tool defect)")
     if code == EXIT_EMPTY_PART:
@@ -533,6 +563,8 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
             sk = sum(1 for e, lb in zip(entries, labels) if lb == "SKIP" and e.kind == "wrong")
             if sk:
                 why.append(f"{sk} wrong variant(s) SKIP (not run, so not caught)")
+            if held and not skip_go:
+                why.append(f"{len(held)} golden_only wrong variant(s) not run (no --golden)")
             log(f"nothing judged: {'; '.join(why)}, exit {code}")
     elif code == EXIT_UNCONFIRMED:
         n = sum(lb == "PERF_INFO" for lb in labels)

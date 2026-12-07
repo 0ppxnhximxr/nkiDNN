@@ -18,7 +18,8 @@
     proj=qkv|q), scale(1+scale x 인자, 기본 1.25. 모든 proj), noq(q 가중치를 빼고 부른다. 커널은 k, v 둘만 내고
     판정은 출력 개수가 모자라 거른다. proj=qkv), eps(LayerNorm eps x 인자, 기본 10. 모든 proj), normeps(q·k RMSNorm
     eps x 인자, 기본 10. proj=qkv|q. 둘 다 inp=tiny에서만 수치로 보인다), xround(res=fp32에서 잔차 입력을 bf16 값으로
-    반올림. 출력이 bf16이라 수치 판정은 거르지 못하고 golden 바이트 대조가 거른다. 묶음에서는 golden_only).
+    반올림. 토큰별 공통 이동이 큰 inp=shift에서 수치로 걸린다: D 256 시뮬레이터 비율 qkv 20.2, q 17.2, v 20.2. inp=big은
+    공통 이동이 50뿐이라 0.75~0.99로 통과한다).
 """
 
 import math
@@ -53,7 +54,7 @@ WRONGS = {"rope": Wrong(-1.0, float, "RoPE 표의 sin x 인자(-1이면 회전 �
           "noq": Wrong(0, int, "q 가중치를 빼고 부른다(출력이 k, v 둘. 출력 개수 판정의 음성 대조)"),
           "eps": Wrong(10.0, float, "커널의 LayerNorm eps x 인자(inp=tiny에서만 수치로 보인다)"),
           "normeps": Wrong(10.0, float, "커널의 q·k RMSNorm eps x 인자(inp=tiny에서만 수치로 보인다)"),
-          "xround": Wrong(0, int, "res=fp32에서 잔차 입력을 bf16 값으로 반올림(golden 바이트 대조의 음성 대조)")}
+          "xround": Wrong(0, int, "res=fp32에서 잔차 입력을 bf16 값으로 반올림(inp=shift에서 수치로 걸린다)")}
 
 
 def validate(p):
