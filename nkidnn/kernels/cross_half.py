@@ -248,12 +248,31 @@ def _cross_blocks(T, tok_block, first_block):
 # 프로그램 순서 짜기
 # ---------------------------------------------------------------------------
 
+class _AnyOf:
+    """미뤄 둔 일 하나에 붙이는 여러 키. force(k)는 그 가운데 하나만 맞아도 그 일을 낸다(버퍼 재사용과 소비자 기한을
+    같이 걸 때)."""
+
+    __slots__ = ("keys",)
+
+    def __init__(self, *keys):
+        self.keys = tuple(k for k in keys if k is not None)
+
+
+def _hits(k, key):
+    return k == key or (isinstance(k, _AnyOf) and key in k.keys)
+
+
 class _Prog:
     """Tensor Engine 슬롯 단위로 프로그램 순서를 만든다.
 
     슬롯 하나 = TE 명령 몇 개(te) + 그 뒤에 낼 다른 엔진 일(post, side). later(fn, n)은 지금부터 n 슬롯 뒤의
     post에 fn을 넣는다. spread()는 LN 단계 같은 일을 여러 슬롯의 side에 펼친다. 모든 일을 붙인 뒤 emit()으로
     한꺼번에 낸다(그 순서가 엔진별 명령 순서가 된다).
+
+    프로그램 순서가 곧 의미다. 늦춘 일(later)은 그 결과를 읽는 소비자보다 먼저 나가야 하고, 그 일이 읽는 버퍼를 다음
+    생산자가 덮어쓰기 전에 나가야 한다. 지연(슬롯 수)은 기본 크기(Anima)의 단계 길이에 맞춘 값이라 단계가 짧은 크기에서는
+    이 순서를 넘을 수 있다. 그래서 늦춘 일에 소비자·재사용 키를 붙이고(_AnyOf), 소비자나 다음 생산자를 내기 직전에
+    force(키)로 아직 남은 일을 먼저 낸다. 기한 안에 이미 나간 일은 force가 건드리지 않으므로 기본 크기의 순서는 그대로다.
     """
 
     def __init__(self):
@@ -293,12 +312,20 @@ class _Prog:
             self.pending.append((len(self.slots) - 1 + n, fn, key))
 
     def force(self, key):
-        """key로 미뤄 둔 일을 지금 낸다. 같은 버퍼(PSUM bank 등)를 다음 사용자에게 넘기기 직전에 부른다."""
-        hit = [(due, fn, k) for due, fn, k in self.pending if k == key]
+        """key로 미뤄 둔 일을 지금 낸다. 같은 버퍼(PSUM bank 등)를 다음 사용자에게 넘기기 직전, 또는 늦춘 일의 결과를
+        읽는 소비자를 내기 직전에 부른다. 여러 키(_AnyOf)를 단 일은 그중 하나만 맞아도 낸다. 늦춘 순서(기한)대로 낸다."""
+        hit = [(due, fn, k) for due, fn, k in self.pending if _hits(k, key)]
         if hit:
-            self.pending = [x for x in self.pending if x[2] != key]
+            self.pending = [x for x in self.pending if not _hits(x[2], key)]
             for _, fn, _ in sorted(hit, key=lambda x: x[0]):
                 self.now(fn)
+
+    def pending_keys(self):
+        """아직 내지 않은 일의 키 목록(검사용)."""
+        out = []
+        for _, _, k in self.pending:
+            out += list(k.keys) if isinstance(k, _AnyOf) else [k]
+        return out
 
     def spread(self, fns, lo, hi):
         """fns를 슬롯 [lo, hi)의 side에 고르게 펼친다."""
@@ -815,6 +842,7 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
 
     prog = _Prog()
     ctr = {"proj": 0, "q": 0, "io": 0, "res": 0}
+    q_made = set()             # 만든 Q 타일 (블록, 타일): 어텐션 라운드가 읽기 전에 있어야 한다
 
     def proj_acc():
         """다음 projection bank. 그 bank를 읽는 미뤄 둔 일(앞 타일의 q 쓰기, O 비우기)을 먼저 낸다(프로그램 순서가
@@ -831,7 +859,14 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
     # ---- 채움 타일: A 구간에서 어텐션 단계 사이에 넣는 projection 타일. (행렬곱 함수 목록, 타일 끝에서 부를 일)
     def q_fill(bi, t):
         """Q(bi) 출력 타일 t. 끝: RMS 마무리(제곱은 바로, 평균 제곱 행렬곱과 rstd는 rms_lag 슬롯 뒤, q 쓰기는
-        apply_lag 슬롯 뒤. q 쓰기는 이 bank를 다음 사용자가 받기 전에 반드시 나간다)."""
+        apply_lag 슬롯 뒤). 늦춘 두 일의 순서 조건(K1-T4):
+          - q 쓰기는 이 bank를 다음 사용자가 받기 전에(키 ("proj", b)), 그리고 이 q 타일을 읽는 A(bi) 라운드 t의 첫 MM1
+            전에 나간다(키 ("q_ready", bi, t): 주기 루프가 그 라운드를 내기 직전에 force한다). 단계가 짧으면(F/128=2,
+            코어당 토큰 256 이하) apply_lag 7 슬롯이 그 라운드를 넘어 어텐션이 쓰기 전의 q를 읽었다(NaN).
+          - rstd·q 쓰기는 같은 칸 r(sq_q, rq 두 벌)을 다시 쓰는 다음다음 Q 타일의 제곱·rstd보다 먼저 나간다(키 ("sq", r),
+            ("rq", r): 그 타일의 end가 force한다).
+          - rstd는 q 쓰기의 생산자다: q 쓰기를 내는 force(bank 재사용, 기한)는 rstd도 함께 낸다(rstd가 q 쓰기의 키를 모두
+            가지고 기한이 더 이르므로 먼저 나간다). rms_lag가 bank 재사용보다 길면 q 쓰기가 rstd보다 먼저 나갔다."""
         _, tb = blocks[bi]
         hn = hn_bufs[bi % n_hn]
         acc, key = proj_acc()
@@ -852,9 +887,13 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
                                       operand0=wcol[0:P, 0:1], op1=nl.multiply, operand1=rq[0:P, r, 0:tb])
 
         def end():
+            dl = ("q_ready", bi, t)
+            prog.force(("sq", r))            # 칸 r의 앞 사용자(두 타일 전)의 rstd·q 쓰기를 이 제곱보다 먼저
+            prog.force(("rq", r))
             prog.now(square)
-            prog.later(rms_mm, rms_lag)
-            prog.later(apply, max(apply_lag, rms_lag + 1), key)
+            prog.later(rms_mm, rms_lag, _AnyOf(key, dl, ("sq", r), ("rq", r)))
+            prog.later(apply, max(apply_lag, rms_lag + 1), _AnyOf(key, dl, ("rq", r)))
+            q_made.add((bi, t))
         return mms, end
 
     def xr_load(bi, j, xslot):
@@ -984,22 +1023,39 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
                 for pr in att.pairs(r, *blocks[i], L, hpt, b_first, o_bufs[i]):
                     ss = att.steps(pr)
                     for si, (m1, m2) in enumerate(ss):
-                        steps.append((m1, m2, pr if si == len(ss) - 1 else None))
+                        steps.append((m1, m2, pr if si == len(ss) - 1 else None, si == 0))
             fill = fills[r]() if r < len(fills) else None
             if fill is not None and fill[2] is not None:
                 fill[2]()                         # 채움 타일 시작 전 일(residual 재적재)
+            if steps:
+                # 소비자 기한: 이 라운드의 MM1은 q 타일 r(블록 i)을 읽는다. 그 타일의 rstd·q 쓰기가 아직 미뤄져 있으면
+                # 지금 낸다(Anima 크기에서는 이미 나가 있어 아무것도 바뀌지 않는다).
+                assert (i, r) in q_made, f"attention A({i}) round {r} is scheduled before its Q tile"
+                prog.force(("q_ready", i, r))
+                assert ("q_ready", i, r) not in prog.pending_keys()
             if not steps:
                 for ch in chunks(fill[0], 4):
                     prog.te(ch)
             else:
                 fch = chunks(fill[0], len(steps)) if fill is not None else [[] for _ in steps]
-                for (m1, m2, last), ch in zip(steps, fch):
+                o_first = defer and i == nb - 1 and r == 0     # 채움이 O(nb-2)의 첫 출력 타일: o 타일들을 처음 읽는다
+                for si, ((m1, m2, last, first_step), ch) in enumerate(zip(steps, fch)):
                     prog.te([m1])
                     if ch:
+                        if o_first:
+                            # 소비자 기한: 이 묶음의 행렬곱이 읽는 o 타일(블록 nb-2)의 어텐션 정규화가 아직 미뤄져 있으면 먼저
+                            k0 = (si * len(fill[0])) // len(steps)
+                            for t in range(k0, k0 + len(ch)):
+                                prog.force(("o_ready", nb - 2, t))
                         prog.te(ch)
+                    if first_step:
+                        # O_aug bank(6, 7)를 새 pair가 덮어쓰기 전에 앞 pair의 정규화(그 bank를 읽는다)를 낸다
+                        prog.force(("oaug",))
                     prog.te([m2])
                     if last is not None:
-                        prog.later(lambda pr=last: att.epilogue(pr), epi_lag)
+                        # 정규화한 o 타일 r(블록 i)는 O(i)가 읽는다: 그 행렬곱 전에 force(("o_ready", i, r)).
+                        # O_aug bank는 다음 pair의 첫 MM2가 다시 쓴다: force(("oaug",)).
+                        prog.later(lambda pr=last: att.epilogue(pr), epi_lag, _AnyOf(("o_ready", i, r), ("oaug",)))
             if fill is not None:
                 fill[1]()                         # 채움 타일 끝 일(RMS 마무리 또는 O 비우기)
         a_hi = len(prog.slots)
@@ -1042,10 +1098,16 @@ def cross_half_fm(x_T, scale1p, shift, gate, wq_t, q_norm_w, wo_t, k_T, v, score
             # 앞 사용자)은 A 구간 첫 슬롯들까지 이미 나갔다.
             prog.spread(early, a_lo + max(2, (a_hi - a_lo) // 2), a_hi)
         o_lo = len(prog.slots)
-        for mk in ofs:
+        for jo, mk in enumerate(ofs):
             mms, start, end = mk()
             start()
-            for ch in chunks(mms, 2):
+            for ci, ch in enumerate(chunks(mms, 2)):
+                if jo == 0:
+                    # 소비자 기한: O(i)의 첫 출력 타일이 o 타일들을 처음 읽는다(행렬곱 하나 = 수축 o 타일 하나, 차례대로).
+                    # 그 o 타일의 어텐션 정규화(epilogue)가 아직 미뤄져 있으면 이 행렬곱 묶음 전에 낸다.
+                    k0 = (ci * len(mms)) // 2
+                    for t in range(k0, k0 + len(ch)):
+                        prog.force(("o_ready", i, t))
                 prog.te(ch)
             end()
         o_hi = len(prog.slots)

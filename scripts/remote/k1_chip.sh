@@ -13,7 +13,8 @@ here=$(dirname "$(readlink -f "$0")")
 core=${K1_CORE:-0}
 mkdir -p "$dir"
 first_src=${1#*:}
-NKIDNN_SRC=$first_src bash ~/nkidnn/remote/run.sh "$here/k1_bytecmp.py" list $which > "$dir/cases.txt"
+cases=$(mktemp)
+NKIDNN_SRC=$first_src bash ~/nkidnn/remote/run.sh "$here/k1_bytecmp.py" list $which > "$cases"
 while IFS= read -r c; do
     for spec in "$@"; do
         tag=${spec%%:*}
@@ -24,5 +25,6 @@ while IFS= read -r c; do
         NKIDNN_SRC=$src bash ~/nkidnn/remote/corerun.sh "$core" bash ~/nkidnn/remote/run.sh "$here/k1_bytecmp.py" run "$c" \
             --tag "$tag" --dir "$dir"
     done
-done < "$dir/cases.txt"
+done < "$cases"
+rm -f "$cases"
 echo "k1_chip done"
