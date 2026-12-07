@@ -40,6 +40,9 @@ def main():
     p.add_argument("--synthetic", action="store_true",
                    help="기준 파일 없이 난수 입력으로 시간만 잰다(다른 해상도용). --latent는 한 변, --latent-w로 가로를 따로 준다")
     p.add_argument("--latent-w", type=int, default=0)
+    p.add_argument("--energy", type=float, default=0.0,
+                   help="0보다 크면 커널 종류마다 이 초만큼 이어서 돌리며 die 전력 사용률을 읽는다. "
+                        "전력 x 시간이 호출 한 번의 에너지(상대값)다")
     args = p.parse_args()
 
     if args.synthetic:
@@ -130,6 +133,48 @@ def main():
         on["capture"] = True
         call()
         on["capture"] = False
+        energy = {}
+        if args.energy > 0:
+            import threading
+
+            def die_bips():
+                try:
+                    rows = open("/sys/devices/virtual/neuron_device/neuron0/stats/hardware/power/utilization_raw"
+                                ).read().strip().splitlines()[1:]
+                    return max(int(r.split(",")[1]) for r in rows if r.count(",") >= 2)
+                except (OSError, ValueError):
+                    return None
+
+            for name, (fn, a, k) in sorted(first_call.items()):
+                samples, stop = [], threading.Event()
+
+                def sample():
+                    while not stop.is_set():
+                        v = die_bips()
+                        if v is not None:
+                            samples.append((time.perf_counter(), v))
+                        time.sleep(0.1)
+
+                th = threading.Thread(target=sample, daemon=True)
+                torch.neuron.synchronize()
+                t_begin = time.perf_counter()
+                th.start()
+                calls = 0
+                while time.perf_counter() - t_begin < args.energy:
+                    for _ in range(20):
+                        out = fn(*a, **k)
+                    torch.neuron.synchronize()
+                    calls += 20
+                t_stop = time.perf_counter()
+                stop.set()
+                th.join()
+                # 앞 1초는 전력 값이 올라오는 구간이라 뺀다
+                steady = [v for ts, v in samples if ts - t_begin > 1.0]
+                ms = (t_stop - t_begin) * 1000 / calls
+                pw = sum(steady) / len(steady) / 100 if steady else float("nan")
+                energy[name] = {"ms": round(ms, 4), "die_power_pct": round(pw, 1), "energy_pct_ms": round(pw * ms, 2)}
+                time.sleep(2.0)
+
         period = {}
         for name, (fn, a, k) in sorted(first_call.items()):
             best = None
@@ -179,6 +224,7 @@ def main():
         "free_run_by_num_blocks_ms": sweep,
         "per_block_ms": round((sweep[full] - sweep[0]) / full, 4),
         "back_to_back_period_ms": period,
+        "energy": energy,
         "back_to_back_block_sum_ms": round(sum(v * (2 if k == "back" else 1) for k, v in period.items()
                                                if k != "attn_self_general"), 4),
         "ideal_ms": ideal,
