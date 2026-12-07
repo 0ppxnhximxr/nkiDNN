@@ -527,18 +527,23 @@ class Qwen35Text:
 
     @torch.inference_mode()
     def forward(self, ids: torch.Tensor, pad_mask: Optional[torch.Tensor] = None, neutral_pad: bool = True,
-                tap: Optional[Callable] = None) -> torch.Tensor:
-        """ids [L] → last_hidden_state [L, D] (dtype). 위치는 0..L−1."""
+                tap: Optional[Callable] = None, inputs_embeds: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """ids [L] → last_hidden_state [L, D] (dtype). 위치는 0..L−1.
+
+        inputs_embeds [L, D]를 주면 임베딩 대신 그것을 첫 잔차로 쓴다(ids는 무시, 층 단위 진단용)."""
         c = self.cfg
-        ids = torch.as_tensor(ids).reshape(-1)
-        L = ids.shape[0]
+        if inputs_embeds is not None:
+            L = inputs_embeds.shape[0]
+        else:
+            ids = torch.as_tensor(ids).reshape(-1)
+            L = ids.shape[0]
         if pad_mask is not None:
             pad_mask = torch.as_tensor(pad_mask, dtype=torch.bool).reshape(-1)
             if pad_mask.shape[0] != L:
                 raise ValueError("pad_mask length")
         cos, sin = rope_tables(L, c.rotary_dim, c.rope_theta)
         rope = (cos.to(self.dtype), sin.to(self.dtype))
-        x = self.embed(ids)
+        x = self.embed(ids) if inputs_embeds is None else inputs_embeds.to(self.residual_dtype)
         if tap is not None:
             tap("embed", -1, x)
         for i, lw in enumerate(self.layers):
