@@ -4,6 +4,11 @@
     NKIDNN_SRC=~/nkidnn/moss-ref/src ~/venvs/moss/bin/python moss_model_equiv.py --dtype fp32
     NKIDNN_SRC=~/nkidnn/moss-ref/src ~/venvs/moss/bin/python moss_model_equiv.py --dtype bf16
     NKIDNN_SRC=~/nkidnn/moss-ref/src ~/venvs/moss/bin/python moss_model_equiv.py --dtype fp32 --wrong all
+    NKIDNN_SRC=~/nkidnn/moss-ref/src CUDA_VISIBLE_DEVICES= ~/venvs/moss/bin/python moss_model_equiv.py --cpu-loader
+
+--cpu-loader: CPU FP32, 256²(L=62, 조건·비조건)에서 우리 구현을 safetensors에서 직접 읽어(diffusers 없이,
+load_official_checkpoint) 공식 트랜스포머(diffusers from_pretrained)와 비교한다. Trn2 호스트처럼 diffusers가
+없는 곳에서 쓰는 적재 경로의 확인이다.
 
 A10에 FP32 두 벌(약 38 GiB)은 들어가지 않으므로, 우리 모듈을 meta 장치에서 만들고 공식 모듈의
 파라미터 텐서를 복사 없이 그대로 받는다(load_official_state_dict(..., assign=True)). 모든 파라미터의
@@ -148,12 +153,38 @@ class Wrong:
             setattr(obj, attr, val)
 
 
+@torch.no_grad()
+def cpu_loader_check():
+    torch.set_num_threads(8)
+    off = mc.load_official_transformer(torch.float32, device=None)
+    sd = mi.load_official_checkpoint(mc.MODELS / "transformer", dtype=torch.float32)
+    ours = mi.build_model(mi.config_from_state_dict(sd), device="meta")
+    ours.load_official_state_dict(sd, assign=True)
+    independent = ours.patch_embed.weight.data_ptr() != off.video_embedder.weight.data_ptr()
+    c = mc.load_cond(COND_DIR / "p062.pt")
+    x = mc.make_noise(7, 256, 256)
+    rows = []
+    for skip in ((), (22,)):
+        a = off(x, torch.tensor(700.0), c["embeds"], c["mask"], skip_layers=list(skip) or None).sample
+        b = ours(x, torch.tensor(700.0), c["embeds"], c["mask"], skip_layers=skip)
+        rows.append({"skip": list(skip), **compare(b, a)})
+        mc.log(rows[-1])
+    res = {"independent_tensors": independent, "rows": rows,
+           "pass": independent and all(r["bit_identical"] for r in rows)}
+    mc.write_json(mc.OUT / "r_t2" / "equiv_cpu_loader.json", res)
+    if not res["pass"]:
+        raise SystemExit(1)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--dtype", choices=["fp32", "bf16"], default="fp32")
     p.add_argument("--conds", nargs="*", default=DEFAULT_CONDS)
     p.add_argument("--wrong", nargs="*", default=None, help="'all' 또는 변형 이름들")
+    p.add_argument("--cpu-loader", action="store_true")
     args = p.parse_args()
+    if args.cpu_loader:
+        return cpu_loader_check()
     mc.strict_fp32()
     flags = mc.assert_no_tf32()
     dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[args.dtype]
