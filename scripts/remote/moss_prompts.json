@@ -1,0 +1,404 @@
+{
+ "about": "MOSS-Image reference prompt set (our own sentences). L counts the official chat template (add_generation_prompt=True, enable_thinking=True) and right truncation at 4096. token_sha256 = SHA-256 of the UTF-8 string of the comma-separated decimal token ids.",
+ "hf_repo": "OpenMOSS-Team/MOSS-Image-Base",
+ "hf_revision": "85975793d8b3d432f1b6e27f352abaa4c2a4c0d3",
+ "sampling": {
+  "steps": 50,
+  "guidance_scale": 3.0,
+  "uncond_skip_layers": [
+   22
+  ],
+  "shift": 5.0
+ },
+ "negative": {
+  "id": "neg_empty",
+  "text": "",
+  "L": 10,
+  "token_sha256": "8b2bc8db9667bcad26590f7b57b0ca3cff3192000f7c884a586a4db175b4d1c4"
+ },
+ "capture_steps": [
+  0,
+  25,
+  49
+ ],
+ "prompts": [
+  {
+   "id": "p012",
+   "target": 12,
+   "L": 12,
+   "L_untruncated": 12,
+   "kind": "hand",
+   "chars": 11,
+   "token_sha256": "15bddb8137a86b349b4f20a6927e37d040300918390c8681bc81c2f3bd47810b",
+   "text": "a waterfall"
+  },
+  {
+   "id": "p023",
+   "target": 23,
+   "L": 23,
+   "L_untruncated": 23,
+   "kind": "hand",
+   "chars": 67,
+   "token_sha256": "888d9459f5ad15f632f954836c60b8782aa512080bc6998a6cc496b4cbe27b4c",
+   "text": "watercolor sketch, quiet fishing village at dawn, soft morning mist"
+  },
+  {
+   "id": "p034",
+   "target": 34,
+   "L": 34,
+   "L_untruncated": 34,
+   "kind": "hand",
+   "chars": 106,
+   "token_sha256": "75368f88360ccbeb6763221b57ec2278ac0e6f92f76e156b194b8d936d8312fc",
+   "text": "An old wooden rowboat tied to a stone pier on a calm lake, with autumn trees reflected in the still water."
+  },
+  {
+   "id": "p062",
+   "target": 62,
+   "L": 62,
+   "L_untruncated": 62,
+   "kind": "hand",
+   "chars": 228,
+   "token_sha256": "a6e9021692dcd9870c796c1388eefd8f316559e2e48c1a8e85fa43ba28451ae6",
+   "text": "A cozy bakery counter at seven in the morning: trays of braided bread, a chalkboard menu with prices, steam rising from a copper kettle, and warm window light falling across flour-dusted wooden shelves. Shot on a 35mm film lens."
+  },
+  {
+   "id": "p150",
+   "target": "~150",
+   "L": 146,
+   "L_untruncated": 146,
+   "kind": "hand",
+   "chars": 641,
+   "token_sha256": "b3f354299791e0e3ca72c4a752fc7322e2163f8dd2b7cd1ec8a316d1c84d2bf7",
+   "text": "A wide, high-detail photograph of a mountain railway station on a clear winter afternoon. A red two-car train waits at the single platform, its windows fogged from the warm air inside. Snow is piled along the edge of the platform and on the slanted roof of the small timber station house, where a round clock above the door reads a quarter past three. A few passengers in wool coats and knitted hats carry skis and backpacks toward the train. Behind the station, a steep valley opens toward jagged peaks with long blue shadows, and a thin line of smoke rises from a farmhouse chimney on the far slope. Crisp air, sharp focus, natural colors."
+  },
+  {
+   "id": "p300",
+   "target": "~300",
+   "L": 299,
+   "L_untruncated": 299,
+   "kind": "hand",
+   "chars": 1331,
+   "token_sha256": "767e094f9094240549624ed54442d4eda285a014b7aa12dfd32c50b2932191c4",
+   "text": "An editorial illustration for a magazine feature about urban gardening, drawn in a clean flat style with soft grain texture and a limited palette of sage green, terracotta, cream, and deep navy. The scene shows the rooftop of a five-story brick apartment building in the early evening. Raised wooden planter boxes run along the parapet, filled with tomato vines tied to bamboo stakes, rows of lettuce, a tangle of nasturtiums, and tall sunflowers leaning toward the setting sun. In the middle of the roof a young woman in rolled-up overalls waters a bed of herbs with a dented metal watering can, while an older man sits on an upturned crate repairing a drip irrigation hose. A small boy kneels beside a wooden bin labeled COMPOST and peers at an earthworm in his palm. String lights hang between two poles above a folding table set with mismatched mugs and a teapot. A water tower and the silhouettes of neighboring rooftops, some with their own gardens and solar panels, fill the background under a sky that fades from peach to dusky blue. Pigeons rest on a ledge, a bicycle leans against the stairwell door, and a hand-painted sign on the door says ROOF GARDEN, MEMBERS WELCOME. Balanced composition with the woman slightly left of center, gentle long shadows, and a calm, hopeful mood. No text other than the two painted signs."
+  },
+  {
+   "id": "p512",
+   "target": 512,
+   "L": 512,
+   "L_untruncated": 512,
+   "kind": "hand, trimmed at a word boundary",
+   "chars": 2385,
+   "token_sha256": "ecb58f7add1be8bf2fab4d5ec396276e5ed3fca2945482bab64f2ff64b216f99",
+   "text": "A richly detailed cinematic still from a quiet science fiction film, set inside the observation deck of a research station built into the side of an ice cliff on a distant moon. The room is long and low, with a curved ceiling of brushed aluminum panels and a continuous window that wraps around the far wall. Through the window, a gas giant fills nearly half of the sky, its banded clouds in shades of amber, cream, and rust, with a storm system like a dark eye near its lower edge. Thin rings cut across the planet at a shallow angle and cast a faint shadow line over its surface. Below the window, a frozen plain stretches toward a range of pale blue ice ridges, and two small tracked vehicles with yellow lights crawl along a marked route toward a drilling tower in the distance. Inside the room, three scientists work at a long console. On the left, a tall man with a gray beard and a knitted cap studies a holographic map of the subsurface ocean, rendered as layers of glowing contour lines in teal. In the center, a woman with short black hair and a patched orange jumpsuit leans over a microscope connected by a coiled cable to a tablet, where a magnified image of a translucent, many-armed organism is displayed. On the right, a younger researcher with headphones around her neck types notes on a battered keyboard, a mug of tea steaming beside her elbow, and a small potted fern under a grow lamp adds a spot of green. The console is cluttered with sample tubes in a foam rack, a paper notebook with handwritten equations, a roll of gray tape, and a photograph of a beach pinned under a magnet. Warm interior light from recessed strips contrasts with the cold, diffuse light of the planet, giving the faces a mix of orange and blue tones. Fine frost patterns creep along the lower corners of the window glass. Reflections of the console screens float faintly over the view outside. The camera sits at chest height near the doorway, using a wide lens with slight barrel distortion, and the depth of field is deep enough to keep both the scientists and the planet in focus. Subtle film grain, muted contrast, and a calm, curious atmosphere, as if this is an ordinary night shift in an extraordinary place. A small status display near the door shows the station name ARCTURUS DEEP and the local time 02:14, in clean white sans serif letters. Everything feels lived in, practical,"
+  },
+  {
+   "id": "p1000",
+   "target": "~1000",
+   "L": 1013,
+   "L_untruncated": 1013,
+   "kind": "generated layout JSON",
+   "chars": 2937,
+   "token_sha256": "d2f737becd60de48a7231a91ac775abac6f0522e9a25f672e8863e4b96a99bf6",
+   "text": "{\"canvas\": {\"width\": 1024, \"height\": 1024, \"background\": \"a sunlit plaza paved with warm stone\", \"style\": \"grainy medium-format film photograph\"}, \"global\": {\"mood\": \"busy but relaxed afternoon\", \"lighting\": \"low golden sunset light\", \"camera\": \"wide establishing shot\"}, \"elements\": [{\"id\": 1, \"bbox\": [792, 432, 880, 696], \"object\": \"coral pink street lamp\", \"material\": \"glazed ceramic\", \"description\": \"a potter shaping a tall vase on a spinning wheel, warm tungsten interior light\"}, {\"id\": 2, \"bbox\": [440, 128, 616, 312], \"object\": \"coral pink music box\", \"material\": \"woven rattan\", \"description\": \"an owl perched on a moss-covered gravestone, harsh midday sun\"}, {\"id\": 3, \"bbox\": [816, 464, 920, 544], \"object\": \"charcoal black music box\", \"material\": \"frosted glass\", \"description\": \"a juggler tossing burning torches at night, hazy morning backlight\"}, {\"id\": 4, \"bbox\": [704, 200, 776, 536], \"object\": \"burnt orange umbrella\", \"material\": \"faded canvas\", \"description\": \"a sleeping cat on a pile of hand-knitted sweaters, low golden sunset light\"}, {\"id\": 5, \"bbox\": [256, 160, 464, 264], \"object\": \"crimson birdcage\", \"material\": \"weathered wood\", \"description\": \"a violin maker varnishing an unfinished instrument, flickering candlelight\"}, {\"id\": 6, \"bbox\": [528, 792, 872, 880], \"object\": \"slate gray flower pot\", \"material\": \"brushed steel\", \"description\": \"a blacksmith hammering a red-hot horseshoe, harsh midday sun\"}, {\"id\": 7, \"bbox\": [232, 360, 544, 480], \"object\": \"olive green radio\", \"material\": \"glazed ceramic\", \"description\": \"an owl perched on a moss-covered gravestone, dramatic light through storm clouds\"}, {\"id\": 8, \"bbox\": [608, 280, 912, 512], \"object\": \"crimson bicycle\", \"material\": \"frosted glass\", \"description\": \"a mountaineer roped to a frozen waterfall, low golden sunset light\"}, {\"id\": 9, \"bbox\": [232, 296, 304, 544], \"object\": \"mustard yellow umbrella\", \"material\": \"frosted glass\", \"description\": \"a group of penguins sliding down an icy slope, neon reflections in puddles\"}, {\"id\": 10, \"bbox\": [344, 296, 648, 456], \"object\": \"cobalt blue street lamp\", \"material\": \"woven rattan\", \"description\": \"a crowd of umbrellas crossing a rainy intersection, flickering candlelight\"}, {\"id\": 11, \"bbox\": [304, 784, 576, 928], \"object\": \"crimson picnic basket\", \"material\": \"braided rope\", \"description\": \"a potter shaping a tall vase on a spinning wheel, low golden sunset light\"}, {\"id\": 12, \"bbox\": [496, 416, 792, 672], \"object\": \"cobalt blue weather vane\", \"material\": \"weathered wood\", \"description\": \"a librarian on a rolling ladder reaching high shelves, soft overcast light\"}, {\"id\": 13, \"bbox\": [40, 200, 200, 312], \"object\": \"coral pink umbrella\", \"material\": \"frosted glass\", \"description\": \"a lighthouse keeper polishing a giant brass lens, low golden sunset light\"}], \"text\": [{\"content\": \"PLAZA MARKET\", \"bbox\": [312, 24, 712, 96], \"font\": \"bold condensed serif\", \"color\": \"ivory\"}]}"
+  },
+  {
+   "id": "p1500",
+   "target": "~1500",
+   "L": 1478,
+   "L_untruncated": 1478,
+   "kind": "generated comic storyboard",
+   "chars": 6931,
+   "token_sha256": "8f44c1ce1161e8edbdff1dcea987d592354bc1e97b418515f7c58fb3fc89ba18",
+   "text": "A single comic book page divided into 24 panels arranged in a clean grid, telling a small wordless story. Consistent character design and color palette across all panels, thin black gutters, and hand-drawn panel borders. Panel 1: a librarian on a rolling ladder reaching high shelves on a windswept cliff above a gray sea, hazy morning backlight, medium shot with shallow depth of field, rendered as crisp ink line art with flat color. A coral pink rocking horse made of rough concrete appears somewhere in the frame. Panel 2: a fisherman mending a net on an overturned boat beside a canal lined with leaning brick houses, low golden sunset light, medium shot with shallow depth of field, rendered as grainy medium-format film photograph. A teal typewriter made of weathered wood appears somewhere in the frame. Panel 3: a girl flying a kite shaped like a carp at a crossroads in a sleepy farming village, dappled light through leaves, over-the-shoulder framing, rendered as thick impasto oil paint. A burnt orange paper kite made of rough concrete appears somewhere in the frame. Panel 4: a librarian on a rolling ladder reaching high shelves in a subway car late at night, neon reflections in puddles, close-up at eye level, rendered as pastel chalk on toned paper. A coral pink teapot made of woven rattan appears somewhere in the frame. Panel 5: a potter shaping a tall vase on a spinning wheel in a narrow alley strung with paper lanterns, warm tungsten interior light, long telephoto compression, rendered as glossy 3D render with soft shadows. A coral pink birdcage made of polished marble appears somewhere in the frame. Panel 6: a delivery cyclist balancing three stacked pizza boxes in a busy night market full of steam and signs, cold blue moonlight, close-up at eye level, rendered as loose watercolor wash. A cobalt blue suitcase made of woven rattan appears somewhere in the frame. Panel 7: a group of penguins sliding down an icy slope on a wooden pier stretching into a misty fjord, flickering candlelight, close-up at eye level, rendered as detailed pencil cross-hatching. A mustard yellow street lamp made of woven rattan appears somewhere in the frame. Panel 8: a pair of foxes curled together in tall grass at the edge of a frozen lake under the northern lights, neon reflections in puddles, long telephoto compression, rendered as loose watercolor wash. A mint green radio made of hammered copper appears somewhere in the frame. Panel 9: a juggler tossing burning torches at night in a field of lavender with distant hills, flickering candlelight, long telephoto compression, rendered as grainy medium-format film photograph. A ivory chess board made of faded canvas appears somewhere in the frame. Panel 10: a robot gardener trimming a hedge into a spiral beneath a giant fig tree with hanging roots, dramatic light through storm clouds, overhead view, rendered as clean vector illustration. A olive green chess board made of frosted glass appears somewhere in the frame. Panel 11: a street musician playing a battered cello inside a tiled public bath with a vaulted ceiling, neon reflections in puddles, overhead view, rendered as glossy 3D render with soft shadows. A plum purple radio made of rough concrete appears somewhere in the frame. Panel 12: a blacksmith hammering a red-hot horseshoe inside a greenhouse fogged with warm moisture, dramatic light through storm clouds, slightly tilted dutch angle, rendered as clean vector illustration. A crimson birdcage made of brushed steel appears somewhere in the frame. Panel 13: a beekeeper lifting a frame dripping with honey inside a tiled public bath with a vaulted ceiling, hazy morning backlight, overhead view, rendered as documentary photograph with natural color. A charcoal black picnic basket made of woven rattan appears somewhere in the frame. Panel 14: a mechanic sliding under an old blue pickup truck in a subway car late at night, neon reflections in puddles, wide establishing shot, rendered as loose watercolor wash. A plum purple street lamp made of weathered wood appears somewhere in the frame. Panel 15: a heron standing on one leg in shallow water at a crossroads in a sleepy farming village, harsh midday sun, long telephoto compression, rendered as documentary photograph with natural color. A burnt orange suitcase made of frosted glass appears somewhere in the frame. Panel 16: a robot gardener trimming a hedge into a spiral in a field of lavender with distant hills, hazy morning backlight, long telephoto compression, rendered as woodblock print texture. A crimson flower pot made of braided rope appears somewhere in the frame. Panel 17: a delivery cyclist balancing three stacked pizza boxes in a bamboo forest with light falling in stripes, low golden sunset light, wide establishing shot, rendered as documentary photograph with natural color. A mustard yellow birdcage made of frosted glass appears somewhere in the frame. Panel 18: two astronauts planting a flag made of patched fabric in a sunlit attic packed with old trunks, harsh midday sun, slightly tilted dutch angle, rendered as woodblock print texture. A coral pink bookshelf made of rough concrete appears somewhere in the frame. Panel 19: a tailor pinning the hem of a velvet coat at the edge of a frozen lake under the northern lights, soft overcast light, medium shot with shallow depth of field, rendered as pastel chalk on toned paper. A mustard yellow lantern made of brushed steel appears somewhere in the frame. Panel 20: a potter shaping a tall vase on a spinning wheel under the arches of an abandoned train station, harsh midday sun, close-up at eye level, rendered as woodblock print texture. A cobalt blue flower pot made of weathered wood appears somewhere in the frame. Panel 21: a glassblower lifting a glowing orange bulb on a long pipe on the rooftop of a crowded apartment block, neon reflections in puddles, overhead view, rendered as woodblock print texture. A burnt orange music box made of rough concrete appears somewhere in the frame. Panel 22: a robot gardener trimming a hedge into a spiral in a bamboo forest with light falling in stripes, hazy morning backlight, close-up at eye level, rendered as loose watercolor wash. A burnt orange typewriter made of faded canvas appears somewhere in the frame. Panel 23: a family of ducks crossing a cobblestone lane in a sunlit attic packed with old trunks, neon reflections in puddles, slightly tilted dutch angle, rendered as pastel chalk on toned paper. A slate gray street lamp made of polished marble appears somewhere in the frame. Panel 24: a mountaineer roped to a frozen waterfall on the rooftop of a crowded apartment block, dramatic light through storm clouds, low angle looking up, rendered as detailed pencil cross-hatching. A slate gray wall clock made of frosted glass appears somewhere in the frame. The final panel mirrors the composition of the first one, closing the story."
+  },
+  {
+   "id": "p2500",
+   "target": "~2500",
+   "L": 2495,
+   "L_untruncated": 2495,
+   "kind": "generated field-guide poster",
+   "chars": 11332,
+   "token_sha256": "579e0247c33cf6fe5717d46dfab820083ddfddbb9c9185abe6e098e4f43a3b58",
+   "text": "A large printed botanical field guide poster with a cream paper background, a dark green title banner reading FIELD GUIDE TO IMAGINARY PLANTS, and a neat grid of numbered entries. Each entry has a small hand-colored illustration, a bold name label, and two short lines of descriptive text in a clean serif font. Thin brown rules separate the entries. Entry 1, middle left area: the Silverleaf Fern, drawn with thorny branches with waxy fruit and thorny branches with waxy fruit, colored in burnt orange and coral pink; its caption says it grows on sandy riverbanks and blooms in early spring. Entry 2, middle right area: the Lantern Lily, drawn with a woody root shaped like a twisted rope and broad heart-shaped leaves with pale veins, colored in coral pink and olive green; its caption says it grows on damp forest floors and blooms in early spring. Entry 3, bottom left area: the Frost Bell, drawn with a single curled stem covered in fine hairs and a rosette of thick succulent leaves, colored in mustard yellow and coral pink; its caption says it grows on sandy riverbanks and blooms in the first frost. Entry 4, bottom center area: the Velvet Orchid, drawn with a rosette of thick succulent leaves and seed pods that split into four papery wings, colored in ivory and teal; its caption says it grows on volcanic slopes and blooms in early spring. Entry 5, bottom right area: the Ember Poppy, drawn with clusters of tiny star-shaped flowers and a rosette of thick succulent leaves, colored in plum purple and teal; its caption says it grows on limestone cliffs and blooms in the first frost. Entry 6, bottom left area: the Silverleaf Fern, drawn with a bulb wrapped in thin translucent skins and a rosette of thick succulent leaves, colored in ivory and mustard yellow; its caption says it grows on sandy riverbanks and blooms in the first frost. Entry 7, bottom left area: the Velvet Orchid, drawn with a single curled stem covered in fine hairs and broad heart-shaped leaves with pale veins, colored in charcoal black and crimson; its caption says it grows on abandoned orchards and blooms in early spring. Entry 8, center area: the Frost Bell, drawn with clusters of tiny star-shaped flowers and broad heart-shaped leaves with pale veins, colored in charcoal black and teal; its caption says it grows on sandy riverbanks and blooms in early spring. Entry 9, top right area: the Copper Moss, drawn with seed pods that split into four papery wings and a woody root shaped like a twisted rope, colored in teal and charcoal black; its caption says it grows on shaded canyon walls and blooms in the first frost. Entry 10, top left area: the Lantern Lily, drawn with a rosette of thick succulent leaves and broad heart-shaped leaves with pale veins, colored in coral pink and ivory; its caption says it grows on salt marshes and blooms in the rainy season. Entry 11, middle right area: the Cloud Clover, drawn with petals that fade from white to deep violet and thorny branches with waxy fruit, colored in cobalt blue and slate gray; its caption says it grows on abandoned orchards and blooms in the first frost. Entry 12, top left area: the Ember Poppy, drawn with a single curled stem covered in fine hairs and a single curled stem covered in fine hairs, colored in charcoal black and slate gray; its caption says it grows on damp forest floors and blooms in early spring. Entry 13, top center area: the Thunder Tulip, drawn with broad heart-shaped leaves with pale veins and a rosette of thick succulent leaves, colored in burnt orange and slate gray; its caption says it grows on shaded canyon walls and blooms in late summer. Entry 14, bottom right area: the Glass Thistle, drawn with petals that fade from white to deep violet and narrow blade leaves with serrated edges, colored in mint green and ivory; its caption says it grows on shaded canyon walls and blooms in the first frost. Entry 15, bottom right area: the River Reed, drawn with seed pods that split into four papery wings and thorny branches with waxy fruit, colored in mint green and teal; its caption says it grows on sandy riverbanks and blooms in early spring. Entry 16, bottom right area: the Copper Moss, drawn with clusters of tiny star-shaped flowers and seed pods that split into four papery wings, colored in teal and cobalt blue; its caption says it grows on high alpine meadows and blooms in early spring. Entry 17, top center area: the Copper Moss, drawn with thorny branches with waxy fruit and a bulb wrapped in thin translucent skins, colored in cobalt blue and olive green; its caption says it grows on damp forest floors and blooms in early spring. Entry 18, bottom center area: the Cloud Clover, drawn with petals that fade from white to deep violet and seed pods that split into four papery wings, colored in coral pink and mint green; its caption says it grows on salt marshes and blooms in the rainy season. Entry 19, middle right area: the Lantern Lily, drawn with a rosette of thick succulent leaves and thorny branches with waxy fruit, colored in mint green and plum purple; its caption says it grows on salt marshes and blooms in early spring. Entry 20, middle right area: the Ember Poppy, drawn with thorny branches with waxy fruit and a bulb wrapped in thin translucent skins, colored in teal and charcoal black; its caption says it grows on salt marshes and blooms in the rainy season. Entry 21, top left area: the Stone Sage, drawn with seed pods that split into four papery wings and petals that fade from white to deep violet, colored in burnt orange and mint green; its caption says it grows on abandoned orchards and blooms in the rainy season. Entry 22, middle left area: the Thunder Tulip, drawn with broad heart-shaped leaves with pale veins and a woody root shaped like a twisted rope, colored in teal and crimson; its caption says it grows on limestone cliffs and blooms in early spring. Entry 23, bottom right area: the Salt Marigold, drawn with petals that fade from white to deep violet and a bulb wrapped in thin translucent skins, colored in teal and mustard yellow; its caption says it grows on shaded canyon walls and blooms in the rainy season. Entry 24, center area: the Thunder Tulip, drawn with a woody root shaped like a twisted rope and broad heart-shaped leaves with pale veins, colored in cobalt blue and charcoal black; its caption says it grows on limestone cliffs and blooms in early spring. Entry 25, bottom left area: the Amber Cress, drawn with a single curled stem covered in fine hairs and clusters of tiny star-shaped flowers, colored in slate gray and teal; its caption says it grows on abandoned orchards and blooms in early spring. Entry 26, top left area: the Velvet Orchid, drawn with seed pods that split into four papery wings and petals that fade from white to deep violet, colored in mustard yellow and burnt orange; its caption says it grows on high alpine meadows and blooms in the rainy season. Entry 27, bottom right area: the Silverleaf Fern, drawn with petals that fade from white to deep violet and petals that fade from white to deep violet, colored in slate gray and olive green; its caption says it grows on abandoned orchards and blooms in the rainy season. Entry 28, bottom right area: the Salt Marigold, drawn with a woody root shaped like a twisted rope and a single curled stem covered in fine hairs, colored in teal and mustard yellow; its caption says it grows on shaded canyon walls and blooms in the rainy season. Entry 29, bottom right area: the Moon Vine, drawn with clusters of tiny star-shaped flowers and a bulb wrapped in thin translucent skins, colored in plum purple and coral pink; its caption says it grows on damp forest floors and blooms in the rainy season. Entry 30, top right area: the Velvet Orchid, drawn with a bulb wrapped in thin translucent skins and petals that fade from white to deep violet, colored in burnt orange and mustard yellow; its caption says it grows on salt marshes and blooms in the first frost. Entry 31, bottom left area: the River Reed, drawn with a single curled stem covered in fine hairs and broad heart-shaped leaves with pale veins, colored in charcoal black and charcoal black; its caption says it grows on sandy riverbanks and blooms in the rainy season. Entry 32, bottom right area: the River Reed, drawn with a single curled stem covered in fine hairs and clusters of tiny star-shaped flowers, colored in plum purple and coral pink; its caption says it grows on limestone cliffs and blooms in early spring. Entry 33, top right area: the Glass Thistle, drawn with thorny branches with waxy fruit and a bulb wrapped in thin translucent skins, colored in mint green and teal; its caption says it grows on high alpine meadows and blooms in late summer. Entry 34, bottom center area: the Lantern Lily, drawn with thorny branches with waxy fruit and seed pods that split into four papery wings, colored in teal and olive green; its caption says it grows on limestone cliffs and blooms in late summer. Entry 35, top right area: the Dune Grass, drawn with a rosette of thick succulent leaves and petals that fade from white to deep violet, colored in olive green and plum purple; its caption says it grows on abandoned orchards and blooms in late summer. Entry 36, center area: the Cloud Clover, drawn with a bulb wrapped in thin translucent skins and thorny branches with waxy fruit, colored in cobalt blue and teal; its caption says it grows on high alpine meadows and blooms in the rainy season. Entry 37, center area: the Cloud Clover, drawn with narrow blade leaves with serrated edges and thorny branches with waxy fruit, colored in teal and olive green; its caption says it grows on salt marshes and blooms in the rainy season. Entry 38, top left area: the Dune Grass, drawn with thorny branches with waxy fruit and clusters of tiny star-shaped flowers, colored in burnt orange and mint green; its caption says it grows on salt marshes and blooms in late summer. Entry 39, bottom center area: the Silverleaf Fern, drawn with clusters of tiny star-shaped flowers and seed pods that split into four papery wings, colored in mustard yellow and cobalt blue; its caption says it grows on abandoned orchards and blooms in the first frost. Entry 40, bottom center area: the Velvet Orchid, drawn with a single curled stem covered in fine hairs and thorny branches with waxy fruit, colored in cobalt blue and coral pink; its caption says it grows on high alpine meadows and blooms in late summer. Entry 41, center area: the Moon Vine, drawn with broad heart-shaped leaves with pale veins and a woody root shaped like a twisted rope, colored in mint green and crimson; its caption says it grows on salt marshes and blooms in the first frost. Entry 42, middle left area: the Frost Bell, drawn with clusters of tiny star-shaped flowers and clusters of tiny star-shaped flowers, colored in charcoal black and charcoal black; its caption says it grows on limestone cliffs and blooms in early spring. Entry 43, bottom center area: the Ember Poppy, drawn with thorny branches with waxy fruit and narrow blade leaves with serrated edges, colored in burnt orange and slate gray; its caption says it grows on limestone cliffs and blooms in the rainy season. A small legend in the bottom margin explains the symbols for sun, shade, and water."
+  },
+  {
+   "id": "p3500",
+   "target": "~3500",
+   "L": 3505,
+   "L_untruncated": 3505,
+   "kind": "generated layout JSON",
+   "chars": 10222,
+   "token_sha256": "cdc06b59fc07bb954ca92a6ed174ee4244494cd7b7c9a306974e295122aef80c",
+   "text": "{\"canvas\": {\"width\": 1024, \"height\": 1024, \"background\": \"a sunlit plaza paved with warm stone\", \"style\": \"grainy medium-format film photograph\"}, \"global\": {\"mood\": \"busy but relaxed afternoon\", \"lighting\": \"low golden sunset light\", \"camera\": \"wide establishing shot\"}, \"elements\": [{\"id\": 1, \"bbox\": [408, 552, 728, 704], \"object\": \"olive green suitcase\", \"material\": \"rough concrete\", \"description\": \"a chef tossing noodles in a flaming wok, cold blue moonlight\"}, {\"id\": 2, \"bbox\": [208, 832, 280, 1016], \"object\": \"cobalt blue street lamp\", \"material\": \"glazed ceramic\", \"description\": \"a librarian on a rolling ladder reaching high shelves, dramatic light through storm clouds\"}, {\"id\": 3, \"bbox\": [32, 728, 328, 984], \"object\": \"burnt orange weather vane\", \"material\": \"weathered wood\", \"description\": \"a pair of foxes curled together in tall grass, dappled light through leaves\"}, {\"id\": 4, \"bbox\": [728, 472, 816, 552], \"object\": \"mustard yellow lantern\", \"material\": \"hammered copper\", \"description\": \"a child building a sandcastle with seashell windows, dramatic light through storm clouds\"}, {\"id\": 5, \"bbox\": [544, 728, 840, 1000], \"object\": \"ivory street lamp\", \"material\": \"braided rope\", \"description\": \"a family of ducks crossing a cobblestone lane, warm tungsten interior light\"}, {\"id\": 6, \"bbox\": [72, 32, 176, 112], \"object\": \"burnt orange lantern\", \"material\": \"woven rattan\", \"description\": \"a crowd of umbrellas crossing a rainy intersection, cold blue moonlight\"}, {\"id\": 7, \"bbox\": [544, 352, 632, 520], \"object\": \"crimson teapot\", \"material\": \"hammered copper\", \"description\": \"a mountaineer roped to a frozen waterfall, harsh midday sun\"}, {\"id\": 8, \"bbox\": [648, 552, 960, 856], \"object\": \"mustard yellow weather vane\", \"material\": \"glazed ceramic\", \"description\": \"a group of penguins sliding down an icy slope, flickering candlelight\"}, {\"id\": 9, \"bbox\": [240, 64, 552, 144], \"object\": \"mustard yellow weather vane\", \"material\": \"rough concrete\", \"description\": \"a child building a sandcastle with seashell windows, harsh midday sun\"}, {\"id\": 10, \"bbox\": [688, 744, 800, 984], \"object\": \"olive green typewriter\", \"material\": \"polished marble\", \"description\": \"a child building a sandcastle with seashell windows, flickering candlelight\"}, {\"id\": 11, \"bbox\": [144, 808, 240, 992], \"object\": \"teal teapot\", \"material\": \"rough concrete\", \"description\": \"a family of ducks crossing a cobblestone lane, soft overcast light\"}, {\"id\": 12, \"bbox\": [304, 336, 624, 664], \"object\": \"plum purple birdcage\", \"material\": \"weathered wood\", \"description\": \"a delivery cyclist balancing three stacked pizza boxes, flickering candlelight\"}, {\"id\": 13, \"bbox\": [432, 648, 552, 760], \"object\": \"mustard yellow wall clock\", \"material\": \"glazed ceramic\", \"description\": \"a beekeeper lifting a frame dripping with honey, neon reflections in puddles\"}, {\"id\": 14, \"bbox\": [616, 576, 760, 656], \"object\": \"crimson music box\", \"material\": \"hammered copper\", \"description\": \"a sleeping cat on a pile of hand-knitted sweaters, cold blue moonlight\"}, {\"id\": 15, \"bbox\": [320, 256, 568, 360], \"object\": \"ivory flower pot\", \"material\": \"rough concrete\", \"description\": \"a train conductor checking a silver pocket watch, hazy morning backlight\"}, {\"id\": 16, \"bbox\": [592, 304, 928, 592], \"object\": \"plum purple radio\", \"material\": \"woven rattan\", \"description\": \"a child building a sandcastle with seashell windows, hazy morning backlight\"}, {\"id\": 17, \"bbox\": [488, 136, 632, 384], \"object\": \"burnt orange birdcage\", \"material\": \"glazed ceramic\", \"description\": \"an owl perched on a moss-covered gravestone, warm tungsten interior light\"}, {\"id\": 18, \"bbox\": [656, 664, 904, 864], \"object\": \"olive green suitcase\", \"material\": \"weathered wood\", \"description\": \"a sleeping cat on a pile of hand-knitted sweaters, neon reflections in puddles\"}, {\"id\": 19, \"bbox\": [360, 792, 648, 992], \"object\": \"teal weather vane\", \"material\": \"hammered copper\", \"description\": \"a chef tossing noodles in a flaming wok, low golden sunset light\"}, {\"id\": 20, \"bbox\": [784, 8, 960, 352], \"object\": \"teal birdcage\", \"material\": \"weathered wood\", \"description\": \"a tailor pinning the hem of a velvet coat, harsh midday sun\"}, {\"id\": 21, \"bbox\": [856, 312, 976, 576], \"object\": \"plum purple suitcase\", \"material\": \"hammered copper\", \"description\": \"a lighthouse keeper polishing a giant brass lens, low golden sunset light\"}, {\"id\": 22, \"bbox\": [560, 552, 776, 704], \"object\": \"ivory picnic basket\", \"material\": \"brushed steel\", \"description\": \"a chef tossing noodles in a flaming wok, dramatic light through storm clouds\"}, {\"id\": 23, \"bbox\": [264, 664, 480, 896], \"object\": \"ivory weather vane\", \"material\": \"woven rattan\", \"description\": \"two astronauts planting a flag made of patched fabric, flickering candlelight\"}, {\"id\": 24, \"bbox\": [712, 240, 872, 568], \"object\": \"coral pink street lamp\", \"material\": \"glazed ceramic\", \"description\": \"a group of penguins sliding down an icy slope, low golden sunset light\"}, {\"id\": 25, \"bbox\": [544, 88, 808, 280], \"object\": \"mustard yellow paper kite\", \"material\": \"brushed steel\", \"description\": \"a beekeeper lifting a frame dripping with honey, low golden sunset light\"}, {\"id\": 26, \"bbox\": [728, 184, 960, 256], \"object\": \"olive green paper kite\", \"material\": \"braided rope\", \"description\": \"a snow leopard watching from a rocky ledge, harsh midday sun\"}, {\"id\": 27, \"bbox\": [512, 504, 600, 816], \"object\": \"crimson flower pot\", \"material\": \"rough concrete\", \"description\": \"a train conductor checking a silver pocket watch, flickering candlelight\"}, {\"id\": 28, \"bbox\": [504, 776, 816, 848], \"object\": \"ivory rocking horse\", \"material\": \"polished marble\", \"description\": \"two astronauts planting a flag made of patched fabric, dramatic light through storm clouds\"}, {\"id\": 29, \"bbox\": [688, 504, 776, 664], \"object\": \"slate gray rowing oar\", \"material\": \"polished marble\", \"description\": \"a robot gardener trimming a hedge into a spiral, neon reflections in puddles\"}, {\"id\": 30, \"bbox\": [344, 368, 464, 592], \"object\": \"teal music box\", \"material\": \"polished marble\", \"description\": \"a tailor pinning the hem of a velvet coat, soft overcast light\"}, {\"id\": 31, \"bbox\": [416, 0, 760, 136], \"object\": \"ivory music box\", \"material\": \"faded canvas\", \"description\": \"a florist wrapping sunflowers in brown paper, harsh midday sun\"}, {\"id\": 32, \"bbox\": [816, 744, 944, 992], \"object\": \"mint green umbrella\", \"material\": \"brushed steel\", \"description\": \"a tailor pinning the hem of a velvet coat, harsh midday sun\"}, {\"id\": 33, \"bbox\": [256, 352, 320, 696], \"object\": \"coral pink music box\", \"material\": \"hammered copper\", \"description\": \"a violin maker varnishing an unfinished instrument, flickering candlelight\"}, {\"id\": 34, \"bbox\": [440, 680, 624, 984], \"object\": \"cobalt blue bicycle\", \"material\": \"rough concrete\", \"description\": \"a lighthouse keeper polishing a giant brass lens, soft overcast light\"}, {\"id\": 35, \"bbox\": [336, 112, 576, 184], \"object\": \"cobalt blue birdcage\", \"material\": \"rough concrete\", \"description\": \"an elderly clockmaker adjusting tiny gears, flickering candlelight\"}, {\"id\": 36, \"bbox\": [248, 248, 496, 480], \"object\": \"cobalt blue bicycle\", \"material\": \"frosted glass\", \"description\": \"a glassblower lifting a glowing orange bulb on a long pipe, hazy morning backlight\"}, {\"id\": 37, \"bbox\": [536, 104, 856, 384], \"object\": \"charcoal black paper kite\", \"material\": \"glazed ceramic\", \"description\": \"a juggler tossing burning torches at night, dramatic light through storm clouds\"}, {\"id\": 38, \"bbox\": [664, 528, 904, 832], \"object\": \"mustard yellow rowing oar\", \"material\": \"frosted glass\", \"description\": \"an owl perched on a moss-covered gravestone, dramatic light through storm clouds\"}, {\"id\": 39, \"bbox\": [600, 840, 936, 992], \"object\": \"charcoal black chess board\", \"material\": \"brushed steel\", \"description\": \"a group of penguins sliding down an icy slope, warm tungsten interior light\"}, {\"id\": 40, \"bbox\": [816, 752, 896, 880], \"object\": \"cobalt blue flower pot\", \"material\": \"frosted glass\", \"description\": \"a child building a sandcastle with seashell windows, low golden sunset light\"}, {\"id\": 41, \"bbox\": [712, 816, 968, 920], \"object\": \"crimson radio\", \"material\": \"brushed steel\", \"description\": \"a potter shaping a tall vase on a spinning wheel, warm tungsten interior light\"}, {\"id\": 42, \"bbox\": [232, 296, 472, 520], \"object\": \"mustard yellow bookshelf\", \"material\": \"braided rope\", \"description\": \"a violin maker varnishing an unfinished instrument, cold blue moonlight\"}, {\"id\": 43, \"bbox\": [544, 432, 808, 744], \"object\": \"cobalt blue folding chair\", \"material\": \"hammered copper\", \"description\": \"a heron standing on one leg in shallow water, dramatic light through storm clouds\"}, {\"id\": 44, \"bbox\": [728, 584, 896, 928], \"object\": \"crimson wall clock\", \"material\": \"woven rattan\", \"description\": \"a mountaineer roped to a frozen waterfall, flickering candlelight\"}, {\"id\": 45, \"bbox\": [400, 696, 472, 776], \"object\": \"olive green teapot\", \"material\": \"faded canvas\", \"description\": \"a mechanic sliding under an old blue pickup truck, low golden sunset light\"}, {\"id\": 46, \"bbox\": [496, 280, 680, 624], \"object\": \"coral pink typewriter\", \"material\": \"hammered copper\", \"description\": \"a chef tossing noodles in a flaming wok, low golden sunset light\"}, {\"id\": 47, \"bbox\": [208, 496, 384, 712], \"object\": \"teal chess board\", \"material\": \"braided rope\", \"description\": \"a blacksmith hammering a red-hot horseshoe, dappled light through leaves\"}, {\"id\": 48, \"bbox\": [600, 400, 928, 520], \"object\": \"teal weather vane\", \"material\": \"rough concrete\", \"description\": \"a sleeping cat on a pile of hand-knitted sweaters, soft overcast light\"}, {\"id\": 49, \"bbox\": [616, 192, 800, 328], \"object\": \"mint green music box\", \"material\": \"woven rattan\", \"description\": \"a mechanic sliding under an old blue pickup truck, neon reflections in puddles\"}, {\"id\": 50, \"bbox\": [656, 0, 832, 144], \"object\": \"burnt orange picnic basket\", \"material\": \"polished marble\", \"description\": \"a blacksmith hammering a red-hot horseshoe, harsh midday sun\"}], \"text\": [{\"content\": \"PLAZA MARKET\", \"bbox\": [312, 24, 712, 96], \"font\": \"bold condensed serif\", \"color\": \"ivory\"}]}"
+  },
+  {
+   "id": "p4096",
+   "target": "4096 (truncated)",
+   "L": 4096,
+   "L_untruncated": 4624,
+   "kind": "generated museum catalog, longer than 4096",
+   "chars": 21614,
+   "token_sha256": "d95ca869678f8704572d5c8c750c605f9483b45377ff89bb364bbfc1e937ee2a",
+   "text": "A museum wall covered from floor to ceiling with a detailed catalog of small objects in glass cases, photographed straight on in even gallery light. Every case has a printed label describing the object in careful detail. Case 1 holds a charcoal black street lamp made of braided rope, decorated with a scene of a blacksmith hammering a red-hot horseshoe on a terraced hillside of tea bushes; the label notes that it was found under a church floor and restored using frosted glass. Case 2 holds a teal chess board made of rough concrete, decorated with a scene of a crowd of umbrellas crossing a rainy intersection at the edge of a frozen lake under the northern lights; the label notes that it was found in a flooded cellar and restored using polished marble. Case 3 holds a olive green flower pot made of glazed ceramic, decorated with a scene of a girl flying a kite shaped like a carp in a narrow alley strung with paper lanterns; the label notes that it was found inside a hollow tree and restored using glazed ceramic. Case 4 holds a cobalt blue street lamp made of polished marble, decorated with a scene of a tailor pinning the hem of a velvet coat in a narrow alley strung with paper lanterns; the label notes that it was found in a flooded cellar and restored using brushed steel. Case 5 holds a mustard yellow radio made of braided rope, decorated with a scene of a girl flying a kite shaped like a carp in a sunlit attic packed with old trunks; the label notes that it was found in a flooded cellar and restored using braided rope. Case 6 holds a cobalt blue music box made of brushed steel, decorated with a scene of a librarian on a rolling ladder reaching high shelves in a subway car late at night; the label notes that it was found on a shipwreck and restored using braided rope. Case 7 holds a teal flower pot made of brushed steel, decorated with a scene of a street musician playing a battered cello beneath a giant fig tree with hanging roots; the label notes that it was found under a church floor and restored using frosted glass. Case 8 holds a cobalt blue flower pot made of glazed ceramic, decorated with a scene of a blacksmith hammering a red-hot horseshoe inside a cathedral-like hall of server racks; the label notes that it was found under a church floor and restored using brushed steel. Case 9 holds a burnt orange bicycle made of polished marble, decorated with a scene of a child building a sandcastle with seashell windows in a narrow alley strung with paper lanterns; the label notes that it was found under a church floor and restored using polished marble. Case 10 holds a olive green chess board made of rough concrete, decorated with a scene of a blacksmith hammering a red-hot horseshoe on a windswept cliff above a gray sea; the label notes that it was found in a flooded cellar and restored using glazed ceramic. Case 11 holds a plum purple bookshelf made of braided rope, decorated with a scene of a sleeping cat on a pile of hand-knitted sweaters under the arches of an abandoned train station; the label notes that it was found in a sealed attic and restored using faded canvas. Case 12 holds a crimson radio made of faded canvas, decorated with a scene of a crowd of umbrellas crossing a rainy intersection inside a greenhouse fogged with warm moisture; the label notes that it was found inside a hollow tree and restored using rough concrete. Case 13 holds a slate gray wall clock made of brushed steel, decorated with a scene of a street musician playing a battered cello on a terraced hillside of tea bushes; the label notes that it was found under a church floor and restored using woven rattan. Case 14 holds a coral pink paper kite made of polished marble, decorated with a scene of a heron standing on one leg in shallow water on a windswept cliff above a gray sea; the label notes that it was found on a shipwreck and restored using frosted glass. Case 15 holds a mustard yellow street lamp made of frosted glass, decorated with a scene of a florist wrapping sunflowers in brown paper beside a canal lined with leaning brick houses; the label notes that it was found inside a hollow tree and restored using hammered copper. Case 16 holds a olive green street lamp made of frosted glass, decorated with a scene of a crowd of umbrellas crossing a rainy intersection beside a canal lined with leaning brick houses; the label notes that it was found inside a hollow tree and restored using polished marble. Case 17 holds a plum purple suitcase made of hammered copper, decorated with a scene of a mechanic sliding under an old blue pickup truck on a windswept cliff above a gray sea; the label notes that it was found under a church floor and restored using brushed steel. Case 18 holds a cobalt blue rowing oar made of faded canvas, decorated with a scene of an owl perched on a moss-covered gravestone beside a canal lined with leaning brick houses; the label notes that it was found in a sealed attic and restored using polished marble. Case 19 holds a burnt orange chess board made of hammered copper, decorated with a scene of a librarian on a rolling ladder reaching high shelves at the edge of a frozen lake under the northern lights; the label notes that it was found inside a hollow tree and restored using glazed ceramic. Case 20 holds a olive green weather vane made of frosted glass, decorated with a scene of an elderly clockmaker adjusting tiny gears on a terraced hillside of tea bushes; the label notes that it was found under a church floor and restored using rough concrete. Case 21 holds a cobalt blue umbrella made of brushed steel, decorated with a scene of a family of ducks crossing a cobblestone lane inside a cathedral-like hall of server racks; the label notes that it was found on a shipwreck and restored using brushed steel. Case 22 holds a crimson radio made of woven rattan, decorated with a scene of a chef tossing noodles in a flaming wok under the arches of an abandoned train station; the label notes that it was found in a sealed attic and restored using polished marble. Case 23 holds a coral pink suitcase made of weathered wood, decorated with a scene of a train conductor checking a silver pocket watch in a bamboo forest with light falling in stripes; the label notes that it was found in a flooded cellar and restored using polished marble. Case 24 holds a mint green flower pot made of hammered copper, decorated with a scene of a heron standing on one leg in shallow water on a terraced hillside of tea bushes; the label notes that it was found on a shipwreck and restored using hammered copper. Case 25 holds a cobalt blue radio made of brushed steel, decorated with a scene of a florist wrapping sunflowers in brown paper inside a tiled public bath with a vaulted ceiling; the label notes that it was found under a church floor and restored using hammered copper. Case 26 holds a charcoal black radio made of frosted glass, decorated with a scene of a train conductor checking a silver pocket watch on the deck of a cargo ship in heavy swell; the label notes that it was found in a flooded cellar and restored using woven rattan. Case 27 holds a plum purple typewriter made of brushed steel, decorated with a scene of a violin maker varnishing an unfinished instrument in a narrow alley strung with paper lanterns; the label notes that it was found on a shipwreck and restored using frosted glass. Case 28 holds a crimson bookshelf made of weathered wood, decorated with a scene of a potter shaping a tall vase on a spinning wheel in a field of lavender with distant hills; the label notes that it was found in a flooded cellar and restored using rough concrete. Case 29 holds a crimson paper kite made of woven rattan, decorated with a scene of a sleeping cat on a pile of hand-knitted sweaters under the arches of an abandoned train station; the label notes that it was found in a flooded cellar and restored using woven rattan. Case 30 holds a olive green chess board made of polished marble, decorated with a scene of a lighthouse keeper polishing a giant brass lens beside a canal lined with leaning brick houses; the label notes that it was found in a flooded cellar and restored using glazed ceramic. Case 31 holds a teal picnic basket made of glazed ceramic, decorated with a scene of an owl perched on a moss-covered gravestone in a subway car late at night; the label notes that it was found in a flooded cellar and restored using hammered copper. Case 32 holds a olive green music box made of faded canvas, decorated with a scene of a potter shaping a tall vase on a spinning wheel in a narrow alley strung with paper lanterns; the label notes that it was found inside a hollow tree and restored using braided rope. Case 33 holds a coral pink radio made of faded canvas, decorated with a scene of a family of ducks crossing a cobblestone lane in a narrow alley strung with paper lanterns; the label notes that it was found inside a hollow tree and restored using glazed ceramic. Case 34 holds a cobalt blue flower pot made of braided rope, decorated with a scene of a delivery cyclist balancing three stacked pizza boxes inside a cathedral-like hall of server racks; the label notes that it was found in a sealed attic and restored using hammered copper. Case 35 holds a charcoal black typewriter made of rough concrete, decorated with a scene of a beekeeper lifting a frame dripping with honey on a wooden pier stretching into a misty fjord; the label notes that it was found in a sealed attic and restored using braided rope. Case 36 holds a ivory folding chair made of polished marble, decorated with a scene of a violin maker varnishing an unfinished instrument in a desert canyon with striped red walls; the label notes that it was found in a sealed attic and restored using hammered copper. Case 37 holds a charcoal black suitcase made of rough concrete, decorated with a scene of a delivery cyclist balancing three stacked pizza boxes beneath a giant fig tree with hanging roots; the label notes that it was found inside a hollow tree and restored using braided rope. Case 38 holds a crimson flower pot made of rough concrete, decorated with a scene of a girl flying a kite shaped like a carp inside a cathedral-like hall of server racks; the label notes that it was found inside a hollow tree and restored using woven rattan. Case 39 holds a teal folding chair made of weathered wood, decorated with a scene of a lighthouse keeper polishing a giant brass lens inside a tiled public bath with a vaulted ceiling; the label notes that it was found in a sealed attic and restored using hammered copper. Case 40 holds a coral pink folding chair made of weathered wood, decorated with a scene of a fisherman mending a net on an overturned boat at the edge of a frozen lake under the northern lights; the label notes that it was found in a sealed attic and restored using brushed steel. Case 41 holds a mustard yellow teapot made of rough concrete, decorated with a scene of an elderly clockmaker adjusting tiny gears inside a greenhouse fogged with warm moisture; the label notes that it was found inside a hollow tree and restored using rough concrete. Case 42 holds a crimson paper kite made of woven rattan, decorated with a scene of a child building a sandcastle with seashell windows in a narrow alley strung with paper lanterns; the label notes that it was found in a flooded cellar and restored using frosted glass. Case 43 holds a slate gray lantern made of rough concrete, decorated with a scene of a girl flying a kite shaped like a carp on a windswept cliff above a gray sea; the label notes that it was found under a church floor and restored using woven rattan. Case 44 holds a slate gray flower pot made of braided rope, decorated with a scene of a lighthouse keeper polishing a giant brass lens in a busy night market full of steam and signs; the label notes that it was found inside a hollow tree and restored using glazed ceramic. Case 45 holds a ivory chess board made of frosted glass, decorated with a scene of two astronauts planting a flag made of patched fabric at the edge of a frozen lake under the northern lights; the label notes that it was found in a sealed attic and restored using weathered wood. Case 46 holds a cobalt blue picnic basket made of weathered wood, decorated with a scene of a painter working on a huge mural of whales at a crossroads in a sleepy farming village; the label notes that it was found in a sealed attic and restored using woven rattan. Case 47 holds a mustard yellow rowing oar made of faded canvas, decorated with a scene of a delivery cyclist balancing three stacked pizza boxes beneath a giant fig tree with hanging roots; the label notes that it was found in a sealed attic and restored using brushed steel. Case 48 holds a olive green teapot made of rough concrete, decorated with a scene of a child building a sandcastle with seashell windows on the rooftop of a crowded apartment block; the label notes that it was found under a church floor and restored using weathered wood. Case 49 holds a mint green wall clock made of rough concrete, decorated with a scene of a heron standing on one leg in shallow water under the arches of an abandoned train station; the label notes that it was found inside a hollow tree and restored using hammered copper. Case 50 holds a crimson music box made of hammered copper, decorated with a scene of a lighthouse keeper polishing a giant brass lens beneath a giant fig tree with hanging roots; the label notes that it was found in a flooded cellar and restored using braided rope. Case 51 holds a olive green bicycle made of weathered wood, decorated with a scene of a librarian on a rolling ladder reaching high shelves at the edge of a frozen lake under the northern lights; the label notes that it was found inside a hollow tree and restored using rough concrete. Case 52 holds a olive green street lamp made of brushed steel, decorated with a scene of a street musician playing a battered cello inside a cathedral-like hall of server racks; the label notes that it was found on a shipwreck and restored using braided rope. Case 53 holds a mint green umbrella made of faded canvas, decorated with a scene of a group of penguins sliding down an icy slope under the arches of an abandoned train station; the label notes that it was found inside a hollow tree and restored using weathered wood. Case 54 holds a olive green flower pot made of rough concrete, decorated with a scene of a train conductor checking a silver pocket watch on the deck of a cargo ship in heavy swell; the label notes that it was found in a sealed attic and restored using brushed steel. Case 55 holds a slate gray radio made of polished marble, decorated with a scene of a blacksmith hammering a red-hot horseshoe on the deck of a cargo ship in heavy swell; the label notes that it was found in a flooded cellar and restored using weathered wood. Case 56 holds a coral pink lantern made of faded canvas, decorated with a scene of a girl flying a kite shaped like a carp on the rooftop of a crowded apartment block; the label notes that it was found under a church floor and restored using braided rope. Case 57 holds a coral pink weather vane made of faded canvas, decorated with a scene of a crowd of umbrellas crossing a rainy intersection in a sunlit attic packed with old trunks; the label notes that it was found on a shipwreck and restored using braided rope. Case 58 holds a mint green rocking horse made of rough concrete, decorated with a scene of a street musician playing a battered cello in a desert canyon with striped red walls; the label notes that it was found inside a hollow tree and restored using braided rope. Case 59 holds a olive green flower pot made of weathered wood, decorated with a scene of an owl perched on a moss-covered gravestone in a narrow alley strung with paper lanterns; the label notes that it was found inside a hollow tree and restored using woven rattan. Case 60 holds a slate gray rocking horse made of rough concrete, decorated with a scene of a mountaineer roped to a frozen waterfall on a wooden pier stretching into a misty fjord; the label notes that it was found on a shipwreck and restored using woven rattan. Case 61 holds a crimson flower pot made of braided rope, decorated with a scene of a lighthouse keeper polishing a giant brass lens in a busy night market full of steam and signs; the label notes that it was found under a church floor and restored using faded canvas. Case 62 holds a mint green bookshelf made of woven rattan, decorated with a scene of a robot gardener trimming a hedge into a spiral in a sunlit attic packed with old trunks; the label notes that it was found in a sealed attic and restored using hammered copper. Case 63 holds a plum purple umbrella made of frosted glass, decorated with a scene of a mechanic sliding under an old blue pickup truck inside a tiled public bath with a vaulted ceiling; the label notes that it was found inside a hollow tree and restored using polished marble. Case 64 holds a slate gray umbrella made of glazed ceramic, decorated with a scene of a vendor arranging pyramids of oranges and lemons beneath a giant fig tree with hanging roots; the label notes that it was found inside a hollow tree and restored using brushed steel. Case 65 holds a mustard yellow teapot made of weathered wood, decorated with a scene of a snow leopard watching from a rocky ledge on a wooden pier stretching into a misty fjord; the label notes that it was found in a flooded cellar and restored using hammered copper. Case 66 holds a crimson weather vane made of glazed ceramic, decorated with a scene of a pair of foxes curled together in tall grass inside a tiled public bath with a vaulted ceiling; the label notes that it was found in a sealed attic and restored using brushed steel. Case 67 holds a coral pink bookshelf made of faded canvas, decorated with a scene of a train conductor checking a silver pocket watch on a wooden pier stretching into a misty fjord; the label notes that it was found on a shipwreck and restored using glazed ceramic. Case 68 holds a cobalt blue lantern made of woven rattan, decorated with a scene of a fisherman mending a net on an overturned boat at the edge of a frozen lake under the northern lights; the label notes that it was found in a flooded cellar and restored using brushed steel. Case 69 holds a burnt orange rowing oar made of rough concrete, decorated with a scene of a heron standing on one leg in shallow water at the edge of a frozen lake under the northern lights; the label notes that it was found in a flooded cellar and restored using woven rattan. Case 70 holds a mustard yellow street lamp made of hammered copper, decorated with a scene of a potter shaping a tall vase on a spinning wheel on the rooftop of a crowded apartment block; the label notes that it was found inside a hollow tree and restored using polished marble. Case 71 holds a burnt orange bicycle made of frosted glass, decorated with a scene of a painter working on a huge mural of whales on a wooden pier stretching into a misty fjord; the label notes that it was found on a shipwreck and restored using frosted glass. Case 72 holds a plum purple rocking horse made of polished marble, decorated with a scene of a blacksmith hammering a red-hot horseshoe in a desert canyon with striped red walls; the label notes that it was found in a sealed attic and restored using polished marble. Case 73 holds a cobalt blue suitcase made of polished marble, decorated with a scene of a street musician playing a battered cello beneath a giant fig tree with hanging roots; the label notes that it was found inside a hollow tree and restored using brushed steel. Case 74 holds a cobalt blue chess board made of braided rope, decorated with a scene of a violin maker varnishing an unfinished instrument beneath a giant fig tree with hanging roots; the label notes that it was found in a sealed attic and restored using glazed ceramic. Case 75 holds a charcoal black teapot made of hammered copper, decorated with a scene of a train conductor checking a silver pocket watch in a field of lavender with distant hills; the label notes that it was found in a sealed attic and restored using polished marble. Case 76 holds a ivory teapot made of glazed ceramic, decorated with a scene of a juggler tossing burning torches at night on a windswept cliff above a gray sea; the label notes that it was found in a flooded cellar and restored using faded canvas. Case 77 holds a mint green picnic basket made of braided rope, decorated with a scene of two astronauts planting a flag made of patched fabric in a busy night market full of steam and signs; the label notes that it was found inside a hollow tree and restored using woven rattan. Case 78 holds a charcoal black umbrella made of frosted glass, decorated with a scene of a violin maker varnishing an unfinished instrument inside a cathedral-like hall of server racks; the label notes that it was found under a church floor and restored using brushed steel. Case 79 holds a ivory wall clock made of glazed ceramic, decorated with a scene of a blacksmith hammering a red-hot horseshoe beside a canal lined with leaning brick houses; the label notes that it was found on a shipwreck and restored using braided rope. Case 80 holds a mint green flower pot made of rough concrete, decorated with a scene of a chef tossing noodles in a flaming wok on a wooden pier stretching into a misty fjord; the label notes that it was found in a sealed attic and restored using faded canvas."
+  }
+ ],
+ "images": [
+  {
+   "prompt": "p012",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1000,
+   "capture": true,
+   "subset": true
+  },
+  {
+   "prompt": "p034",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1002,
+   "capture": true,
+   "subset": true
+  },
+  {
+   "prompt": "p062",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1003,
+   "capture": true,
+   "subset": true
+  },
+  {
+   "prompt": "p512",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1006,
+   "capture": true,
+   "subset": true
+  },
+  {
+   "prompt": "p1500",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1008,
+   "capture": true,
+   "subset": true
+  },
+  {
+   "prompt": "p4096",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1011,
+   "capture": true,
+   "subset": true
+  },
+  {
+   "prompt": "p023",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1001,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p150",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1004,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p300",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1005,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p1000",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1007,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p2500",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1009,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p3500",
+   "width": 1024,
+   "height": 1024,
+   "seed": 1010,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p012",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2000,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p023",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2001,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p034",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2002,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p062",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2003,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p150",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2004,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p300",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2005,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p512",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2006,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p1000",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2007,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p1500",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2008,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p2500",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2009,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p3500",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2010,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p4096",
+   "width": 1024,
+   "height": 1024,
+   "seed": 2011,
+   "capture": false,
+   "subset": false
+  },
+  {
+   "prompt": "p034",
+   "width": 1456,
+   "height": 1456,
+   "seed": 3002,
+   "capture": true,
+   "subset": false
+  },
+  {
+   "prompt": "p300",
+   "width": 1456,
+   "height": 1456,
+   "seed": 3005,
+   "capture": true,
+   "subset": false
+  },
+  {
+   "prompt": "p1500",
+   "width": 1456,
+   "height": 1456,
+   "seed": 3008,
+   "capture": true,
+   "subset": false
+  },
+  {
+   "prompt": "p4096",
+   "width": 1456,
+   "height": 1456,
+   "seed": 3011,
+   "capture": true,
+   "subset": false
+  },
+  {
+   "prompt": "p062",
+   "width": 2048,
+   "height": 2048,
+   "seed": 4003,
+   "capture": true,
+   "subset": false
+  },
+  {
+   "prompt": "p512",
+   "width": 2048,
+   "height": 2048,
+   "seed": 4006,
+   "capture": true,
+   "subset": false
+  },
+  {
+   "prompt": "p1500",
+   "width": 2048,
+   "height": 2048,
+   "seed": 4008,
+   "capture": true,
+   "subset": false
+  },
+  {
+   "prompt": "p4096",
+   "width": 2048,
+   "height": 2048,
+   "seed": 4011,
+   "capture": true,
+   "subset": false
+  }
+ ]
+}
