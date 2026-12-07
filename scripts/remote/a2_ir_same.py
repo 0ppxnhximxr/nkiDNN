@@ -1,11 +1,12 @@
 """attention2_fm 두 판이 같은 명령열을 내는지 칩 없이 본다(호스트 CPU의 neuronx-cc로 NEFF까지만 만들고 비교).
 
     NKIDNN_SRC=<새 판 소스> bash ~/nkidnn/remote/run.sh ~/nkidnn/k2-attn/remote/a2_ir_same.py \
-        --old <예전 attention2.py 파일> --art <폴더> [--cfg self,cross,gen,moss,check,mask_fast,mask_gen]
+        --old <예전 attention2.py 파일> --art <폴더> [--cfg self,cross,gen,moss,check,mask_fast,mask_gen,bias]
 
 예전 판은 파일에서 따로 불러오고(모듈 이름 a2old), 새 판은 NKIDNN_SRC의 nkidnn.kernels.attention2다. 구성마다 두 판을
 같은 입력으로 컴파일해 <art>/<구성>_{old,new}/kernel.neff를 남기고, a2_neff_same.contents로 NEFF 안의 파일(소스 위치만
 담는 디버그 파일과 info.json 빼고)을 비교한다. 결과: 구성마다 JSON 한 줄, 모두 같으면 종료 코드 0. 칩 잠금이 필요 없다.
+구성 bias는 새 판에만 있는 인자(score_bias)를 쓰므로 --old도 그 인자를 아는 판이어야 한다.
 """
 
 import argparse
@@ -51,6 +52,8 @@ CFGS = {
     "mask_fast": (24, 1, 4224, 4224, True, 128, {}),
     "mask_gen": (24, 1, 4224, 4224, False, 128, {}),
     "mask_b2": (48, 2, 4224, 4224, True, 128, {}),
+    "bias": (16, 1, 4096, 4096, True, None, {"score_bias": True}),
+    "bias_mask": (24, 1, 4224, 4224, True, 128, {"score_bias": True}),
 }
 
 
@@ -85,6 +88,9 @@ def main():
         G, B, Tq, Tk, fast, tail, extra = CFGS[name]
         data, kw = inputs(G, B, Tq, Tk, tail)
         kw.update(heads=G, score_max=(5 * 8 * math.log(2.0)) if fast else None)
+        extra = dict(extra)
+        if extra.pop("score_bias", False):
+            kw["score_bias"] = new.a2_score_bias(kw["score_max"])
         kw.update(extra)
         info = dict(cfg=name, G=G, B=B, Tq=Tq, Tk=Tk, fast=fast, mask_tail=tail)
         dirs = {}

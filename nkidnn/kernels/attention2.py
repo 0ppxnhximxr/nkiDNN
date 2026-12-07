@@ -148,6 +148,21 @@ SBUF 계획(partition당, dh = 128, Tk = 4096): K 8 KiB x 2벌, [V|1] 10 KiB x 2
         N 128 +1.0 %(0.6 us). 같은 측정에서 K2-T1 판은 N 4224 +0.06 %, N 8192 +2.33 %, N 512 +13.4 %였다. 일반 경로는
         N 4224 +0.70 %, N 8192 +11.7 %(K2-T1 판 +13.0 %). 최대값 구간의 rank-1 행렬곱이 꼬리 타일 수만큼 Tensor Engine
         명령을 더하기 때문으로 본다(추정. N 8192는 key의 절반이 꼬리).
+
+exp 오프셋을 실행 중 입력으로(score_bias, K2-T3. 기본은 꺼짐)
+    빠른 경로의 exp(scale x s - C')에서 -C'를 HBM [1] fp32 입력으로 받아 [P,1] SBUF 타일로 싣고 Scalar Engine exp와
+    GpSimd exp의 bias로 쓴다(cross_half_fm의 score_bias와 같은 방식). C'가 같으면 컴파일 시점 상수 판과 출력이 비트까지
+    같다(칩: Anima 크기 head 16·4096^2에서 8·ln2의 1~10배 상수 열 개 전부, check=True의 분모 포함, MOSS 크기 head 24·
+    N 4224에서 마스크 있음·없음 각 상수 셋).
+    시간(nrtpy device, 조용한 칩, 3회 최소값의 중앙값): head 16·4096^2 0.9352 -> 1.0233 ms(+9.4 %), head 24·N 4224
+    1.6199 -> 1.7459 ms(+7.8 %), 같은 크기 마스크 있음 1.6188 -> 1.7448 ms(+7.8 %). 프로파일에서 명령 수는 같고 Scalar
+    Engine exp 한 명령이 947.7 -> 1056.8 ns다(GpSimd exp는 두 판 모두 타일 bias라 1507 ns로 같다). Scalar Engine만 묶는
+    명령 단위 측정(a2_bias_ubench.py, 일반 창): 상수 bias 1063.9 ns, SBUF fp32 타일 1154.2 ns, PSUM fp32 타일 1124.4 ns,
+    SBUF bf16 타일 1154.5 ns. 타일 bias를 읽는 비용이 명령마다 60~90 ns 붙고, activation에는 실행 중 레지스터 값을
+    bias로 줄 방법이 없다(문서: bias는 컴파일 시점 상수 또는 [N,1] 타일). 이 커널의 빠른 경로는 Scalar Engine exp가
+    Tensor Engine과 함께 묶는 엔진이라 그 비용이 그대로 시간이 된다. 그래서 "시간이 늘지 않는다"는 판정 8의 조건을 이
+    방식으로는 맞출 수 없어 기본을 컴파일 시점 상수로 두고, 실행 중 오프셋은 컴파일 개수가 더 중요한 곳에서 고르는
+    선택지로 남긴다(선택은 주 세션 판정).
 """
 
 import math
@@ -168,6 +183,17 @@ LN2 = math.log(2.0)
 # 키 마스크에서 채운 키의 점수·exp 인자에 더하는 음수의 크기. exp(-3e4 + x)는 fp32에서 0이고, bf16(일반 경로의 q-major
 # 점수 행)으로도 정확하지는 않지만 충분히 크다(-29952). 유효 키는 (m - 1) * BIG = 0이라 값이 바뀌지 않는다.
 MASK_BIG = 30000.0
+
+
+def a2_round_score_max(score_max):
+    """빠른 경로 상수 C를 커널이 쓰는 C'(ln2 배수로 올림)로. 점수 0인 key의 확률 exp(-C')가 2의 거듭제곱이 된다."""
+    return math.ceil(float(score_max) / LN2) * LN2
+
+
+def a2_score_bias(score_max):
+    """커널 입력 score_bias: [-C'] (fp32, 모양 [1]). cross_half.cross_score_bias와 같은 꼴."""
+    import numpy as np
+    return np.array([-a2_round_score_max(score_max)], dtype=np.float32)
 
 
 class A2Shape:
@@ -416,7 +442,7 @@ def a2_mask_bytes(n_samples, n_tail, nk_reg, nq_reg, general):
 
 
 def attention2_pipeline(units, s, bufs, plan, scale, score_max, hooks=None, after_unit=None, q_offset=None,
-                        on_group_done=None, tail_te=True, direct_norm=True, tr_defer=3, norm_gp=0):
+                        on_group_done=None, tail_te=True, direct_norm=True, tr_defer=3, norm_gp=0, exp_bias=None):
     """SBUF에 올라 있는 unit들을 계산한다. 융합 커널이 직접 부를 수 있는 핵심부다.
 
     units: A2Unit 목록. plan: A2Plan(units, s). bufs: A2Buffers(s, n_pg >= plan.ring_groups_needed()).
@@ -427,6 +453,7 @@ def attention2_pipeline(units, s, bufs, plan, scale, score_max, hooks=None, afte
         세 번째 원소 neg_of(u, t, kr)가 있으면 그것이 None이 아닌 key 타일에서 neg 대신 쓴다(키 마스크 (나)).
     on_group_done(u, i, w, par): query 부분 타일 (u, i)의 O_raw가 완성된 직후(분모 내보내기 등).
     tail_te: 마지막 unit의 출력 전치를 Tensor Engine으로 한다(점수 bank 0을 쓴다).
+    exp_bias: [P, 1] fp32 SBUF 타일(-C', 실행 중 값) 또는 None(score_max에서 만든 상수 -C'를 쓴다).
     PSUM 8 bank를 모두 쓰므로 호출하는 동안 다른 PSUM 텐서를 두면 안 된다.
     """
     P, MOV, STAT, dh = s.P, s.MOV, s.STAT, s.dh
@@ -484,7 +511,7 @@ def attention2_pipeline(units, s, bufs, plan, scale, score_max, hooks=None, afte
         kr, n, w, gp, wa = group_geom(g)
         ps = bufs.s_buf[g % s.n_sbuf]
         nisa.activation(dst=bufs.p_ring[0:kr, g % bufs.n_pg, 0:n, 0:wa], op=nl.exp, data=ps[0:kr, 0:n, 0:wa],
-                        scale=float(scale), bias=neg_c)
+                        scale=float(scale), bias=neg_c if exp_bias is None else exp_bias[0:kr, 0:1])
 
     gp_pending = []
 
@@ -705,7 +732,8 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                   check=False, seg_tiles=4096, kblock=None, gp_cols=None, egroup=None, exp_lag=4, gp_lag=4, mm2_cap=4,
                   n_kv=None, chunk_q=2048, kv_chunk=8, n_pg=None, copy_lag=1, gp_batch=2, kv_first=2,
                   seg_barrier=False, v_dma0="act", tail_te=True, k_first=True, direct_norm=True, oaug_pack=None,
-                  te_tr=None, tr_defer=8, n_oaug=None, norm_gp=0, key_mask=None, mask_tail=None, mask_lead=6):
+                  te_tr=None, tr_defer=8, n_oaug=None, norm_gp=0, key_mask=None, mask_tail=None, mask_lead=6,
+                  score_bias=None):
     """attention_fm의 대체. 인자와 의미는 attention_fm과 같다(모듈 설명 참고). 반환 o_T [G*dh, Tq] bf16,
     check=True면 (o_T, den), den [G, Tq] fp32 = query별 분모 sum_k exp(scale*s - C')(빠른 경로) 또는
     sum_k exp(scale*s - m_q')(일반 경로, m_q'는 query별 최대값을 bf16으로 올린 값).
@@ -727,6 +755,14 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         않고 분모 열만 마스크로 바꾼다. 계약이 깨지면(채운 k·v가 0이 아니면) 그 키가 분자에 들어가 결과가 틀린다.
     mask_tail: 마스크가 걸릴 수 있는 꼬리 key 수(컴파일 시점 값, None이면 Tk). 이 구간에 걸치는 key 타일만 처리한다.
     mask_lead: 샘플이 여럿일 때 분모 열을 바꾸는 일을 꼬리 타일을 읽는 첫 MM2보다 몇 슬롯 앞에 낼지.
+
+    exp 오프셋(K2-T3):
+    score_bias: HBM [1] fp32 = -C'(a2_score_bias(C)) 또는 None. 주면 빠른 경로의 exp 오프셋을 실행 중 값으로 쓴다. 블록마다
+        C가 달라도 컴파일된 커널 하나를 같이 쓴다(cross_half_fm의 score_bias와 같은 방식). 빠른·일반 경로의 구분은 그대로
+        컴파일 시점이다: score_bias는 score_max가 None이 아닐 때만 받고, 그때 score_max의 값은 쓰지 않는다(경로 표시일 뿐.
+        캐시를 나누지 않으려면 같은 값, 예를 들어 0.0을 넘긴다). C'가 같으면 컴파일 시점 상수 판과 출력이 비트까지 같다.
+        비용: Scalar Engine exp가 [P,1] 타일 bias를 읽으면 명령마다 더 든다(이 커널의 빠른 경로에서 +7.8~9.4 %).
+        그래서 기본은 컴파일 시점 상수(score_bias=None)다. 모듈 끝 "exp 오프셋" 참고.
     """
     GD, Tq = q_T.shape
     GD_k, Tk = k_T.shape
@@ -740,6 +776,10 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         assert tuple(v.shape) == (GD, Tk), "v must be [heads*head_dim, Tk] for v_layout='feature'"
     general = score_max is None
     scale = 1.0 / math.sqrt(dh) if softmax_scale is None else float(softmax_scale)
+    runtime_bias = score_bias is not None
+    if runtime_bias:
+        assert not general, "score_bias needs the fast path (score_max not None; its value is then unused)"
+        assert tuple(score_bias.shape) == (1,), "score_bias must be [1] fp32 (-C')"
     if not general:
         # attention_fm과 같은 올림: 점수 0인 key의 확률 exp(-C')가 2의 거듭제곱이라 bf16 반올림 오차가 없다.
         score_max = math.ceil(float(score_max) / LN2) * LN2
@@ -932,7 +972,16 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         budget = sbuf_budget()
         assert sb <= budget, f"attention2 SBUF per partition ~{sb} B > {budget}; lower kblock or chunk_q"
         gp_bias = None
-        if s.gp_cols > 0:
+        sb_tile = None
+        if runtime_bias:
+            # 실행 중 exp 오프셋 -C'를 partition마다 같은 값으로 싣는다(Scalar Engine exp와 GpSimd exp가 같이 쓴다).
+            # 소프트웨어 DGE 큐로 내서 Sync 큐의 첫 K/Q 적재 앞에 서지 않게 한다.
+            sb_tile = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=sb_tile[0:P, 0:1], src=score_bias.ap(pattern=[[0, P], [1, 1]], offset=0),
+                          dge_mode=nisa.dge_mode.swdge)
+            if s.gp_cols > 0:
+                gp_bias = sb_tile
+        elif s.gp_cols > 0:
             gp_bias = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.memset(dst=gp_bias, value=0.0 if general else -float(score_max))
         bufs = A2Buffers(s, npg, n_raw=n_raw, gp_bias=gp_bias)
@@ -1159,7 +1208,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
 
         attention2_pipeline(units, s, bufs, plan, scale, 0.0 if general else score_max, hooks=hooks,
                             after_unit=after_unit, q_offset=q_offset, on_group_done=on_done, tail_te=tail_te,
-                            direct_norm=direct_norm, tr_defer=tr_defer, norm_gp=norm_gp)
+                            direct_norm=direct_norm, tr_defer=tr_defer, norm_gp=norm_gp, exp_bias=sb_tile)
 
     # attention_fm과 같은 이유로 코어당 key 타일 슬롯이 많으면 head를 구간으로 나눠 물리 코어 장벽을 둔다
     # (attention_fm 측정: 9216x9216, head 16개에서 15.65 -> 4.83 ms. 원인은 모듈 끝 주석).
