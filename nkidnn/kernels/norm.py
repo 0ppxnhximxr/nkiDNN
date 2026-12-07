@@ -17,6 +17,8 @@ PhaseNorm  단계 [load, stats1, stats2, normalize](LN 덩어리 512토큰마다
     ffn_half_fm(ffn.py):            onezero_bf16=False, acc2_engine=None, rstd_mode="var_gpsimd", ones를 커널이 넘긴다
     attn_front_fm(attn_proj.py):    onezero_bf16=True, acc2_engine=vector(또는 gpsimd), rstd_mode="scalar"(기본) 또는
                                     "gpsimd", sum_on_pe, PSUM 링(_PsumAlloc), ones를 생성자가 만든다
+    ffn_glu_fm(K3 ffn_glu.py, _norm_phases를 옮길 자리): ffn 변종 + x_bufs(x 덩어리 버퍼를 돌려 쓰기) + shift_sb=None
+                                    (VectorE 한 명령 정규화 (d * s1p) * rstd). 옮긴 사본이 K3 묶음 전체에서 IR이 같다(K1-T7)
 StageNorm  같은 산법을 더 잘게(load, presum, s1, sq, s2, rstd, norm) 쪼갠 판. x 버퍼가 블록 전체([P, D/128, tok_block])라
            LN 덩어리는 버퍼 안 오프셋으로 찾는다. 타일마다의 출력(변조와 쓰기)은 호출자 함수(emit)가 한다.
     ffn_half_fp8_fm(ffn_fp8.py):    FP8 쓰기와 보호 특징(hi/lo), 토큰 합(reduce)이 emit 안에 있다
@@ -100,7 +102,11 @@ class PhaseNorm:
     마다 load, stats1, stats2, normalize). 다른 일 사이에 하나씩 끼워 넣을 수 있다.
 
     x_T [D, T] HBM bf16 또는 fp32. s1p_sb, shift_sb: SBUF [P, B, D/128] fp32(샘플별 (1+scale), shift).
+        shift_sb가 None이면(shift 없음) 정규화를 VectorE 한 명령 (d * s1p) * rstd로 hn에 쓴다(ScalarE를 쓰지 않는다.
+        샘플 구간마다 한 명령. LayerNorm이고 평균 뺀 값을 남기지 않으면 그 구간의 d를 다시 계산한다).
     ln_chunk: LN 덩어리 토큰 수(<= 512). keep_d: 평균 뺀 값(fp32)을 SBUF에 남긴다(fp32 x면 x 버퍼에 제자리로).
+    x_bufs: x 덩어리(와 평균 뺀 값) 버퍼 수. 덩어리 ci가 버퍼 ci % x_bufs를 쓴다(둘이면 다음 덩어리 적재가 이번 덩어리
+        처리와 겹친다. 블록 하나에 덩어리가 여럿일 때). 1이면 예전과 같은 명령열이다.
     x_split: x 덩어리를 DMA 몇 개로 나눠 싣는지. x_kw: x DMA의 발행 인자(dict).
     kind: "layer" | "rms".
     ones, ones32: bf16 / fp32 1 행렬. None이면 생성자가 만든다(x 버퍼보다 먼저 잡고 1로 채운다).
@@ -113,8 +119,9 @@ class PhaseNorm:
 
     def __init__(self, x_T, D, T, tok_per_sample, eps, s1p_sb, shift_sb, ln_chunk, keep_d, x_split, x_kw=None,
                  kind="layer", ones=None, ones32=None, onezero_bf16=False, acc2_engine=None, rstd_mode="var_gpsimd",
-                 psum=None, sum_on_pe=False):
+                 psum=None, sum_on_pe=False, x_bufs=1):
         assert kind in KINDS, f"norm kind must be one of {KINDS}"
+        assert x_bufs >= 1, "x_bufs must be >= 1"
         assert rstd_mode in ("var_gpsimd", "scalar", "gpsimd"), f"unknown rstd_mode {rstd_mode}"
         Dt = D // P
         self.x_T, self.D, self.T, self.Dt = x_T, D, T, Dt
@@ -139,19 +146,24 @@ class PhaseNorm:
             ones32 = nl.ndarray((P, P), dtype=self.fp32, buffer=nl.sbuf)
             nisa.memset(dst=ones32, value=1.0)
         self.ones, self.ones32 = ones, ones32
-        self.x_sb = nl.ndarray((P, Dt, ln_chunk), dtype=self.xdt, buffer=nl.sbuf)
+        # x 덩어리 버퍼를 모두 잡은 뒤 평균 뺀 값 버퍼를 잡는다(x_bufs=1이면 예전 순서 그대로).
+        self.x_bufs = [nl.ndarray((P, Dt, ln_chunk), dtype=self.xdt, buffer=nl.sbuf) for _ in range(x_bufs)]
         if self.keep_d and self.x32:
             # fp32 잔차: 평균을 뺀 값을 x 덩어리에 제자리로 쓴다(x는 합을 낸 뒤 타일마다 한 번만 읽힌다)
-            self.d_sb = self.x_sb
+            self.d_bufs = self.x_bufs
+        elif self.keep_d:
+            self.d_bufs = [nl.ndarray((P, Dt, ln_chunk), dtype=self.fp32, buffer=nl.sbuf) for _ in range(x_bufs)]
         else:
-            self.d_sb = nl.ndarray((P, Dt, ln_chunk), dtype=self.fp32, buffer=nl.sbuf) if self.keep_d else None
+            self.d_bufs = None
+        self.x_sb = self.x_bufs[0]
+        self.d_sb = None if self.d_bufs is None else self.d_bufs[0]
 
     @staticmethod
-    def sbuf_bytes(D, ln_chunk, keep_d, presum, x_bytes=2, kind="layer"):
-        """x 덩어리, 평균 뺀 값, bf16 제곱(미리 더하기를 안 쓸 때), LN 임시값(fp32 8벌)의 partition당 바이트."""
+    def sbuf_bytes(D, ln_chunk, keep_d, presum, x_bytes=2, kind="layer", x_bufs=1):
+        """x 덩어리, 평균 뺀 값(둘 다 x_bufs벌), bf16 제곱(미리 더하기를 안 쓸 때), LN 임시값(fp32 8벌)의 partition당 바이트."""
         Dt = D // P
         keep_sep = keep_d and x_bytes != 4 and kind != "rms"
-        return x_bytes * Dt * ln_chunk + (4 * Dt * ln_chunk if keep_sep else 0) \
+        return (x_bytes * Dt * ln_chunk + (4 * Dt * ln_chunk if keep_sep else 0)) * x_bufs \
             + (0 if presum else 2 * Dt * ln_chunk) + 8 * 4 * ln_chunk
 
     def _bf_onezero(self):
@@ -162,24 +174,36 @@ class PhaseNorm:
             nisa.nc_matmul(dst=dst_psum[0:P, 0:csz], stationary=self.ones[0:P, 0:P], moving=part, accumulate=(k > 0),
                            **self._bf_onezero())
 
-    def _col_sum_x(self, dst_psum, csz):
+    def _col_sum_x(self, dst_psum, csz, x_sb):
         """x 타일 D/128개의 열 합(bf16 x: bf16 1 행렬, fp32 x: fp32 1 행렬과 fp32 행렬곱)."""
         if self.x32:
             for k in range(self.Dt):
                 nisa.nc_matmul(dst=dst_psum[0:P, 0:csz], stationary=self.ones32[0:P, 0:P],
-                               moving=self.x_sb[0:P, k, 0:csz], accumulate=(k > 0), is_stationary_onezero=True)
+                               moving=x_sb[0:P, k, 0:csz], accumulate=(k > 0), is_stationary_onezero=True)
         else:
-            self._col_sum_bf16(dst_psum, [self.x_sb[0:P, k, 0:csz] for k in range(self.Dt)], csz)
+            self._col_sum_bf16(dst_psum, [x_sb[0:P, k, 0:csz] for k in range(self.Dt)], csz)
 
-    def _d(self, k, s1, csz):
-        """평균을 뺀 값 d_k = x_k - sum/D (fp32). RMSNorm이면 x 타일 그대로."""
+    def _d(self, k, s1, csz, x_sb, d_sb):
+        """평균을 뺀 값 d_k = x_k - sum/D (fp32). RMSNorm이면 x 타일 그대로. x_sb, d_sb: 이 덩어리의 버퍼."""
         if self.rms:
-            return self.x_sb[0:P, k, 0:self.c]
+            return x_sb[0:P, k, 0:self.c]
         c = self.c
-        d = self.d_sb[0:P, k, 0:c] if self.keep_d else nl.ndarray((P, c), dtype=self.fp32, buffer=nl.sbuf)
+        d = d_sb[0:P, k, 0:c] if self.keep_d else nl.ndarray((P, c), dtype=self.fp32, buffer=nl.sbuf)
         nisa.scalar_tensor_tensor(dst=d[0:P, 0:csz], data=s1[0:P, 0:csz], op0=nl.multiply, operand0=-1.0 / self.D,
-                                  op1=nl.add, operand1=self.x_sb[0:P, k, 0:csz])
+                                  op1=nl.add, operand1=x_sb[0:P, k, 0:csz])
         return d
+
+    def _d_span(self, k, s1, lo, hi, x_sb, d_sb):
+        """토큰 [lo, hi)의 d_k AP(shift 없는 정규화가 샘플 구간마다 쓴다). 보관한 d나 x는 그 구간을 자르고, 보관하지
+        않은 LayerNorm은 그 구간만 새 버퍼에 다시 계산한다."""
+        if self.rms:
+            return x_sb[0:P, k, lo:hi]
+        if self.keep_d:
+            return d_sb[0:P, k, lo:hi]
+        d = nl.ndarray((P, self.c), dtype=self.fp32, buffer=nl.sbuf)
+        nisa.scalar_tensor_tensor(dst=d[0:P, lo:hi], data=s1[0:P, lo:hi], op0=nl.multiply, operand0=-1.0 / self.D,
+                                  op1=nl.add, operand1=x_sb[0:P, k, lo:hi])
+        return d[0:P, lo:hi]
 
     def _hi_lo(self, acc, csz):
         """fp32 partition별 부분합을 bf16 hi + lo로 나눈다. 둘의 합은 fp32 값의 상위 약 16비트를 보존한다."""
@@ -220,39 +244,42 @@ class PhaseNorm:
         """
         Dt, c, fp32 = self.Dt, self.c, self.fp32
         out = []
-        for c0 in range(0, tb, c):
+        for ci, c0 in enumerate(range(0, tb, c)):
             csz = min(c, tb - c0)
             st = {}
+            # 이 덩어리의 x(와 평균 뺀 값) 버퍼. 닫힘 함수에는 기본 인자로 묶는다(덩어리마다 다른 버퍼).
+            xb = self.x_bufs[ci % len(self.x_bufs)]
+            db = None if self.d_bufs is None else self.d_bufs[ci % len(self.d_bufs)]
 
-            def load(c0=c0, csz=csz):
+            def load(c0=c0, csz=csz, xb=xb):
                 ns = max(1, min(self.split, Dt))
                 for g in range(ns):
                     k0, k1 = (Dt * g) // ns, (Dt * (g + 1)) // ns
-                    nisa.dma_copy(dst=self.x_sb[0:P, k0:k1, 0:csz],
+                    nisa.dma_copy(dst=xb[0:P, k0:k1, 0:csz],
                                   src=self.x_T.ap(pattern=[[self.T, P], [P * self.T, k1 - k0], [1, csz]],
                                                   offset=k0 * P * self.T + t0 + c0), **self.kw)
 
-            def stats1(c0=c0, csz=csz, st=st):
+            def stats1(c0=c0, csz=csz, st=st, xb=xb, db=db):
                 s1 = None
                 if not self.rms:
                     # 열 합: 1 행렬과 곱하면 128개 행 모두에 sum_d x[d, t]가 나온다(브로드캐스트 포함).
                     s1 = self.psum.take()
                     if fold and Dt > 1 and not self.sum_on_pe:
                         acc = nl.ndarray((P, c), dtype=fp32, buffer=nl.sbuf)
-                        nisa.tensor_tensor(dst=acc[0:P, 0:csz], data1=self.x_sb[0:P, 0, 0:csz],
-                                           data2=self.x_sb[0:P, 1, 0:csz], op=nl.add)
+                        nisa.tensor_tensor(dst=acc[0:P, 0:csz], data1=xb[0:P, 0, 0:csz],
+                                           data2=xb[0:P, 1, 0:csz], op=nl.add)
                         for k in range(2, Dt):
                             nisa.tensor_tensor(dst=acc[0:P, 0:csz], data1=acc[0:P, 0:csz],
-                                               data2=self.x_sb[0:P, k, 0:csz], op=nl.add)
+                                               data2=xb[0:P, k, 0:csz], op=nl.add)
                         self._col_sum_bf16(s1, self._hi_lo(acc, csz), csz)
                     else:
-                        self._col_sum_x(s1, csz)
+                        self._col_sum_x(s1, csz, xb)
                 st["s1"] = s1
                 if fold and Dt > 1:
                     # 제곱합도 VectorE에서 fp32로 먼저 더한다. 제곱은 ScalarE가 fp32로 낸다.
                     acc2 = nl.ndarray((P, c), dtype=fp32, buffer=nl.sbuf)
                     for k in range(Dt):
-                        d = self._d(k, s1, csz)
+                        d = self._d(k, s1, csz, xb, db)
                         if k == 0:
                             nisa.activation(dst=acc2[0:P, 0:csz], op=nl.square, data=d[0:P, 0:csz])
                         else:
@@ -267,7 +294,7 @@ class PhaseNorm:
                     # 틀린다(실제 활성값). 첫 블록은 Tensor Engine이 놀고 있으므로 fp32 제곱을 fp32 행렬곱으로 더한다.
                     s2 = self.psum.take()
                     for k in range(Dt):
-                        d = self._d(k, s1, csz)
+                        d = self._d(k, s1, csz, xb, db)
                         sq = nl.ndarray((P, c), dtype=fp32, buffer=nl.sbuf)
                         nisa.activation(dst=sq[0:P, 0:csz], op=nl.square, data=d[0:P, 0:csz])
                         nisa.nc_matmul(dst=s2[0:P, 0:csz], stationary=self.ones32[0:P, 0:P], moving=sq[0:P, 0:csz],
@@ -276,7 +303,7 @@ class PhaseNorm:
                     return
                 sq_all = nl.ndarray((P, Dt, c), dtype=self.bf16, buffer=nl.sbuf)
                 for k in range(Dt):
-                    d = self._d(k, s1, csz)
+                    d = self._d(k, s1, csz, xb, db)
                     nisa.activation(dst=sq_all[0:P, k, 0:csz], op=nl.square, data=d[0:P, 0:csz])
                 st["sq"] = [sq_all[0:P, k, 0:csz] for k in range(Dt)]
 
@@ -287,13 +314,21 @@ class PhaseNorm:
                 self._col_sum_bf16(s2, st["sq"], csz)
                 st["s2"] = s2
 
-            def normalize(c0=c0, csz=csz, st=st):
+            def normalize(c0=c0, csz=csz, st=st, xb=xb, db=db):
                 s1, s2 = st["s1"], st["s2"]
                 r = self._rstd(s2, csz)
                 segs = segments(t0 + c0, csz, self.tps)
                 for k in range(Dt):
+                    if self.shift_sb is None:
+                        # shift가 없으면 VectorE 한 명령: hn = (d * s1p) * rstd (ScalarE를 쓰지 않는다)
+                        for off, n, b in segs:
+                            nisa.scalar_tensor_tensor(dst=hn_sb[0:P, k, c0 + off:c0 + off + n],
+                                                      data=self._d_span(k, s1, off, off + n, xb, db),
+                                                      op0=nl.multiply, operand0=self.s1p_sb[0:P, b, k:k + 1],
+                                                      op1=nl.multiply, operand1=r[0:P, off:off + n])
+                        continue
                     # 평균을 뺀 값은 fp32로 쓴다. bf16으로 저장하면 반올림이 한 번 더 생긴다.
-                    d = self.d_sb[0:P, k, 0:c] if self.keep_d else self._d(k, s1, csz)
+                    d = db[0:P, k, 0:c] if self.keep_d else self._d(k, s1, csz, xb, db)
                     xn = nl.ndarray((P, c), dtype=fp32, buffer=nl.sbuf)
                     nisa.tensor_tensor(dst=xn[0:P, 0:csz], data1=d[0:P, 0:csz], data2=r[0:P, 0:csz], op=nl.multiply)
                     for off, n, b in segs:
