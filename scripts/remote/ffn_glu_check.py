@@ -72,6 +72,29 @@ SUITES = {
         "fail ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,inp=big,wrong=x16",
         "fail ffn_glu:D=256,H=512,L=600,act=situ,inp=big,wrong=x16",
     ],
+    # K3-T3 텍스트 블록 꼴(SiTU, bias, 변조·gate 없음, fp32 잔차): 버킷 128·512·4096, 끝을 0으로 채운 토큰 포함.
+    # 시뮬레이터는 폭을 줄였다(D 384, H 640).
+    "text_sim": [
+        "pass ffn_glu:D=384,H=640,L=128,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=66",
+        "pass ffn_glu:D=384,H=640,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=212",
+        "pass ffn_glu:D=384,H=640,L=4096,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=2047",
+        "pass ffn_glu:D=384,H=640,L=512,act=situ,mod=0,bias=1,res=bf16,out=bf16,ga=6.0,ua=15.0,pad=212",
+        "pass ffn_glu:D=384,H=640,L=128,B=2,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=66",
+        "fail ffn_glu:D=384,H=640,L=128,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=66,wrong=swap",
+        "fail ffn_glu:D=384,H=640,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=212,wrong=beta",
+        "fail ffn_glu:D=384,H=640,L=4096,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=2047,wrong=bdroll",
+    ],
+    "text_chip": [
+        "pass ffn_glu:D=3072,H=8192,L=128,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=66",
+        "pass ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=212",
+        "pass ffn_glu:D=3072,H=8192,L=4096,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=2047",
+        "pass ffn_glu:D=3072,H=8192,L=128,act=situ,mod=0,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=4096,act=situ,mod=0,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,res=bf16,out=bf16,ga=6.0,ua=15.0,pad=212",
+        "fail ffn_glu:D=3072,H=8192,L=128,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=66,wrong=swap",
+        "fail ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=212,wrong=beta",
+        "fail ffn_glu:D=3072,H=8192,L=4096,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=2047,wrong=bdroll",
+    ],
     # 칩: 플랜 K3-T2의 크기(B 1). MOSS(SiTU, 변조, fp32 잔차)와 텍스트 인코더(SwiGLU, (1+w), bf16·fp32 잔차)
     "chip": [
         "pass ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0",

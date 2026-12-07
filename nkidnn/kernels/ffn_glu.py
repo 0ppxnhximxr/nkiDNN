@@ -90,6 +90,28 @@ def glu_tile_weight_fused(w_ug, up_first=True):
     return glu_tile_weight(a, b) if up_first else glu_tile_weight(b, a)
 
 
+def glu_kernel_args(w_up, w_gate, w_down, b_up=None, b_gate=None, b_down=None):
+    """따로 저장된 선형층(nn.Linear.weight [H, D], [H, D], [D, H]와 bias [H], [H], [D]) -> ffn_glu_fm 인자 dict.
+
+    w_ug_t, w_d_t(bf16 타일 배치), b_u, b_g, b_d(fp32. 없으면 빠진다). 정규화 가중치·변조·gate는 모델 배선이 정한다
+    (변조가 없는 블록은 shift, gate를 None으로 넘긴다). NumPy 배열을 받는다. 모델을 올릴 때 한 번만 한다.
+    """
+    import ml_dtypes
+    import numpy as np
+    bf16 = ml_dtypes.bfloat16
+    assert (b_up is None) == (b_gate is None), "give both b_up and b_gate or neither"
+    H, D = w_up.shape
+    assert tuple(w_down.shape) == (D, H), "w_down must be [D, H]"
+    out = {"w_ug_t": glu_tile_weight(np.asarray(w_up).astype(bf16), np.asarray(w_gate).astype(bf16)),
+           "w_d_t": ffn_tile_weight(np.asarray(w_down).astype(bf16))}
+    if b_up is not None:
+        out["b_u"] = np.asarray(b_up, dtype=np.float32).reshape(H)
+        out["b_g"] = np.asarray(b_gate, dtype=np.float32).reshape(H)
+    if b_down is not None:
+        out["b_d"] = np.asarray(b_down, dtype=np.float32).reshape(D)
+    return out
+
+
 def act_kind(act, act_params):
     """-> (종류, 상수). "situ4": bg == 4라 nki.experimental.situ4를 쓴다. "situ": 일반 꼴. "swiglu"."""
     assert act in ACTS, f"act must be one of {ACTS}"

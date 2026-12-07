@@ -17,6 +17,7 @@ scripts/remote/ffn_glu_check.py가 REGISTRY에 끼워 넣어 nkidnn.bench.core.r
 - ga, ua: g, u 가지 가중치의 표준편차 배수(기본 1/sqrt(D) x 1). SiTU의 포화 구간(tanh(g/4), tanh(u/25))을 시험하려면
   키운다(묶음은 ga=6, ua=15). 작으면 beta를 틀려도 출력이 거의 안 바뀐다.
 - inp=big: 잔차가 갱신항보다 훨씬 크다(표준편차 200). fp32 잔차가 보존되는지는 이 입력에서만 보인다.
+- pad: 샘플마다 끝 토큰 pad개의 잔차를 0으로 둔다(텍스트 버킷 채움. 기준 구현처럼 채운 토큰의 입력이 0이다).
 
 기준(fp64): 위 식 그대로(s1p는 정확한 값).
 모사(PyTorch BF16, refs.py 규칙):
@@ -56,6 +57,7 @@ KEYS = (
     Key("out", str, "fp32", ("bf16", "fp32")),
     Key("inp", str, "bal", ("bal", "big")),
     Key("ga", float, 1.0), Key("ua", float, 1.0),
+    Key("pad", int, 0, doc="샘플마다 끝 토큰 pad개를 0으로(버킷 채움)"),
 )
 BOOL_OPTS = ("ln_keep_d", "ln_presum", "ln_first_fp32", "ln_first_fold")
 OPTS = (Key("tok_block", int, None), Key("ln_chunk", int, None), Key("w_ring", int, None),
@@ -75,6 +77,8 @@ WRONGS = {"gate": Wrong(1.25, float, "gate 벡터 x 인자"),
 
 def validate(p):
     positive(p, "D", "H", "L", "B")
+    if not 0 <= p.pad < p.L:
+        raise ValueError("ffn_glu: need 0 <= pad < L")
     if p.res == "fp32" and p.out != "fp32":
         raise ValueError("ffn_glu: res=fp32 needs out=fp32")
 
@@ -88,6 +92,8 @@ def flavor(p):
 
 def make_inputs(p, rng):
     x = residual(rng, p.B, p.L, p.D, p.inp, p.res)
+    if p.pad:
+        x[:, p.L - p.pad:, :] = 0.0
     D, H = p.D, p.H
     if p.mod:
         w = bf_vals(1.0 + 0.1 * rng.standard_normal(D))                 # 1 중심 정규화 가중치
@@ -231,17 +237,12 @@ def ref_torch_bf16(p, x):
 
 def kernel_call(p, x):
     import nki.language as nl
-    from nkidnn.kernels.ffn import ffn_tile_weight
-    from nkidnn.kernels.ffn_glu import ffn_glu_fm, glu_tile_weight
-    # mod=0(텍스트 인코더)은 shift, gate가 없다: None으로 넘긴다(커널이 정규화를 VectorE 한 명령으로 한다).
+    from nkidnn.kernels.ffn_glu import ffn_glu_fm, glu_kernel_args
+    # mod=0(텍스트 인코더, MOSS 텍스트 블록)은 shift, gate가 없다: None으로 넘긴다(정규화가 VectorE 한 명령).
     args = {"x_T": kernel_residual(x["x"], p.res), "scale1p": s1p_kernel(p, x),
             "shift": x["shift"].astype(np.float32) if p.mod else None,
-            "gate": x["gate"].astype(np.float32) if p.mod else None,
-            "w_ug_t": glu_tile_weight(bf(x["wu"]), bf(x["wg"])), "w_d_t": ffn_tile_weight(bf(x["wd"]))}
-    if p.bias:
-        args["b_u"] = x["bu"].astype(np.float32)
-        args["b_g"] = x["bg"].astype(np.float32)
-        args["b_d"] = x["bd"].astype(np.float32)
+            "gate": x["gate"].astype(np.float32) if p.mod else None}
+    args.update(glu_kernel_args(x["wu"], x["wg"], x["wd"], x["bu"], x["bg"], x["bd"]))
     kw = kw_opts(p, BOOL_OPTS)
     if kw.get("w_dma") == "alt":
         kw["w_dma"] = (None, "sync")        # 가중치 덩어리를 software DGE와 Sync 엔진 hwdge에 번갈아
