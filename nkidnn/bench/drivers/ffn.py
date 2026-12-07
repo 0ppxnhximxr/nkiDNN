@@ -1,22 +1,26 @@
 """ffn 드라이버: `ffn_half_fm`(nkidnn/kernels/ffn.py). out = x + gate * (W2 act(W1 h + b1) + b2), h = LN(x)(1+scale) + shift.
 
-기술자: `ffn:D=,H=,L=,B=,act=gelu|gelu_tanh|silu|relu|identity,bias=0|1,res=bf16|fp32,out=bf16|fp32,inp=bal|big`
+기술자: `ffn:D=,H=,L=,B=,act=gelu|gelu_tanh|silu|relu|identity,bias=0|1,res=bf16|fp32,out=bf16|fp32,
+    inp=bal|big|tiny`
 - res: 잔차(x_T) dtype. fp32 잔차는 FP32 잔차 작업이 머지된 커널에서만 의미가 있다(머지 전 커널은 bf16 잔차만 안다).
 - out: 출력 dtype. res=bf16, out=fp32는 검증용 변형(out_dtype=float32)이고 갱신항(참고값)을 함께 기록한다.
+- inp: 입력 분포(_common.residual). 기본은 res=fp32면 big, 아니면 bal.
 입력: 잔차(_common.residual), 변조 scale·shift·gate, W1 [H, D], W2 [D, H], bias b1 [H], b2 [D](bias=1). bf16 값.
 기준(fp64): 위 식 그대로.
 모사(FeedForwardHalf를 BF16으로): he = normalize(x) (refs.modulate_emul), a = r16(he W1^T + b1), g = r16(act(a)),
     y = r16(g W2^T + b2), out = addcmul(x, gate, y) = r16(x + gate*y)(res=fp32면 fp32). 갱신항 모사 = gate*y.
 틀린 변형: gate(gate 벡터 x 인자, 기본 1.25), act(다른 활성 함수, 기본 silu), outdtype(out=fp32에서 out_dtype을 빼고
-    부른다. 출력이 bf16이 되어 dtype 판정이 거른다).
+    부른다. 출력이 bf16이 되어 dtype 판정이 거른다), eps(LayerNorm eps x 인자, 기본 10. inp=tiny에서만 보인다),
+    잔차형 공통(_common.RESIDUAL_WRONGS): gaterow, updtail, res=fp32면 xround, outround.
 """
 
 import sys
 
 import numpy as np
 
-from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, mods, positive, residual,
-                                          residual_items, s1p, standard_run, to_fm, weight)
+from nkidnn.bench.drivers._common import (RESIDUAL_WRONGS, Call, Wrong, inp_key, kernel_residual, kw_opts, mods,
+                                          positive, residual, residual_items, residual_wrongs, s1p, standard_run,
+                                          to_fm, weight)
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import ACTS, bf, bf_vals, gated_residual_emul, linear_emul, modulate, modulate_emul, r16
 
@@ -27,14 +31,16 @@ KEYS = (
     Key("bias", int, 0, (0, 1)),
     Key("res", str, "bf16", ("bf16", "fp32")),
     Key("out", str, "bf16", ("bf16", "fp32")),
-    Key("inp", str, "bal", ("bal", "big")),
+    inp_key(),
 )
 BOOL_OPTS = ("ln_keep_d", "ln_presum", "ln_first_fp32")
 OPTS = (Key("tok_block", int, None), Key("w_ring", int, None), Key("ln_keep_d", bool, None),
         Key("x_dma_split", int, None), Key("ln_presum", bool, None), Key("ln_first_fp32", bool, None))
 WRONGS = {"gate": Wrong(1.25, float, "gate 벡터 x 인자"),
           "act": Wrong("silu", str, "다른 활성 함수(커널 act 인자)"),
-          "outdtype": Wrong(0, int, "out=fp32인데 out_dtype을 빼고 부른다(커널이 bf16을 낸다. dtype 판정의 음성 대조)")}
+          "outdtype": Wrong(0, int, "out=fp32인데 out_dtype을 빼고 부른다(커널이 bf16을 낸다. dtype 판정의 음성 대조)"),
+          "eps": Wrong(10.0, float, "커널의 LayerNorm eps x 인자(inp=tiny에서만 수치로 보인다)"),
+          **RESIDUAL_WRONGS}
 
 
 def validate(p):
@@ -122,7 +128,11 @@ def wrongs(p):
     def outdtype(call, x, _):
         call.kw.pop("out_dtype", None)
         return call
-    w = {"gate": gate, "act": act}
+
+    def eps(call, x, f):
+        call.kw["eps"] = EPS * f
+        return call
+    w = {"gate": gate, "act": act, "eps": eps, **residual_wrongs(p)}
     if p.out == "fp32" and p.res == "bf16":
         w["outdtype"] = outdtype
     return w

@@ -1,4 +1,4 @@
-"""게이트: 묶음(suite) 하나를 돌려 기대와 맞는지 본다. 종료 코드가 판정이다(0 통과, 1 실패).
+"""게이트: 묶음(suite) 하나를 돌려 기대와 맞는지 본다. 종료 코드가 판정이다(EXIT_*, 아래 "종료 코드").
 
 묶음 파일(nkidnn/bench/suites/<이름>.txt 또는 경로): 한 줄에 문제 하나, `#` 뒤는 주석.
     <문제>                              기대: PASS(커널이 돌고 판정 통과)
@@ -6,7 +6,8 @@
     <문제>  expect_assert [<문구>]      기대: 커널 쪽 AssertionError(문구가 있으면 메시지에 들어 있어야 한다)
     <문제>  expect_ms <ms> [<허용 비율>] 기대: PASS, 그리고 perf 모드에서 --perf 잠금 안이면 디바이스 시간 중앙값이
                                         기대값의 +-허용 비율(기본 0.02) 안(PERF_OK, 벗어나면 PERF_OFF로 게이트 실패).
-                                        잠금 밖에서 잰 시간은 PERF_INFO(참고값, 게이트 판정에 넣지 않음)
+                                        잠금 밖에서 잰 시간은 PERF_INFO(참고값). 실패 꼬리표는 아니지만 게이트는
+                                        종료 코드 4(시간 미확정)로 끝난다
     <문제 + wrong=이름[:인자]>          틀린 변형. 기대: 변형은 판정 FAIL, 같은 문제의 변형 없는 판(base)은 PASS.
                                         base는 게이트가 자동으로 더 돌린다. 변형이 PASS면 MISSED, base가 PASS가
                                         아니면 BASEFAIL로 게이트 실패(base가 원래 틀려서 걸린 것을 변형이 걸렀다고
@@ -22,6 +23,24 @@
   실제 torch BF16(인스턴스 CPU)을 같이 돌려 모사 분모와 대조한다. |e_모사/e_torch - 1| > 0.05면 그 줄이 DENOM으로
   게이트 실패(스펙 판정 5).
 기록은 부모 하나가 JSONL에 쓴다. 줄의 결과가 다 모이는 대로 바로 쓴다(중간에 끊겨도 끝난 줄은 남는다).
+
+고르기
+- --filter 문자열: 정규형에 그 문자열이 든 줄만. 남는 틀린 변형의 base는 묶음에 보통 줄로 적혀 있든 게이트가 자동으로
+  더했든 함께 남긴다(base 없이 변형만 돌면 변형을 걸렀다고 셀 수 없다).
+- --part K/N: select_part.
+- 꼬리표를 달지 못한 줄(결과나 base 결과가 없음)은 UNJUDGED로 게이트 실패다. 틀린 변형이 잡히지 않은 채 0으로 끝나는
+  길은 없다: 변형이 PASS면 MISSED, base가 PASS가 아니면 BASEFAIL, base가 없으면 UNJUDGED, 변형이 SKIP이면 종료 코드 3.
+
+종료 코드(먼저 맞는 것)
+    1 FAILED              GATE_FAIL 꼬리표가 하나라도 있다.
+    5 EMPTY PART          --part K/N이 고른 줄이 없다(묶음의 무리 수가 N보다 적다). 다른 조각이 돌았으면 정상이다.
+    3 NOTHING JUDGED      고른 줄이 없거나(--filter가 아무것도 안 고름, 빈 묶음), 모든 줄이 SKIP이거나, 틀린 변형이
+                          하나라도 SKIP이다(돌지 않은 변형은 거른 것이 아니다). 통과가 아니다.
+    4 TIMING UNCONFIRMED  perf 모드에서 expect_ms 줄의 시간을 --perf 잠금 밖에서 쟀다(PERF_INFO). 정확성은 통과했어도
+                          시간 판정을 하지 않았으므로 통과가 아니다. --prepare면 시간을 재지 않으므로 해당하지 않는다.
+    0 PASSED              위에 해당하지 않고, SKIP이 아닌 줄이 하나 이상이다.
+    2                     사용법 오류(__main__).
+묶음을 --part로 나눠 부를 때, 묶음의 통과는 모든 조각이 0 또는 5로 끝나고 0이 하나 이상일 때다.
 """
 
 import json
@@ -38,7 +57,10 @@ from nkidnn.bench.problem import parse
 
 SUITES = Path(__file__).resolve().parent / "suites"
 GATE_FAIL = {"FAIL", "ERROR", "ASSERT", "TIMEOUT", "CRASH", "XPASS", "MISSED", "BASEFAIL", "BADXFAIL", "NOASSERT",
-             "DENOM", "PERF_OFF"}
+             "DENOM", "PERF_OFF", "UNJUDGED"}
+EXIT_PASS, EXIT_FAIL, EXIT_USAGE, EXIT_NOTHING, EXIT_UNCONFIRMED, EXIT_EMPTY_PART = 0, 1, 2, 3, 4, 5
+VERDICT = {EXIT_PASS: "PASSED", EXIT_FAIL: "FAILED", EXIT_NOTHING: "NOTHING JUDGED",
+           EXIT_UNCONFIRMED: "TIMING UNCONFIRMED", EXIT_EMPTY_PART: "EMPTY PART"}
 DENOM_MIN_ELEMENTS = 10 ** 6
 
 
@@ -242,6 +264,34 @@ def _cost(p):
     return lnc * t * d.get("D", 128) * (1 + d.get("H", 0) / max(d.get("D", 1), 1))
 
 
+def apply_filter(entries, filt):
+    """정규형에 filt가 든 줄만 남긴다. 남는 틀린 변형의 base는 종류(보통 줄, 자동 base)와 무관하게 함께 남긴다."""
+    keep = [filt in e.problem.canon() for e in entries]
+    bases = {e.problem.base().canon() for e, k in zip(entries, keep) if k and e.kind == "wrong"}
+    return [e for e, k in zip(entries, keep)
+            if k or (e.kind in ("normal", "base") and e.expect == "pass" and e.problem.canon() in bases)]
+
+
+def missing_bases(entries):
+    """base가 고른 줄에 없는 틀린 변형 줄(있으면 도구 결함)."""
+    have = {e.problem.canon() for e in entries if e.kind in ("normal", "base") and e.expect == "pass"}
+    return [e for e in entries if e.kind == "wrong" and e.problem.base().canon() not in have]
+
+
+def exit_code(entries, labels, selected_before_part):
+    """꼬리표 -> 종료 코드(모듈 설명 "종료 코드")."""
+    if any(lb in GATE_FAIL for lb in labels):
+        return EXIT_FAIL
+    if not entries:
+        return EXIT_EMPTY_PART if selected_before_part else EXIT_NOTHING
+    if all(lb == "SKIP" for lb in labels) or \
+            any(e.kind == "wrong" and lb == "SKIP" for e, lb in zip(entries, labels)):
+        return EXIT_NOTHING
+    if any(lb == "PERF_INFO" for lb in labels):
+        return EXIT_UNCONFIRMED
+    return EXIT_PASS
+
+
 def parse_part(text):
     """'K/N' -> (K, N), 1 <= K <= N."""
     try:
@@ -270,17 +320,18 @@ def select_part(entries, k, n):
 
 
 def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=print, opts=None, part=None):
-    """opts: torch_check("auto" chip 기본, "none", "all"), prepare·force·warmup·iters·rounds·profile(perf).
+    """-> (종료 코드 EXIT_*, 줄 목록 [(Entry, 기록, 꼬리표)]).
+
+    opts: torch_check("auto" chip 기본, "none", "all"), prepare·force·warmup·iters·rounds·profile(perf).
     part: 'K/N'이면 묶음의 K번째 조각만(select_part). 칩 작업 하나를 10분 안에 끝내려고 나눈다."""
     opts = dict(opts or {})
     path, entries = load_suite(name)
     if filt:
-        keep = [e for e in entries if filt in e.problem.canon()]
-        # 틀린 변형의 base는 함께 남긴다
-        bases = {e.problem.base().canon() for e in keep if e.kind == "wrong"}
-        entries = [e for e in entries if e in keep or (e.kind == "base" and e.problem.canon() in bases)]
+        entries = apply_filter(entries, filt)
+    selected_before_part = len(entries)
     if part:
         entries = select_part(entries, *parse_part(part))
+    orphans = missing_bases(entries)
     probs, tags = {}, {}
     for e in entries:
         probs.setdefault(e.problem.canon(), e.problem)
@@ -304,6 +355,8 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         f"{len(probs)} problems, "
         + ("in-process" if inproc else f"-j {jobs}")
         + (f", denominator check on {len(targets)} problem(s)" if targets else ""))
+    for e in orphans:
+        log(f"  tool defect: wrong variant on line {e.lineno} has no base among the selected lines (-> UNJUDGED)")
     t0 = time.time()
     recs = {}
     labels = [None] * len(entries)
@@ -347,6 +400,20 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
             for f in as_completed(futs):
                 finish(futs[f], f.result())
     wall = time.time() - t0
+    # 꼬리표를 달지 못한 줄(결과나 base 결과가 없다)은 UNJUDGED: 도구 결함이고 게이트 실패다
+    for i, e in enumerate(entries):
+        if labels[i] is not None:
+            continue
+        c = e.problem.canon()
+        if c not in recs:
+            r = results.base_record(e.problem, mode)
+            r.update(status="unjudged", verdict=None, msg="no result for this line", sec_total=0.0)
+            recs[c] = r
+        labels[i] = "UNJUDGED"
+        why = "its base was not run" if e.kind == "wrong" else "no result"
+        g = {"suite": str(name), "part": part, "line": e.lineno, "expect": e.expect, "kind": e.kind,
+             "note": e.note, "label": "UNJUDGED", "gate_fail": True, "why": why}
+        results.append(dict(recs[c], gate=g), out_path)
     rows, counts, failed = [], {}, []
     for e, lb in zip(entries, labels):
         rec = recs[e.problem.canon()]
@@ -354,11 +421,11 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         rows.append((e, rec, lb))
         if lb in GATE_FAIL:
             failed.append((e, rec, lb))
-    ok = not failed
+    code = exit_code(entries, labels, selected_before_part)
     log("")
-    log(f"gate {name}{f' part {part}' if part else ''}: {'PASSED' if ok else 'FAILED'}  entries {len(entries)}  "
+    log(f"gate {name}{f' part {part}' if part else ''}: {VERDICT[code]}  entries {len(entries)}  "
         f"wall {wall:.0f}s  -> {out_path}")
-    log("  " + "  ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    log("  " + ("  ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "(no lines)"))
     by_drv = {}
     for e, rec, lb in rows:
         d = by_drv.setdefault(e.problem.driver, {})
@@ -382,6 +449,24 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         log("gate failures:")
         for e, rec, lb in failed:
             log(f"  {lb:8s} line {e.lineno}: {core.summary_line(rec)}")
-            if lb in ("BASEFAIL",):
+            if lb == "BASEFAIL":
                 log(f"           base: {core.summary_line(recs[e.problem.base().canon()])}")
-    return ok, rows
+            if lb == "UNJUDGED" and e.kind == "wrong":
+                log("           the base of this wrong variant was not run (tool defect)")
+    if code == EXIT_EMPTY_PART:
+        log(f"part {part} selected no line ({selected_before_part} lines before splitting): exit {code}")
+    elif code == EXIT_NOTHING:
+        if not entries:
+            log(f"no line selected{f' by --filter {filt!r}' if filt else ''}: nothing judged, exit {code}")
+        else:
+            why = []
+            if all(lb == "SKIP" for lb in labels):
+                why.append("every line was SKIP")
+            sk = sum(1 for e, lb in zip(entries, labels) if lb == "SKIP" and e.kind == "wrong")
+            if sk:
+                why.append(f"{sk} wrong variant(s) SKIP (not run, so not caught)")
+            log(f"nothing judged: {'; '.join(why)}, exit {code}")
+    elif code == EXIT_UNCONFIRMED:
+        n = sum(lb == "PERF_INFO" for lb in labels)
+        log(f"{n} expect_ms line(s) timed outside the exclusive lock (PERF_INFO): timing unconfirmed, exit {code}")
+    return code, rows

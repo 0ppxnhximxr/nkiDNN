@@ -1,6 +1,8 @@
 """front 드라이버: `attn_front_fm`(nkidnn/kernels/attn_proj.py). h = LN(x)(1+scale) + shift에서 q, k, v.
 
-기술자: `front:D=,F=,dh=128,L=,B=,proj=qkv|q|v,res=bf16|fp32,inp=bal|big`
+기술자: `front:D=,F=,dh=128,L=,B=,proj=qkv|q|v,res=bf16|fp32,inp=bal|big|tiny`
+- inp: 잔차 분포(_common.residual). 기본은 res=fp32면 big, 아니면 bal. tiny면 Wq, Wk도 2^-10배(q, k의 제곱 평균이
+  norm_eps 근처).
 - proj=qkv: 셀프 어텐션 앞단. q, k = RoPE(RMSNorm_head(h W^T)), v = h Wv^T. q, k는 [B*F, L](sample), v는
   토큰 우선 [L, B*F]. 실행기의 셀프 앞단과 같은 호출.
 - proj=q: 크로스 어텐션 q만(RMSNorm, RoPE 없음). [B*F, L].
@@ -12,7 +14,8 @@
     t = r16(t * rstd * w)(F.rms_norm), q/k = r16(rope_fp32(t)), v = r16(he Wv^T).
 틀린 변형: rope(sin x 인자, 기본 -1 = 회전 방향 반대. proj=qkv), qnorm(q 정규화 가중치 x 인자, 기본 1.25.
     proj=qkv|q), scale(1+scale x 인자, 기본 1.25. 모든 proj), noq(q 가중치를 빼고 부른다. 커널은 k, v 둘만 내고
-    판정은 출력 개수가 모자라 거른다. proj=qkv).
+    판정은 출력 개수가 모자라 거른다. proj=qkv), eps(LayerNorm eps x 인자, 기본 10. 모든 proj), normeps(q·k RMSNorm
+    eps x 인자, 기본 10. proj=qkv|q. 둘 다 inp=tiny에서만 수치로 보인다).
 """
 
 import math
@@ -20,8 +23,8 @@ import sys
 
 import numpy as np
 
-from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, mods, positive, residual, s1p,
-                                          standard_run, to_fm, weight)
+from nkidnn.bench.drivers._common import (TINY, Call, Wrong, inp_key, kernel_residual, kw_opts, mods, positive,
+                                          residual, s1p, standard_run, to_fm, weight)
 from nkidnn.bench.judge import Item, outputs_items
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import (bf, bf_vals, linear_emul, modulate, modulate_emul, rms_norm, rms_norm_emul, rope_emul,
@@ -34,7 +37,7 @@ KEYS = (
     Key("D", int), Key("F", int, "=D"), Key("dh", int, 128), Key("L", int), Key("B", int, 1),
     Key("proj", str, "qkv", ("qkv", "q", "v")),
     Key("res", str, "bf16", ("bf16", "fp32")),
-    Key("inp", str, "bal", ("bal", "big")),
+    inp_key(),
 )
 BOOL_OPTS = ("ln_keep_d", "ln_presum")
 OPTS = (Key("tok_block", int, None), Key("first_block", int, None), Key("w_ring", int, None),
@@ -43,7 +46,9 @@ OPTS = (Key("tok_block", int, None), Key("first_block", int, None), Key("w_ring"
 WRONGS = {"rope": Wrong(-1.0, float, "RoPE 표의 sin x 인자(-1이면 회전 방향 반대)"),
           "qnorm": Wrong(1.25, float, "q 정규화 가중치 x 인자"),
           "scale": Wrong(1.25, float, "커널에 넘기는 1+scale x 인자"),
-          "noq": Wrong(0, int, "q 가중치를 빼고 부른다(출력이 k, v 둘. 출력 개수 판정의 음성 대조)")}
+          "noq": Wrong(0, int, "q 가중치를 빼고 부른다(출력이 k, v 둘. 출력 개수 판정의 음성 대조)"),
+          "eps": Wrong(10.0, float, "커널의 LayerNorm eps x 인자(inp=tiny에서만 수치로 보인다)"),
+          "normeps": Wrong(10.0, float, "커널의 q·k RMSNorm eps x 인자(inp=tiny에서만 수치로 보인다)")}
 
 
 def validate(p):
@@ -54,6 +59,8 @@ def make_inputs(p, rng):
     x = residual(rng, p.B, p.L, p.D, p.inp, p.res)
     scale, shift, _ = mods(rng, p.B, p.D)
     wq, wk, wv = (weight(rng, p.F, p.D) for _ in range(3))
+    if p.inp == "tiny":
+        wq, wk = wq * TINY, wk * TINY
     qn = bf_vals(1.0 + 0.2 * rng.standard_normal(p.dh))
     kn = bf_vals(1.0 + 0.2 * rng.standard_normal(p.dh))
     ang = rng.uniform(-math.pi, math.pi, size=(p.L, p.dh // 2))
@@ -173,9 +180,18 @@ def wrongs(p):
         call.kw.pop("wq_t", None)
         call.kw.pop("q_norm_w", None)
         return call
-    w = {"scale": scale}
+
+    def eps(call, x, f):
+        call.kw["eps"] = EPS * f
+        return call
+
+    def normeps(call, x, f):
+        call.kw["norm_eps"] = NORM_EPS * f
+        return call
+    w = {"scale": scale, "eps": eps}
     if p.proj in ("qkv", "q"):
         w["qnorm"] = qnorm
+        w["normeps"] = normeps
     if p.proj == "qkv":
         w["rope"] = rope
         w["noq"] = noq

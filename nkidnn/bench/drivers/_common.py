@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import BF16, bf, bf_vals, r16, r32
 
 
@@ -29,6 +30,7 @@ class Call:
     kernel: object
     args: dict                      # 위치 인자, 이름 -> 값(순서대로 넘긴다)
     kw: dict = field(default_factory=dict)
+    post: object = None             # 틀린 변형용: 출력 목록 -> 출력 목록(커널 뒤에 출력을 바꾼다. 모든 모드에서 같이 건다)
 
 
 @dataclass(frozen=True)
@@ -72,13 +74,14 @@ def _from_torch(t):
     return t.numpy()
 
 
-def run_call(call, mode, art_dir=None):
+def run_call(call, mode, art_dir=None, post=True):
     """커널 실행 -> 출력 목록(NumPy).
 
     sim:     nki.simulate.
     chip:    TorchNeuron eager 호출(neuron 장치 텐서로 @nki.jit 커널을 직접 부른다). 추적 캐시와 NEFF 캐시를 쓰므로
              같은 문제를 다시 부르면 컴파일하지 않는다(nki.execute는 부를 때마다 추적·컴파일한다).
     execute: nki.execute. art_dir를 주면 NKI_ARTIFACTS_DIR로 그 폴더에 NEFF를 남긴다(perf 모드가 쓴다).
+    post: call.post(틀린 변형의 출력 바꾸기)를 건다. perf 모드는 NEFF 출력과 대조한 뒤 따로 건다(post=False).
     """
     import nki
     args = list(call.args.values())
@@ -90,7 +93,8 @@ def run_call(call, mode, art_dir=None):
         r = call.kernel(*[_to_neuron(a) for a in args], **{k: _to_neuron(v) for k, v in call.kw.items()})
         outs = r if isinstance(r, (tuple, list)) else (r,)
         torch.neuron.synchronize()
-        return [_from_torch(o) for o in outs]
+        outs = [_from_torch(o) for o in outs]
+        return apply_post(call, outs) if post else outs
     elif mode == "execute":
         if art_dir is not None:
             os.makedirs(art_dir, exist_ok=True)
@@ -99,7 +103,12 @@ def run_call(call, mode, art_dir=None):
     else:
         raise ValueError(f"mode {mode!r}")
     outs = r if isinstance(r, (tuple, list)) else (r,)
-    return [np.asarray(o) for o in outs]
+    outs = [np.asarray(o) for o in outs]
+    return apply_post(call, outs) if post else outs
+
+
+def apply_post(call, outs):
+    return list(outs) if call.post is None else list(call.post(list(outs)))
 
 
 def build_call(module, p, x):
@@ -124,17 +133,77 @@ def residual_items(p, x, outs, ref, emu):
     return outputs_items(["out"], outs, make)
 
 
+# 잔차형 커널(ffn, back, cross)이 같이 쓰는 틀린 변형. 커널 호출이나 출력만 바꾸고 기준·모사는 그대로 둔다.
+RESIDUAL_WRONGS = {
+    "xround": Wrong(0, int, "res=fp32: 잔차 입력 x_T를 bf16 값으로 반올림해 넘긴다(잔차를 bf16으로 읽는 커널)"),
+    "outround": Wrong(0, int, "res=fp32: fp32 출력을 bf16 값으로 반올림한다(잔차를 bf16으로 쓰는 커널)"),
+    "gaterow": Wrong(0, int, "특징 하나(인자 = 특징 번호)의 gate를 0으로(그 특징 행의 갱신이 빠진다)"),
+    "updtail": Wrong(1.02, float, "마지막 128토큰 열 타일의 갱신항(out - x)을 인자배(국소 오류)"),
+}
+
+
+def residual_wrongs(p):
+    """잔차형 드라이버의 공통 틀린 변형 -> 이름 -> 함수. xround·outround는 res=fp32에서만 뜻이 있다."""
+    def xround(call, x, _):
+        call.args["x_T"] = bf(call.args["x_T"]).astype(np.float32)
+        return call
+
+    def outround(call, x, _):
+        call.post = lambda outs: [bf(o).astype(np.float32) if np.asarray(o).dtype == np.float32 else o for o in outs]
+        return call
+
+    def gaterow(call, x, k):
+        g = call.args["gate"].copy()
+        g[:, k] = 0.0
+        call.args["gate"] = g
+        return call
+
+    def updtail(call, x, f):
+        xin = to_fm(x["x"])
+        t0 = (xin.shape[1] - 1) // 128 * 128
+
+        def post(outs):
+            o = np.asarray(outs[0])
+            v = o.astype(np.float64)
+            v[:, t0:] = xin[:, t0:] + f * (v[:, t0:] - xin[:, t0:])
+            return [v.astype(np.float32).astype(o.dtype)] + list(outs[1:])
+        call.post = post
+        return call
+    w = {"gaterow": gaterow, "updtail": updtail}
+    if p.res == "fp32":
+        w.update(xround=xround, outround=outround)
+    return w
+
+
 # ----------------------------------------------------------------------------- 입력 도우미
+
+TINY = 2.0 ** -10       # inp=tiny의 배율(2의 거듭제곱이라 bf16 값이 bf16 값으로 남는다)
+
+
+def _inp_default(vals):
+    """inp 기본값: res=fp32면 big, 아니면 bal. fp32 잔차의 반올림 오류(xround, outround)는 잔차가 클 때만 수치로
+    보이고, 실제 잔차도 크다(CLAUDE.md: 1만~3만)."""
+    return "big" if vals.get("res") == "fp32" else "bal"
+
+
+def inp_key():
+    return Key("inp", str, _inp_default, ("bal", "big", "tiny"),
+               doc="입력 분포(_common.residual). 기본: res=fp32면 big, 아니면 bal")
+
 
 def residual(rng, B, L, D, kind, res):
     """잔차 [B, L, D](fp64, res dtype으로 나타낼 수 있는 값).
 
     bal: 표준편차 1 + 토큰마다 공통 이동(0.5). 갱신항과 크기가 비슷해 bf16 출력에서도 갱신항의 오류가 보인다.
     big: 잔차 같은 큰 값(표준편차 200 + 토큰마다 50, 조사 스크립트 sweep.py와 같은 분포). bf16 출력의 오차는
-         잔차 반올림이 좌우한다.
+         잔차 반올림이 좌우한다. res=fp32의 기본값이다.
+    tiny: bal x 2^-10(토큰별 분산이 약 1e-6 = LayerNorm eps). 정규화 eps의 오류가 보이는 입력. 드라이버는 q, k
+         가중치도 2^-10배 해 head별 RMSNorm 입력의 제곱 평균을 norm_eps 근처에 둔다.
     """
-    if kind == "bal":
+    if kind in ("bal", "tiny"):
         x = rng.standard_normal((B, L, D)) + 0.5 * rng.standard_normal((B, L, 1))
+        if kind == "tiny":
+            x = x * TINY
     elif kind == "big":
         x = 200.0 * rng.standard_normal((B, L, D)) + 50.0 * rng.standard_normal((B, L, 1))
     else:

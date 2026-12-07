@@ -1,6 +1,7 @@
 # known: 알려진 디바이스 시간의 재현(성능 모드). Anima 크기, LNC 2, 배치 1.
 # `expect_ms <ms> [<허용 비율>]`: --perf 잠금 안(칩 독점, 90초 쉼)에서 잰 중앙값이 기대값의 +-허용 비율(기본 0.02) 안이어야
-# 한다. 잠금 밖에서 잰 값은 참고값으로만 기록한다(게이트 판정에 넣지 않는다). 정확성 판정은 언제나 한다.
+# 한다. 잠금 밖에서 잰 값은 참고값(PERF_INFO)이고 게이트는 종료 코드 4(시간 미확정)로 끝난다. --prepare는 시간을 재지
+# 않는다(정확성만, 통과 0). 정확성 판정은 언제나 한다.
 #   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/remote/corerun.sh 0 bash ~/nkidnn/remote/run.sh \
 #       ~/nkidnn/bench/remote/bench.py gate known --mode perf --prepare          # NEFF 만들기·검증(독점 아님)
 #   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/remote/corerun.sh --perf 0 bash ~/nkidnn/remote/run.sh \

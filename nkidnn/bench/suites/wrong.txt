@@ -2,9 +2,10 @@
 # PASS여야 한다. 하나라도 PASS(MISSED)거나 base가 PASS가 아니면(BASEFAIL) 게이트가 실패한다.
 # 변형은 커널 호출만 바꾸고 기준·모사는 그대로 둔다(드라이버의 wrongs()). `wrong=이름:인자`로 인자를 바꿀 수 있다.
 #   python -m nkidnn.bench gate wrong --mode sim -j 6
-# 입력은 기본 inp=bal(잔차와 갱신항의 크기가 비슷하다). 잔차가 갱신항보다 훨씬 크면(inp=big) bf16 출력의 판정은
-# 갱신항의 오류를 잘 보지 못한다: gate x 1.25가 ffn·back은 비율 1.9로 겨우 걸리고 cross는 1.05로 통과한다(시뮬레이터,
-# L=4173 B=2). 갱신항 판정은 K1-T2의 계획 고정 전까지 참고값이다.
+# 입력은 res=bf16이면 기본 inp=bal(잔차와 갱신항의 크기가 비슷하다), res=fp32면 기본 inp=big(잔차가 크다). 잔차가
+# 갱신항보다 훨씬 크면(inp=big) bf16 출력의 판정은 갱신항의 오류를 잘 보지 못한다: gate x 1.25가 ffn·back은 비율
+# 1.9로 겨우 걸리고 cross는 1.05로 통과한다(시뮬레이터, L=4173 B=2). 원리상 못 잡는 것의 목록은
+# nkidnn/bench/__main__.py의 "이 도구가 원리상 잡지 못하는 것"에 있다.
 
 # gemm: K 타일 하나를 빼먹는다(커널의 검증용 인자 skip_k)
 gemm:D=256,O=384,T=4173,wrong=skip_k
@@ -35,3 +36,33 @@ attn:G=4,Tq=4173,Tk=512,kernel=a2,wrong=scale
 # cross: gate x 1.25, q 정규화 가중치 x 1.25
 cross:D=512,N=512,L=4173,B=2,wrong=gate
 cross:D=512,N=512,L=4173,B=2,wrong=qnorm
+# 특징 하나의 갱신이 빠짐(gate 행 하나 0), 마지막 128토큰 타일의 갱신항 x 1.02(res=bf16, inp=bal)
+back:D=256,L=4173,B=2,wrong=gaterow
+back:D=256,L=4173,B=2,wrong=updtail
+ffn:D=256,H=1024,L=4173,B=2,wrong=updtail
+# fp32 잔차(res=fp32, 기본 inp=big). 출력이 fp32라 잔차 반올림이 오차에 들어가지 않고 갱신항의 오차만 남는다. 그래서
+# bf16 반올림(잔차 입력을 bf16으로 읽기 xround, 출력을 bf16으로 쓰기 outround)과 작은 갱신항 오류(gate x 1.05, 특징
+# 하나의 갱신 빠짐, 마지막 타일 x 1.02)가 수치로 걸린다
+ffn:D=256,H=1024,L=4173,B=2,res=fp32,out=fp32,wrong=xround
+ffn:D=256,H=1024,L=4173,B=2,res=fp32,out=fp32,wrong=outround
+ffn:D=256,H=1024,L=4173,B=2,res=fp32,out=fp32,wrong=gate:1.05
+ffn:D=256,H=1024,L=4173,B=2,res=fp32,out=fp32,wrong=gaterow
+ffn:D=256,H=1024,L=4173,B=2,res=fp32,out=fp32,wrong=updtail
+back:D=256,L=4173,B=2,res=fp32,out=fp32,wrong=xround
+back:D=256,L=4173,B=2,res=fp32,out=fp32,wrong=outround
+back:D=256,L=4173,B=2,res=fp32,out=fp32,wrong=gate:1.05
+back:D=256,L=4173,B=2,res=fp32,out=fp32,wrong=gaterow
+back:D=256,L=4173,B=2,res=fp32,out=fp32,wrong=updtail
+cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,wrong=xround
+cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,wrong=outround
+cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,wrong=gate:1.05
+cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,wrong=gaterow
+cross:D=512,N=512,L=4173,B=2,res=fp32,out=fp32,wrong=updtail
+front:D=256,L=4173,B=2,res=fp32,wrong=rope
+# 정규화 eps x 10(LayerNorm eps, q·k RMSNorm norm_eps). 단위 크기 입력에서는 eps가 분산보다 훨씬 작아 보이지 않으므로
+# inp=tiny(잔차 x 2^-10, q·k 가중치 x 2^-10: 분산과 제곱 평균이 eps 근처)에서 본다
+ffn:D=256,H=1024,L=4173,B=2,inp=tiny,wrong=eps
+front:D=256,L=4173,B=2,inp=tiny,wrong=eps
+front:D=256,L=4173,B=2,inp=tiny,wrong=normeps
+cross:D=512,N=512,L=4173,B=2,inp=tiny,wrong=eps
+cross:D=512,N=512,L=4173,B=2,inp=tiny,wrong=normeps

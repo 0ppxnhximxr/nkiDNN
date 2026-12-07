@@ -22,7 +22,8 @@ REQ = object()          # 꼭 있어야 하는 키의 기본값 표시
 
 @dataclass(frozen=True)
 class Key:
-    """기술자 키 하나. default: REQ(필수), None(선택, 없으면 정규형에서 빠짐), "=X"(키 X의 값), 그 밖의 값."""
+    """기술자 키 하나. default: REQ(필수), None(선택, 없으면 정규형에서 빠짐), "=X"(키 X의 값), 함수(앞선 키들의 값
+    dict -> 기본값. KEYS에서 그 키보다 앞에 있는 키만 본다), 그 밖의 값."""
     name: str
     type: type = int
     default: object = REQ
@@ -162,12 +163,16 @@ def parse(text):
             raise ValueError(f"driver {drv}: key {key.name} is required")
         if key.default is None:
             continue
-        if isinstance(key.default, str) and key.default.startswith("="):
+        if callable(key.default) or (isinstance(key.default, str) and key.default.startswith("=")):
             continue
         vals[key.name] = key.default
     for key in m.KEYS:
-        if key.name not in vals and isinstance(key.default, str) and key.default.startswith("="):
+        if key.name in vals:
+            continue
+        if isinstance(key.default, str) and key.default.startswith("="):
             vals[key.name] = vals[key.default[1:]]
+        elif callable(key.default):
+            vals[key.name] = _conv(key, _fmt(key.default(dict(vals))))
     if "wrong" in vals:
         name, _, arg = vals["wrong"].partition(":")
         if name not in m.WRONGS:

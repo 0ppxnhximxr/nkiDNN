@@ -97,15 +97,25 @@ def git_info(root=None):
     return {"commit": env, "commit_source": "env" if env else None, "dirty": None}
 
 
+# 이름 -> 해시할 경로(폴더면 그 아래 .py, .txt 전부). drivers는 커널 호출을 만드는 코드다(perf의 NEFF 재사용 키).
+CODE_SETS = (("kernels", ("nkidnn/kernels",)), ("bench", ("nkidnn/bench",)),
+             ("drivers", ("nkidnn/bench/drivers", "nkidnn/bench/refs.py")))
+
+
 def code_hashes(root=None):
-    """커널·bench 소스(.py, .txt)의 내용 해시(앞 12자리)."""
+    """커널·bench·드라이버 소스(.py, .txt)의 내용 해시(앞 12자리)."""
     root = Path(root or repo_root())
     out = {}
-    for name, sub in (("kernels", "nkidnn/kernels"), ("bench", "nkidnn/bench")):
+    for name, subs in CODE_SETS:
         h = hashlib.sha256()
-        base = root / sub
-        files = sorted(p for p in base.rglob("*") if p.suffix in (".py", ".txt") and "__pycache__" not in p.parts)
-        for p in files:
+        files = []
+        for sub in subs:
+            base = root / sub
+            if base.is_file():
+                files.append(base)
+            else:
+                files += [p for p in base.rglob("*") if p.suffix in (".py", ".txt") and "__pycache__" not in p.parts]
+        for p in sorted(files):
             h.update(p.relative_to(root).as_posix().encode() + b"\0" + p.read_bytes() + b"\0")
         out[name] = h.hexdigest()[:12]
     return out

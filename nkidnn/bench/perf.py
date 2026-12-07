@@ -1,9 +1,10 @@
 """성능 모드: NEFF를 nrtpy device 모드로 반복해 디바이스 시간을 잰다. 인스턴스에서만 쓴다.
 
 NEFF는 `scripts/remote/kbench.py`와 같은 방식으로 만든다: NKI_ARTIFACTS_DIR=<폴더>로 `nki.execute`를 한 번 부르면
-<폴더>/*.neff가 남는다. 폴더는 <결과 폴더>/neff/<문제 해시>/이고, meta.json에 문제 정규형, 커널 소스 해시, nki 버전,
-출력 순서를 적어 둔다. 같은 문제·같은 커널 소스면 다시 컴파일하지 않고 그 NEFF를 쓴다(nki.execute는 캐시를 쓰지 않아
-부를 때마다 추적·컴파일한다).
+<폴더>/*.neff가 남는다. 폴더는 <결과 폴더>/neff/<문제 해시>/이고, meta.json에 문제 정규형, 커널 소스 해시, 드라이버
+소스 해시(nkidnn/bench/drivers와 refs.py. 커널 호출을 만드는 코드), 호출 서명(커널 이름, 배열 인자의 shape·dtype,
+배열이 아닌 인자의 값), nki 버전, 출력 순서를 적어 둔다. 이것이 모두 같을 때만 다시 컴파일하지 않고 그 NEFF를 쓴다
+(nki.execute는 캐시를 쓰지 않아 부를 때마다 추적·컴파일한다). 틀린 변형의 출력 바꾸기(Call.post)는 NEFF 출력에 건다.
 
 시간: 문제의 실제 입력을 NEFF 입력 이름에 맞춰 싣고 `NrtpyModel.benchmark(mode="device")`를 rounds번(라운드마다
 warmup + iters) 부른다. 모든 반복의 시간(durations_ms)에서 중앙값, 최소, 평균, 90% 값을 낸다. 피크 대비는 물리 코어당
@@ -12,7 +13,8 @@ BF16 78.6 TFLOPS x LNC(논리 코어 하나 = 157.2 TFLOPS, CLAUDE.md)로 계산
 
 잠금(스펙 판정 26): 성능 확정 수치는 `corerun.sh --perf <코어> <명령>` 안에서 잰 값이다. 이 도구는 래퍼를 직접 부르지
 않는다. 사용자가 래퍼로 감싸 부르고, 도구는 칩 잠금(chip.lock)이 독점 상태인지 비차단 공유 잠금을 걸어 보아 확인해
-기록한다(lock: exclusive면 --perf 안). 독점이 아니면 시간은 참고값이다(게이트의 expect_ms 판정에 넣지 않는다).
+기록한다(lock: exclusive면 --perf 안). 독점이 아니면 시간은 참고값이다(expect_ms 줄은 PERF_INFO, 게이트는 종료 코드
+4 = 시간 미확정으로 끝난다).
 권하는 순서: (1) `--mode perf --prepare`를 보통 잠금(corerun.sh <코어>)으로 돌려 NEFF를 만들고 검증한다(컴파일이
 칩 독점 시간을 쓰지 않게). (2) 같은 명령에서 --prepare를 빼고 `corerun.sh --perf <코어>`로 감싸 시간만 잰다.
 --perf는 측정 창(매시 0~10분, 30~40분 UTC)에서만 시작하고 창 밖에서는 다음 창까지 기다린다(2026-12-08 래퍼 변경).
@@ -99,28 +101,48 @@ def _nki_version():
         return None
 
 
-def prepare(p, call, neff_root, kernels_hash, force=False):
-    """-> (meta, exec_outs). 맞는 NEFF가 있으면 exec_outs는 None(다시 컴파일하지 않음)."""
+def call_signature(call):
+    """NEFF를 정하는 호출의 모양: 커널 이름, 위치·키워드 인자마다 배열이면 shape·dtype, 아니면 값(repr) -> 해시 12자리."""
+    f = getattr(call.kernel, "func", call.kernel)           # @nki.jit -> nki Kernel(func=...)
+    parts = [f"{getattr(f, '__module__', '?')}.{getattr(f, '__qualname__', type(f).__name__)}"]
+    for kind, d in (("arg", call.args), ("kw", call.kw)):
+        for n, v in d.items():
+            if isinstance(v, np.ndarray):
+                parts.append(f"{kind}:{n}:{v.dtype}:{list(v.shape)}")
+            else:
+                parts.append(f"{kind}:{n}:{v!r}")
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:12]
+
+
+REUSE_KEYS = ("problem", "kernels", "drivers", "call", "nki")
+
+
+def prepare(p, call, neff_root, code, force=False):
+    """-> (meta, exec_outs). 맞는 NEFF가 있으면 exec_outs는 None(다시 컴파일하지 않음).
+
+    code: results.code_hashes()(kernels, drivers). 재사용 조건은 REUSE_KEYS가 모두 같고 NEFF 파일이 있을 때다.
+    exec_outs는 Call.post를 걸기 전의 출력이다(NEFF 출력과 바이트로 맞춰 출력 순서를 정한다).
+    """
     from nkidnn.bench.drivers._common import run_call
     d = Path(neff_root) / p.hash()
     meta_path = d / "meta.json"
+    want = {"problem": p.canon(), "kernels": code.get("kernels"), "drivers": code.get("drivers"),
+            "call": call_signature(call), "nki": _nki_version()}
     if not force and meta_path.is_file():
         meta = json.loads(meta_path.read_text())
-        if meta.get("problem") == p.canon() and meta.get("kernels") == kernels_hash and \
-                meta.get("nki") == _nki_version() and os.path.isfile(meta.get("neff", "")):
+        if all(meta.get(k) == want[k] for k in REUSE_KEYS) and os.path.isfile(meta.get("neff", "")):
             meta["reused"] = True
             return meta, None
     if d.exists():
         shutil.rmtree(d)
     d.mkdir(parents=True)
-    outs = run_call(call, "execute", art_dir=d)
+    outs = run_call(call, "execute", art_dir=d, post=False)
     neffs = sorted(glob.glob(str(d / "**" / "*.neff"), recursive=True))
     if not neffs:
         raise RuntimeError(f"nki.execute left no NEFF in {d}")
     neff = next((n for n in neffs if os.path.basename(n) == "kernel.neff"), neffs[0])
-    meta = {"problem": p.canon(), "kernels": kernels_hash, "nki": _nki_version(), "neff": neff, "dir": str(d),
-            "out_dtypes": [str(np.asarray(o).dtype) for o in outs], "out_shapes": [list(np.shape(o)) for o in outs],
-            "out_order": None}
+    meta = dict(want, neff=neff, dir=str(d), out_dtypes=[str(np.asarray(o).dtype) for o in outs],
+                out_shapes=[list(np.shape(o)) for o in outs], out_order=None)
     meta_path.write_text(json.dumps(meta, indent=1))
     meta["reused"] = False
     return meta, outs

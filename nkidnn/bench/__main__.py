@@ -17,11 +17,38 @@
   잠금 래퍼 규칙(스펙 판정 26과 2026-12-08 주 세션 공지):
   - 일반 `corerun.sh <코어>` 호출 하나는 10분 안에 끝나게 나눈다. 측정 창(매시 0~10분, 30~40분 UTC)에 --perf가 줄을
     서면 새 일반 작업은 시작하지 않고, 돌던 일반 작업이 끝나야 측정이 시작한다. 문제가 많은 묶음은 --part K/N으로
-    나눠 K = 1..N을 따로 부른다(틀린 변형과 그 base는 같은 조각에 들어간다). 묶음의 게이트 판정은 모든 조각이 0으로
-    끝났을 때 통과다. 2026-12-08 칩 측정으로 edges(LNC 2 사례)는 4조각, wrong은 1조각이면 조각마다 몇 분이다.
+    나눠 K = 1..N을 따로 부른다(틀린 변형과 그 base는 같은 조각에 들어간다). 묶음의 게이트 판정은 아래 "종료 코드"의
+    조각 규칙을 따른다. 2026-12-08 칩 측정으로 edges(LNC 2 사례)는 4조각이면 조각마다 몇 분이다.
   - 성능 확정은 nkidnn/bench/perf.py의 순서대로: --prepare(NEFF 만들기·검증)를 일반 잠금으로, 시간만
     `corerun.sh --perf <코어>`로 한 번에. --perf는 다음 측정 창까지 기다리므로 `trn2.sh job`으로 걸어 둔다.
-종료 코드: run은 결과가 기대와 맞으면 0, 아니면 1. gate는 통과 0, 실패 1. 사용법 오류 2.
+종료 코드: run은 결과가 기대와 맞으면 0, 아니면 1, 사용법 오류 2.
+  gate(자세한 조건은 nkidnn/bench/gate.py의 "종료 코드"):
+    0 통과(SKIP이 아닌 줄이 하나 이상이고 실패 없음)   1 실패(GATE_FAIL 꼬리표, UNJUDGED 포함)   2 사용법 오류
+    3 판정한 것이 없음(고른 줄 없음, 모든 줄 SKIP, 또는 틀린 변형이 SKIP)
+    4 시간 미확정(perf 모드에서 expect_ms 줄을 --perf 잠금 밖에서 쟀다, PERF_INFO)
+    5 빈 조각(--part K/N이 고른 줄이 없다. 묶음의 무리 수가 N보다 적을 때)
+  --part로 나눠 부른 묶음은 모든 조각이 0 또는 5로 끝나고 0이 하나 이상일 때 통과다. 3, 4는 통과가 아니다.
+
+이 도구가 원리상 잡지 못하는 것(2026-12-08 적대 리뷰에서 확인한 누락 포함). 판정은 출력의 상대 L2 비율(분모는 PyTorch
+BF16 모사의 오차)과 128토큰 타일의 최악값이다. 그래서 아래는 통과할 수 있다.
+- res=bf16이고 잔차가 클 때(inp=big): bf16 출력의 오차를 잔차의 반올림이 좌우해 갱신항의 오류가 묻힌다. 리뷰에서 통과한
+  변형: 특징 하나의 갱신 빠짐, 마지막 부분 타일의 갱신 x 1.25, gate x 1.1, cross의 gate x 1.5, shift 빠짐, 샘플 사이의
+  변조 뒤바뀜. 갱신항의 오류는 res=bf16이면 inp=bal(기본)로, 실제 크기의 잔차는 res=fp32(기본 inp=big)로 본다. res=fp32
+  출력은 잔차 반올림이 없어 같은 종류의 오류(gate x 1.05, 특징 하나의 갱신 빠짐, 마지막 타일 x 1.02)와 bf16 반올림(잔차
+  입력 xround, 출력 outround)이 수치로 걸린다(suites/wrong.txt).
+- front(res=fp32)가 잔차를 bf16으로 읽는 오류: 출력 q, k, v가 bf16이라 LayerNorm 앞의 반올림이 출력 반올림에 묻힌다
+  (시뮬레이터, D 256, L 4173, B 2, inp=big: 비율 q 0.66 -> 0.75, v 0.87 -> 0.99로 통과). fp32 잔차의 읽기는 잔차를 다시
+  쓰는 커널(ffn, back, cross)의 xround로 본다.
+- 128토큰 타일 안의 원소 몇 개의 손상: 상대 L2가 타일의 원소 수로 희석된다(리뷰: 원소 1개는 통과, 8개부터 걸렸다). 원소
+  단위의 최대 오차 판정은 없다.
+- 정규화 eps의 오류: 단위 크기 입력에서는 분산(약 1)이 eps(1e-6)보다 훨씬 커서 보이지 않는다(리뷰: LayerNorm eps 1e-6 ->
+  1e-2가 통과). eps는 inp=tiny(잔차와 q·k 가중치 x 2^-10. 분산과 q·k 제곱 평균이 eps 근처)에서 본다(wrong 묶음의 eps,
+  normeps).
+- 타일 판정의 분모는 커널 자신의 전체 오차다(최악 타일 <= 2 x 전체 오차). 커널의 전체 오차가 크면 국소 오류도 그만큼
+  커야 걸리고, 전체에 퍼진 오류는 타일 판정이 아니라 비율 판정만 본다.
+- res=bf16, out=fp32(검증용 fp32 출력)는 판정을 엄하게 만들지 않는다. 출력은 같은 상대 L2로 보고 갱신항 비율은
+  참고값(upd_judged False)이다. 갱신항을 판정에 넣으려면 res=fp32를 쓴다.
+- 틀린 변형은 판정이 그 오류를 거르는지 보는 음성 대조다. 커널 안의 다른 종류의 오류를 대신 보증하지 않는다.
 """
 
 import argparse
@@ -98,12 +125,12 @@ def cmd_gate(a):
         print("NEURON_PLATFORM_TARGET_OVERRIDE must be trn2", file=sys.stderr)
         return 2
     try:
-        ok, _ = gate(a.suite, a.mode, a.jobs, a.timeout, a.out, a.filter, log=lambda s: print(s, flush=True),
-                     opts=_opts(a, torch_check=a.torch_check), part=a.part)
+        code, _ = gate(a.suite, a.mode, a.jobs, a.timeout, a.out, a.filter, log=lambda s: print(s, flush=True),
+                       opts=_opts(a, torch_check=a.torch_check), part=a.part)
     except (ValueError, FileNotFoundError) as e:
         print(f"bad suite: {e}", file=sys.stderr)
         return 2
-    return 0 if ok else 1
+    return code
 
 
 def cmd_list(a):
@@ -200,7 +227,8 @@ def main(argv=None):
     g.add_argument("-j", "--jobs", type=int, default=1, help="sim 모드의 병렬 수(chip·perf는 한 프로세스에서 차례로)")
     g.add_argument("--timeout", type=int, default=3600, help="sim 모드에서 문제 하나의 제한 시간(초)")
     g.add_argument("--out", default=None)
-    g.add_argument("--filter", default=None, help="정규형에 이 문자열이 든 문제만(틀린 변형의 base는 함께)")
+    g.add_argument("--filter", default=None,
+                   help="정규형에 이 문자열이 든 줄만(남는 틀린 변형의 base는 보통 줄이든 자동 base든 함께)")
     g.add_argument("--part", default=None, help="K/N: 묶음의 K번째 조각만(칩 작업 하나를 10분 안에 끝내려고)")
     g.add_argument("--torch-check", default="auto", choices=["auto", "none", "first", "all"],
                    help="분모 대조: auto(chip이면 드라이버마다 첫 큰 문제, 아니면 안 함), first, all, none")

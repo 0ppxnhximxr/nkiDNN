@@ -95,9 +95,9 @@ def neff_root(out_path=None):
 def _perf_run(p, m, x, rec, opts, out_path):
     """perf 모드: NEFF 준비(필요하면 nki.execute로 컴파일) -> nrtpy로 실제 입력 실행(정확성) -> device 시간."""
     from nkidnn.bench import perf
-    from nkidnn.bench.drivers._common import build_call
+    from nkidnn.bench.drivers._common import apply_post, build_call
     call = build_call(m, p, x)
-    meta, exec_outs = perf.prepare(p, call, neff_root(out_path), rec["code"]["kernels"], force=opts.get("force"))
+    meta, exec_outs = perf.prepare(p, call, neff_root(out_path), rec["code"], force=opts.get("force"))
     model = perf.load(meta["neff"])
     ins = perf.nrt_inputs(model, call)
     outs = perf.nrt_run(model, ins, meta, exec_outs)
@@ -123,7 +123,7 @@ def _perf_run(p, m, x, rec, opts, out_path):
         if opts.get("profile"):
             pr["profile"] = perf.profile(model, ins, meta["neff"])
     rec["perf"] = pr
-    return outs
+    return apply_post(call, outs)
 
 
 def run_problem(p, mode="sim", out_path=None, opts=None):
