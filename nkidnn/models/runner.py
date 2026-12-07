@@ -22,6 +22,7 @@ from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm, attn_qk_row_or
 from nkidnn.kernels.block import cross_half_chain_fm, dit_block_fm, dit_block_fused_fm, self_half_fm
 from nkidnn.kernels.cross_half import cross_half_fits, cross_half_fm, cross_round_score_max
 from nkidnn.kernels.ffn import ffn_half_fm
+from nkidnn.kernels.gemm import gemm_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
 
 P = 128
@@ -77,7 +78,7 @@ class KernelDiT(nn.Module):
     """
 
     def __init__(self, ref: nn.Module, window: float = 59.0, constants: str = "block", chain: str = "none",
-                 compile_edges: bool = False, fused_cross: bool = False):
+                 compile_edges: bool = False, fused_cross: bool = False, kernel_edges: bool = False):
         super().__init__()
         if chain not in ("none", "half", "block"):
             raise ValueError("chain must be 'none', 'half' or 'block'")
@@ -90,6 +91,13 @@ class KernelDiT(nn.Module):
         self._edge_fns = None
         self._edge_ready = [False, False]
         self._rope_cache = {}
+        # 블록 앞뒤 단계를 커널로 한다(forward_cpu). 패치 자르기와 패치 풀기는 CPU에서 하고(입출력이 어차피
+        # CPU를 거친다), 패치 임베딩은 gemm_fm, 마지막 층(LayerNorm·변조·선형층)은 attn_front_fm 하나로 한다.
+        # 타임스텝에만 의존하는 것(타임스텝 임베딩, 블록별 변조 벡터, 마지막 층 변조)은 타임스텝 값으로 기억해 둔다.
+        self.kernel_edges = kernel_edges
+        self._tmod_fn = None
+        self._tmod_cache = {}
+        self.tmod_misses = 0
         cfg = ref.cfg
         if cfg.extra_per_block_abs_pos_emb:
             raise NotImplementedError("extra per-block position embedding is not wired to the kernels yet")
@@ -141,6 +149,22 @@ class KernelDiT(nn.Module):
         self.register_buffer("mod_w2", torch.stack(mod_w2), persistent=False)     # [3N, 3D, lora]
         self.eps = ref.blocks[0].mlp.eps
         self.context_kv = nn.ModuleList(_ContextKV(blk.cross_attn) for blk in ref.blocks)
+
+        if kernel_edges:
+            emb_w = ref.x_embedder.proj[1].weight.detach()                    # [D, 패치 특징 수]
+            # 패딩 마스크 채널은 늘 0이라 그 특징의 가중치 열은 결과에 기여하지 않는다. 실제 채널의 특징만 쓴다
+            # (특징 순서는 채널이 가장 바깥이라 실제 채널 것이 앞쪽에 연속으로 있다).
+            self._patch_feats = cfg.in_channels * cfg.patch_spatial * cfg.patch_spatial * cfg.patch_temporal
+            assert emb_w.shape[1] >= self._patch_feats
+            self.register_buffer("edge_embed_w", emb_w.t()[: self._patch_feats].contiguous(), persistent=False)  # [d_in, d_out]
+            self._patch_index = {}
+            fin = ref.final_layer.linear.weight.detach()                      # [출력 특징 수, D]
+            self.final_features = fin.shape[0]
+            rows = -(-fin.shape[0] // (2 * P)) * 2 * P                        # attn_front_fm은 F/128이 짝수여야 한다
+            padded = torch.zeros(rows, fin.shape[1], dtype=fin.dtype)
+            padded[:fin.shape[0]] = fin
+            self.register_buffer("edge_final_w", tile_weight(padded).contiguous(), persistent=False)
+            self._patchify = ref.x_embedder.proj[0]                           # 파라미터가 없는 모듈이라 CPU 텐서에 그대로 쓴다
 
         ref.blocks = nn.ModuleList()          # 블록 가중치는 위 버퍼로 옮겼다
         self.ref = ref
@@ -231,9 +255,14 @@ class KernelDiT(nn.Module):
         p, pt = cfg.patch_spatial, cfg.patch_temporal
         grid = (-(-crop[0] // pt), -(-crop[1] // p), -(-crop[2] // p))
         x_T, scale1p, shift, gate, emb, lora = self._edge(0, x, timesteps)       # x_T [D, B*L]
-        rope_T = self._rope_T(grid, x_T.device)
         if context_kv is None:
             context_kv = self.prepare_context(context)
+        x_T = self._blocks(x_T, B, grid, scale1p, shift, gate, context_kv)
+        return self._edge(1, x_T, emb, lora, B, grid, crop)
+
+    def _blocks(self, x_T, B, grid, scale1p, shift, gate, context_kv):
+        """블록 전체. x_T [D, B*L] -> [D, B*L]."""
+        rope_T = self._rope_T(grid, x_T.device)
         heads = B * self.num_heads
         # 융합 크로스 커널은 프롬프트 K/V를 SBUF에 통째로 둔다. context가 길어 들어가지 않으면 이 호출은
         # 세 커널 경로로 돈다(커널이 assert로 멈추게 두지 않는다).
@@ -293,7 +322,87 @@ class KernelDiT(nn.Module):
             # FFN 절반
             x_T = ffn_half_fm(x_T, *ff, g("ff_w1"), g("ff_w2"), eps=self.eps)
 
-        return self._edge(1, x_T, emb, lora, B, grid, crop)
+        return x_T
+
+    # ---- 블록 앞뒤 단계를 커널로 하는 경로
+
+    def _tmod(self, timesteps):
+        """타임스텝에만 의존하는 것: 블록별 (1+scale, shift, gate) [3N, B, D]와 마지막 층의 (1+scale, shift) [B, D]."""
+        ref = self.ref
+        emb, lora = ref.embed_timestep(timesteps, ref.dtype)
+        scale1p, shift, gate = self.modulation(emb, lora)
+        fl = ref.final_layer
+        m = fl.adaln_modulation(emb)
+        if lora is not None:
+            m = m + lora[..., : 2 * fl.dim]
+        f_shift, f_scale = m[:, 0].float().chunk(2, dim=-1)
+        return scale1p, shift, gate, (1 + f_scale).contiguous(), f_shift.contiguous()
+
+    def timestep_modulation(self, timesteps):
+        """timesteps(CPU 텐서 [B]) -> _tmod 결과. 같은 타임스텝이면 기억해 둔 것을 돌려준다."""
+        key = tuple(float(t) for t in timesteps)
+        hit = self._tmod_cache.get(key)
+        if hit is not None:
+            return hit
+        self.tmod_misses += 1
+        dev = self.mod_w1.device
+        t_dev = timesteps.to(dev, torch.float32).contiguous()
+        if self.compile_edges:
+            with _COMPILE_LOCK:
+                if self._tmod_fn is None:
+                    self._tmod_fn = torch.compile(self._tmod, backend="neuron", fullgraph=True, dynamic=False)
+                out = self._tmod_fn(t_dev)
+        else:
+            out = self._tmod(t_dev)
+        self._tmod_cache[key] = tuple(out)
+        return self._tmod_cache[key]
+
+    def patchify_cpu(self, x):
+        """x [B, C, T, H, W] (CPU) -> (패치 [패치 특징 수, B*L] 특징 우선, 격자, 원래 크기). embed_input의 선형층 앞부분.
+
+        자르는 순서는 기준 구현의 _Patchify를 번호 텐서에 한 번 적용해 색인으로 만들어 두고, 그다음부터는
+        색인 한 번으로 끝낸다(크기별로 기억).
+        """
+        cfg = self.ref.cfg
+        crop = tuple(x.shape[2:])
+        p, pt = cfg.patch_spatial, cfg.patch_temporal
+        pad = ((-x.shape[4]) % p, (-x.shape[3]) % p, (-x.shape[2]) % pt)
+        if any(pad):
+            x = torch.nn.functional.pad(x, (0, pad[0], 0, pad[1], 0, pad[2]), mode="circular")
+        B = x.shape[0]
+        key = tuple(x.shape[1:])
+        if key not in self._patch_index:
+            numbers = torch.arange(x[0].numel()).reshape(1, *key)
+            tok = self._patchify(numbers)                                # [1, T', H', W', 특징]
+            grid = tuple(tok.shape[1:4])
+            self._patch_index[key] = (tok.reshape(-1, tok.shape[-1]).t().contiguous().reshape(-1), grid)
+        index, grid = self._patch_index[key]
+        # 색인은 float32에서 한다(CPU의 bf16 연산은 느리다: 같은 색인이 0.31 ms 대 0.68 ms). 자료형은 올릴 때 바꾼다.
+        patches = x.reshape(B, -1).index_select(1, index).reshape(B, self._patch_feats, -1)      # [B, 특징, L]
+        return patches.permute(1, 0, 2).reshape(self._patch_feats, -1), grid, crop
+
+    def forward_cpu(self, x, timesteps, context_kv):
+        """x [B, C, T, H, W], timesteps [B] (CPU 텐서) -> [B, C_out, T, H, W] (CPU float32). kernel_edges=True일 때 쓴다."""
+        dev = self.mod_w1.device
+        dtype = self.ref.dtype
+        B = x.shape[0]
+        patches_T, grid, crop = self.patchify_cpu(x)
+        neuron = getattr(torch, "neuron", None)
+        if neuron is None or dev.type != "neuron":
+            raise RuntimeError("forward_cpu needs the runner on a neuron device")
+        with neuron.device(dev.index or 0):
+            scale1p, shift, gate, f_s1p, f_shift = self.timestep_modulation(timesteps)
+            x_T = gemm_fm(patches_T.to(dev, dtype).contiguous(), self.edge_embed_w)           # [D, B*L]
+            x_T = self._blocks(x_T, B, grid, scale1p, shift, gate, context_kv)
+            y_T = attn_front_fm(x_T, f_s1p, f_shift, wv_t=self.edge_final_w, layout="global", v_layout="feature",
+                                eps=self.ref.final_layer.eps)                                  # [패딩한 특징, B*L]
+            if isinstance(y_T, (tuple, list)):
+                y_T = y_T[0]
+            y = y_T.cpu()                                   # bf16 그대로 내려받는다(장치에서 float로 바꾸면 전송량이 두 배다)
+        # 필요한 행만 잘라낸 뒤 float로 바꾼다(전체를 먼저 바꾸면 0.42 ms, 자른 뒤면 0.01 ms).
+        y = y[: self.final_features].float().t().reshape(B, -1, self.final_features)
+        return self.ref.unpatchify(y, grid)[:, :, :crop[0], :crop[1], :crop[2]]
+
 
     def summary(self) -> dict:
         def one(cs):

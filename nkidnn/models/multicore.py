@@ -159,8 +159,11 @@ class MultiCoreDiT:
     def __call__(self, x, timesteps, context_kv):
         def one(i, a, b, kv):
             dev = self.devices[i]
-            out = self.runners[i](x[a:b].to(dev, self.dtype).contiguous(),
-                                  timesteps[a:b].to(dev, torch.float32).contiguous(), context_kv=kv)
+            r = self.runners[i]
+            if getattr(r, "kernel_edges", False):
+                return r.forward_cpu(x[a:b], timesteps[a:b], kv)       # 패치 자르기·풀기는 CPU, 나머지는 커널
+            out = r(x[a:b].to(dev, self.dtype).contiguous(),
+                    timesteps[a:b].to(dev, torch.float32).contiguous(), context_kv=kv)
             return out.float().cpu()
         bounds = self._bounds(x.shape[0])
         if len(bounds) != len(context_kv):
@@ -193,15 +196,20 @@ class MultiCoreDiT:
                 xd = x.to(dev, self.dtype).contiguous()
                 td = timesteps.to(dev, torch.float32).contiguous()
                 kv = r.prepare_context(context.to(dev, self.dtype).contiguous())
-                r(xd, td, context_kv=kv)                      # 첫 호출: 커널 적재
-                torch.neuron.synchronize(dev)
+                if getattr(r, "kernel_edges", False):
+                    def once():
+                        r.forward_cpu(x, timesteps, kv)
+                else:
+                    def once():
+                        r(xd, td, context_kv=kv)
+                        torch.neuron.synchronize(dev)
+                once()                                        # 첫 호출: 커널 적재
                 before = _mm_counters()
                 times = []
                 t_end = time.time() + seconds
                 while time.time() < t_end:
                     t0 = time.perf_counter()
-                    r(xd, td, context_kv=kv)
-                    torch.neuron.synchronize(dev)
+                    once()
                     times.append((time.perf_counter() - t0) * 1000)
                 after = _mm_counters()
                 return times, before, after, _chip_temps()
@@ -250,6 +258,22 @@ class MultiCoreDiT:
         self.prefer = sorted(range(len(keep)), key=lambda j: self.calibration[j]["sustained_ms"])
         self._warm.clear()
         return list(self.devices)
+
+    def prefetch_timesteps(self, values, batch):
+        """샘플링에 쓸 타임스텝 값들을 미리 계산해 둔다(kernel_edges 실행기). batch는 호출 한 번의 배치 크기.
+
+        타임스텝 임베딩과 변조 벡터는 타임스텝에만 의존한다. 스케줄을 미리 알면 샘플링 전에 한꺼번에 만들어
+        스텝마다의 계산을 없앤다. 값이 실제 호출과 조금이라도 다르면 그 호출에서 다시 계산할 뿐 결과는 같다.
+        """
+        def one(i, n):
+            r = self.runners[i]
+            for v in values:
+                r.timestep_modulation(torch.full((n,), float(v), dtype=torch.float32))
+            torch.neuron.synchronize(self.devices[i])
+        jobs = [(i, one, (i, b - a)) for i, a, b in self._bounds(batch)
+                if getattr(self.runners[i], "kernel_edges", False)]
+        if jobs:
+            self._dispatch(("timesteps", batch), jobs)
 
     def close(self):
         for pool in self.pools:
