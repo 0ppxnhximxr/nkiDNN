@@ -407,8 +407,10 @@ class KernelDiT(nn.Module):
         # 융합 크로스 커널은 프롬프트 K/V를 SBUF에 통째로 둔다. context가 길어 들어가지 않으면 이 호출은
         # 세 커널 경로로 돈다(커널이 assert로 멈추게 두지 않는다).
         n_ctx = context_kv[0][0].shape[1]
+        # fp32 잔차는 재적재·출력 칸이 커서 SBUF 계획이 다르다(판정은 커널의 계획 함수와 같아야 한다).
+        x_bytes = 4 if x_T.dtype == torch.float32 else 2
         fused = self.fused_cross and cross_half_fits(x_T.shape[0], self.num_heads * self.head_dim, self.head_dim,
-                                                     n_ctx, B, cores=self._lnc)
+                                                     n_ctx, B, cores=self._lnc, x_bytes=x_bytes)
         self.last_cross_path = "fused" if fused else "three-kernel"
 
         for i in range(self.num_blocks):
@@ -561,6 +563,11 @@ class KernelDiT(nn.Module):
                 x_T = x_T[0]
             x_T = self._blocks(x_T, B, grid, scale1p, shift, gate, context_kv,
                                tkey=tuple(float(t) for t in timesteps))
+            # 블록을 지난 잔차의 dtype이 고른 것과 같아야 한다(커널은 x_T의 dtype을 따르므로 어디선가 바뀌면 여기서 잡힌다)
+            want = torch.float32 if self.residual == "fp32" else dtype
+            if x_T.dtype != want:
+                raise RuntimeError(f"residual stream is {x_T.dtype}, expected {want}")
+            self.last_residual_dtype = x_T.dtype
             y_T = attn_front_fm(x_T, f_s1p, f_shift, wv_t=self.edge_final_w, layout="global", v_layout="feature",
                                 eps=self.ref.final_layer.eps)                                  # [패딩한 특징, B*L]
             if isinstance(y_T, (tuple, list)):
