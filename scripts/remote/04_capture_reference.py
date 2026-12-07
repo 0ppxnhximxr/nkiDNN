@@ -361,12 +361,13 @@ def run(args, precision):
     ref_dir = os.path.join(args.out_root, "reference")
     cap_dir = os.path.join(args.out_root, "capture")
     os.makedirs(ref_dir, exist_ok=True)
-    capture = precision == "fp32" and not args.no_capture
+    capture = precision == "fp32" and not args.no_capture and not args.fp8
     if capture:
         os.makedirs(cap_dir, exist_ok=True)
 
     settings = {
-        "device_dit": DEVICE, "precision_dit": precision, "width": args.width, "height": args.height, "seed": args.seed,
+        "device_dit": DEVICE, "precision_dit": precision, "fp8_sets": args.fp8, "fp8_format": args.fp8_format,
+        "width": args.width, "height": args.height, "seed": args.seed,
         "steps": args.steps, "cfg": args.cfg, "sampler": args.sampler, "scheduler": args.scheduler,
         "denoise": 1.0, "prompt": PROMPT, "negative": NEGATIVE, "unet": UNET_NAME,
         "clip": CLIP_NAME, "clip_type": "stable_diffusion", "vae": VAE_NAME,
@@ -401,10 +402,31 @@ def run(args, precision):
         cap = Capture(precision, args.capture_steps, args.block_step, args.blocks, capture)
         cap.attach(model.model.diffusion_model)
 
+        fp8_sim = None
+        if args.fp8:
+            # 고른 행렬곱의 입력을 FP8 격자로 반올림하는 모의(nkidnn/quant/fp8.py). 가중치가 장치에 올라간
+            # 뒤에 걸어야 하므로 DiT의 첫 호출 때 건다. VAE 복호 전에 푼다.
+            sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
+            from nkidnn.quant.fp8 import FP8Sim
+            fp8_sim = FP8Sim(model.model.diffusion_model)
+            fp8_state = {"applied": False}
+
+            def fp8_lazy(mod, a, kw):
+                if not fp8_state["applied"]:
+                    fp8_sim.apply(sets=args.fp8.split(","), w=args.fp8_format, a=args.fp8_format,
+                                  collect=bool(args.fp8_collect), **json.loads(args.fp8_opts))
+                    fp8_state["applied"] = True
+
+            model.model.diffusion_model.register_forward_pre_hook(fp8_lazy, with_kwargs=True)
+
         t0 = time.time()
         (samples,) = nodes.KSampler().sample(model, args.seed, args.steps, args.cfg, args.sampler, args.scheduler,
                                              positive, negative, latent, denoise=1.0)
         times["sample_s"] = time.time() - t0
+        if fp8_sim is not None:
+            if args.fp8_collect:
+                fp8_sim.save_importance(args.fp8_collect)
+            fp8_sim.restore()
 
         t0 = time.time()
         (images,) = nodes.VAEDecode().decode(vae, samples)
@@ -412,9 +434,10 @@ def run(args, precision):
     times["total_s"] = time.time() - t_all
 
     final = samples["samples"].detach().float().clone()
-    png = os.path.join(ref_dir, f"anima_{precision}.png")
+    label = precision + (f"_fp8-{args.fp8_name or args.fp8.replace(',', '+')}" if args.fp8 else "")
+    png = os.path.join(ref_dir, f"anima_{label}.png")
     save_png(images[0], png, settings)
-    torch.save({"samples": final, "settings": settings, "model": model_info}, os.path.join(ref_dir, f"anima_{precision}_latent.pt"))
+    torch.save({"samples": final, "settings": settings, "model": model_info}, os.path.join(ref_dir, f"anima_{label}_latent.pt"))
 
     n_calls = len(cap.calls)
     batches = sorted({c["batch"] for c in cap.calls})
@@ -429,7 +452,7 @@ def run(args, precision):
         "final_latent_stats": tensor_stats(final),
         "calls": cap.calls,
     }
-    with open(os.path.join(ref_dir, f"anima_{precision}_run.json"), "w") as f:
+    with open(os.path.join(ref_dir, f"anima_{label}_run.json"), "w") as f:
         json.dump(run_info, f, indent=1)
     log(f"saved {png}; times {json.dumps(run_info['times'])}; dit calls {n_calls} batches {batches}")
 
@@ -617,6 +640,14 @@ def main():
     p.add_argument("--prompt", default=None, help="다른 프롬프트로 기준을 만들 때. --out-root도 바꿔 기본 기준을 덮어쓰지 않게 한다")
     p.add_argument("--negative", default=None)
     p.add_argument("--threads", type=int, default=0, help="CPU 스레드 수 제한(0이면 기본값)")
+    p.add_argument("--fp8", default="",
+                   help="이 행렬곱 묶음의 입력을 FP8로 모의한다(쉼표 구분: ffn,sproj,cproj,spv,cpv,sqk,cqk). "
+                        "결과 파일 이름에 붙는다. 캡처는 하지 않는다")
+    p.add_argument("--fp8-format", choices=["e4m3", "e5m2"], default="e4m3")
+    p.add_argument("--fp8-opts", default="{}",
+                   help="FP8Sim.apply에 넘길 나머지 인자(JSON). 예: {\"center\": \"prev\", \"protect\": 0.0625}")
+    p.add_argument("--fp8-collect", default="", help="층별 특징 중요도를 이 파일에 저장한다(보호 특징을 미리 정하는 용도)")
+    p.add_argument("--fp8-name", default="", help="결과 파일 이름에 붙일 짧은 이름(비우면 묶음 목록)")
     p.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
                    help="DiT를 돌릴 장치. cuda면 GPU 기준이다(텍스트 인코더와 VAE는 CPU에 둔다)")
     args = p.parse_args()

@@ -28,6 +28,11 @@ def main():
     p.add_argument("--set", default="quality_set.json", help="프롬프트 묶음 파일(이 스크립트와 같은 폴더)")
     p.add_argument("--width", type=int, default=1024)
     p.add_argument("--height", type=int, default=1024)
+    p.add_argument("--fp8", default="",
+                   help="gpu: FP8 모의 구성. '이름=묶음,묶음;이름=...' (예: 'linear=ffn,sproj,cproj;ffn=ffn'). "
+                        "주면 FP32/BF16 기준은 다시 만들지 않고 이 구성들만 만든다")
+    p.add_argument("--fp8-opts", default="{}", help="gpu: FP8Sim.apply에 넘길 나머지 인자(JSON)")
+    p.add_argument("--fp8-collect", default="", help="gpu: 특징 중요도를 저장할 파일(04_capture_reference.py로 넘긴다)")
     args = p.parse_args()
 
     with open(os.path.join(HERE, args.set), encoding="utf-8") as f:
@@ -41,7 +46,18 @@ def main():
         root = os.path.join(OUT, f"q_{e['name']}{size}")
         common = ["--out-root", root, "--prompt", e["prompt"], "--negative", e["negative"], "--seed", str(e["seed"]),
                   "--width", str(args.width), "--height", str(args.height)]
-        if args.where == "gpu":
+        if args.where == "gpu" and args.fp8:
+            # FP8 모의: BF16 실행에서 고른 행렬곱의 입력만 FP8 격자로 반올림한다. 묶음 구성마다 한 번.
+            for spec in args.fp8.split(";"):
+                name, _, sets = spec.partition("=")
+                cmd = [sys.executable, os.path.join(HERE, "04_capture_reference.py"), "--device", "cuda",
+                       "--stage", "bf16", "--no-capture", "--fp8", sets, "--fp8-name", name,
+                       "--fp8-opts", args.fp8_opts] + common
+                if args.fp8_collect:
+                    cmd += ["--fp8-collect", args.fp8_collect]
+                print(f"== {e['name']} gpu bf16 + fp8 {name} ({sets})", flush=True)
+                subprocess.run(cmd, cwd=COMFY, check=True)
+        elif args.where == "gpu":
             for stage in ("fp32", "bf16"):
                 cmd = [sys.executable, os.path.join(HERE, "04_capture_reference.py"), "--device", "cuda",
                        "--stage", stage, "--no-capture"] + common
