@@ -21,8 +21,9 @@
                                         없음)이다. --skip-golden-only를 주면 그 줄을 명시적으로 빼고 판정한다.
 golden(회귀 비교, golden.py): --golden-save [이름]은 상태 ok인 문제의 출력 해시를 기록하고, --golden 이름은 같은 모드의
 기록과 바이트 대조한다. 다르면 GOLDEN_DIFF, 기록이 없으면 NOGOLDEN으로 게이트 실패. 저장은 기준을 조용히 바꾸지
-않는다: 이름을 정할 수 없으면(커밋 모름, 더러운 작업 트리) 거부, 다른 코드의 기록을 덮어쓰려 하면 실행 전에 거부
-(--golden-overwrite만 허용), 같은 코드인데 바이트가 다르면 쓰지 않고 GOLDEN_CONFLICT로 게이트 실패.
+않는다: 이름을 정할 수 없으면(커밋 모름, 더러운 작업 트리) 거부, 이름에 다른 코드의 기록이 있으면 실행 전에 거부
+(--golden-mixed만 허용), 기록된 문제를 바꾸려면 --golden-overwrite, 같은 코드인데 바이트가 다르면 쓰지 않고
+GOLDEN_CONFLICT로 게이트 실패. neff 모드의 낡은 NEFF(걸음 사이에 코드가 바뀜)는 UNJUDGED라 저장되지 않는다.
 실행 방식
 - sim: 문제마다 하위 프로세스(`python -m nkidnn.bench run ... --json --no-record`)를 -j개까지 함께 띄운다. 그 환경에는
   문제의 LNC를 NEURON_LOGICAL_NC_CONFIG로 두고, OMP/OPENBLAS/MKL 스레드가 정해져 있지 않으면 1로 둔다(병렬
@@ -250,6 +251,8 @@ def label(e, rec, base_rec=None, mode="sim", prepare=False, gold=None):
     oc = core.outcome(rec)
     if oc == "skip":
         return "SKIP"
+    if oc == "unjudged":                # 판정할 수 없는 기록(neff의 낡은 NEFF 등): 줄의 종류와 무관하게 게이트 실패
+        return "UNJUDGED"
     if e.kind == "todo":
         return "TODO_PASS" if oc == "pass" else "TODO"
     if e.kind == "record":
@@ -380,8 +383,8 @@ def _gate_stage(name, part, path, entries, probs, stage, out_path, opts, log):
         st = rec.get("status") or "crash"
         counts[st] = counts.get(st, 0) + 1
         log(f"[{i:3d}/{len(probs)}] {core.summary_line(rec)}" + ("  [todo]" if c in todo_only else ""))
-        if st not in ("ok", "assert", "skip") and c not in todo_only:     # todo 줄은 아직 없는 기능이라 오류도 된다
-            bad.append(rec)
+        if st == "stale" or (st not in ("ok", "assert", "skip") and c not in todo_only):
+            bad.append(rec)                 # todo 줄은 아직 없는 기능이라 오류도 되지만, 낡은 준비(stale)는 늘 실패
     code = EXIT_NOTHING if not probs else (EXIT_FAIL if bad else EXIT_PASS)
     log("")
     log(f"gate {name}{f' part {part}' if part else ''} stage {stage}: "
@@ -402,9 +405,10 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
     from nkidnn.bench import golden
     gsave, gref = opts.pop("golden_save", None), opts.pop("golden", None)
     goverwrite = opts.pop("golden_overwrite", False)
+    gmixed = opts.pop("golden_mixed", False)
     skip_go = opts.pop("skip_golden_only", False)
-    if goverwrite and not gsave:
-        raise ValueError("--golden-overwrite needs --golden-save")
+    if (goverwrite or gmixed) and not gsave:
+        raise ValueError("--golden-overwrite and --golden-mixed need --golden-save")
     if gsave is True:
         gsave = golden.default_label()              # 이름을 정할 수 없으면 ValueError(사용법 오류)
     elif gsave:
@@ -456,7 +460,7 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
     gold_have = None
     if gsave:                                           # 다른 코드의 기록을 덮어쓰려 하면 실행 전에 거부
         keys = {golden.key(e.problem, mode) for e in entries if e.kind != "wrong"}
-        gold_have = golden.check_save(gsave, keys, results.code_hashes(), out_path, goverwrite)
+        gold_have = golden.check_save(gsave, keys, results.code_hashes(), out_path, goverwrite, gmixed)
     log(f"gate {name}{f' part {part}' if part else ''} ({path}), mode {mode}, {len(entries)} entries, "
         f"{len(probs)} problems, "
         + ("in-process" if inproc else f"-j {jobs}")

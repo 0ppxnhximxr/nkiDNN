@@ -18,11 +18,12 @@ back:D=3072,L=12377,B=1,res=fp32,out=fp32
 back:D=3072,L=20480,B=1,res=fp32,out=fp32
 
 # ---- 셀프 어텐션(head 24, 마스크 없음). 긴 길이(20480)는 빠른 경로도 일반 경로도 SBUF 계획 assert가 난다(K2-T6이
-#      고친다. 빠른 경로는 2026-12-08 칩·시뮬레이터에서 attention2 ~237056 B > 212984로 확인)
+#      고친다). 빠른 경로는 그 assert만 받는다(expect_assert. 2026-12-08 칩·시뮬레이터에서 attention2 ~237056 B > 212984.
+#      todo는 PASS가 아닌 결과를 모두 받아 주므로 좁혔다. K2-T6이 고치면 이 표시를 뗀다)
 attn:G=24,Tq=4224,kernel=a2
 attn:G=24,Tq=8192,kernel=a2
 attn:G=24,Tq=12377,kernel=a2
-attn:G=24,Tq=20480,kernel=a2  todo K2-T6
+attn:G=24,Tq=20480,kernel=a2  expect_assert attention2 SBUF per partition
 attn:G=24,Tq=4224,path=general,kernel=a2
 attn:G=24,Tq=8192,path=general,kernel=a2
 attn:G=24,Tq=20480,path=general,kernel=a2  todo K2-T6

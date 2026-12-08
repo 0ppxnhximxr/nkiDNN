@@ -155,18 +155,22 @@ def _neff_stage(p, m, x, rec, opts, out_path):
             rec["verdict"] = None
             return None
     if stage in ("run", "all"):
-        rs = staged.run(p, call, out_path)
+        rs = staged.run(p, call, rec["code"], out_path)
         info["run"] = {k: rs.get(k) for k in ("status", "lock", "sec_load", "sec_exec", "sec_total", "msg")}
         if stage == "run" or rs.get("status") != "ok":
             rec.update({k: rs[k] for k in _COPY if k in rs})
             rec["verdict"] = None
             return None
-    ps, rs, outs = staged.load(p, out_path)
+    ps, rs, outs, stale = staged.load(p, call, rec["code"], out_path)
     info.update(prep_status=(ps or {}).get("status"), run_status=(rs or {}).get("status"),
-                neff_key=(ps or {}).get("neff_key"), lock=(rs or {}).get("lock"),
-                sec_compile=(ps or {}).get("sec_compile"), sec_exec=(rs or {}).get("sec_exec"))
+                neff_key=(ps or {}).get("neff_key"), neff_key_now=staged.neff_key(p, call, rec["code"]),
+                lock=(rs or {}).get("lock"), sec_compile=(ps or {}).get("sec_compile"),
+                sec_exec=(rs or {}).get("sec_exec"))
     if ps is None:
         rec.update(status="error", msg="not prepared (stage prep)", verdict=None)
+        return None
+    if stale:                                       # 낡은 NEFF·출력을 지금 코드의 이름으로 판정하지 않는다
+        rec.update(status="unjudged", msg=stale, verdict=None)
         return None
     if ps.get("status") != "ok":                    # 커널 assert 등: 준비 걸음의 상태를 그대로(expect_assert, todo 판정용)
         rec.update({k: ps[k] for k in _COPY if k in ps})
@@ -282,7 +286,7 @@ def out_elements(p):
 
 
 def outcome(rec):
-    """기록 -> 'pass' / 'fail' / 'assert' / 'error' / 'timeout' / 'crash'."""
+    """기록 -> 'pass' / 'fail' / 'assert' / 'error' / 'timeout' / 'crash' / 'skip' / 'unjudged' / 'stale'."""
     st = rec.get("status")
     if st == "ok":
         return "pass" if rec.get("verdict") == "PASS" else "fail"

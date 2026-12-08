@@ -19,6 +19,9 @@
                          (build/, 큰 어텐션은 수백 MB)은 NEFF를 옮긴 뒤 지운다.
     prob/<문제 해시>/    prep.json(상태, NEFF 키, assert 메시지), run.json(실행 시각, 잠금 상태, 시간), out_<i>.npy
 출력 이름은 컴파일된 커널의 output_specs 순서(커널이 돌려주는 순서)이고 nrtpy 결과에서 이름으로 찾는다.
+걸음 사이에 코드가 바뀌면(커널·드라이버 소스, 호출 서명, nki 버전) 낡은 NEFF와 출력을 새 코드의 이름으로 판정하지
+않는다: run과 judge는 지금 코드로 NEFF 키를 다시 계산해 prep.json의 키(judge는 run.json의 키도)와 대조하고, 다르면
+run은 실행하지 않고(상태 stale), judge는 판정하지 않는다(상태 unjudged, 게이트 실패, golden에 저장되지 않는다).
 mode neff의 출력 비트는 chip(TorchNeuron eager) 모드와 다를 수 있다(컴파일 경로가 다르다). golden 키도 모드별이다.
 
 2026-12-08 칩(논리 코어 0, 호스트 부하 20~40)에서 moss 묶음 25문제: prep 2020초(잠금 없이, 큰 어텐션 컴파일은 하나에
@@ -147,12 +150,27 @@ def prep(p, call, code, out_path=None, force=False):
     return st
 
 
-def run(p, call, out_path=None):
-    """칩 실행(잠금 안) -> run.json 내용. 준비가 안 됐거나 실패한 문제는 돌리지 않는다."""
+def stale_reason(p, call, code, ps, rs=None):
+    """지금 코드의 NEFF 키가 prep.json(과 run.json)의 키와 다르면 그 이유, 같으면 None."""
+    now = neff_key(p, call, code)
+    if ps.get("neff_key") != now:
+        return (f"stale: the code changed after the prep stage (NEFF key {ps.get('neff_key')} at prep, {now} now: "
+                f"kernels {ps.get('code', {}).get('kernels')} -> {code.get('kernels')}, drivers "
+                f"{ps.get('code', {}).get('drivers')} -> {code.get('drivers')}); run the prep stage again")
+    if rs is not None and rs.get("neff_key") != now:
+        return f"stale: the run stage used NEFF key {rs.get('neff_key')}, the code now gives {now}; run again"
+    return None
+
+
+def run(p, call, code, out_path=None):
+    """칩 실행(잠금 안) -> run.json 내용. 준비가 안 됐거나 실패했거나 낡은(코드가 바뀐) 문제는 돌리지 않는다."""
     pd = _prob_dir(p, out_path)
     ps = _read(pd / "prep.json")
     if ps is None:
         return {"status": "error", "msg": "not prepared (run the prep stage first)"}
+    why = stale_reason(p, call, code, ps)
+    if why:
+        return {"status": "stale", "msg": why}
     if ps.get("status") != "ok":
         return {"status": "skip", "msg": f"prep status {ps.get('status')}"}
     meta = _read(root(out_path) / "neff" / ps["neff_key"] / "meta.json")
@@ -188,15 +206,21 @@ def run(p, call, out_path=None):
     return rs
 
 
-def load(p, out_path=None):
-    """judge 걸음: -> (prep 상태, run 상태, 출력 목록 또는 None)."""
+def load(p, call, code, out_path=None):
+    """judge 걸음: -> (prep 상태, run 상태, 출력 목록 또는 None, 낡음의 이유 또는 None).
+    지금 코드의 키가 prep·run의 키와 다르면 출력을 읽지 않는다(stale_reason)."""
     pd = _prob_dir(p, out_path)
     ps, rs = _read(pd / "prep.json"), _read(pd / "run.json")
-    if ps is None or ps.get("status") != "ok" or rs is None or rs.get("status") != "ok":
-        return ps, rs, None
+    if ps is None:
+        return ps, rs, None, None
+    why = stale_reason(p, call, code, ps, rs if (rs is not None and ps.get("status") == "ok") else None)
+    if why:
+        return ps, rs, None, why
+    if ps.get("status") != "ok" or rs is None or rs.get("status") != "ok":
+        return ps, rs, None, None
     meta = _read(root(out_path) / "neff" / ps["neff_key"] / "meta.json")
     outs = []
     for i, (dt, sh) in enumerate(zip(meta["out_dtypes"], meta["out_shapes"])):
         a = np.load(pd / f"out_{i}.npy")
         outs.append(np.ascontiguousarray(a).view(perf._dtype(dt)).reshape(sh))
-    return ps, rs, outs
+    return ps, rs, outs, None

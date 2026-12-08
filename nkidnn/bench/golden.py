@@ -12,10 +12,12 @@
 - 이름: 이름을 주지 않으면 커밋 앞 12자리다. 커밋을 모르거나(git도 NKIDNN_COMMIT도 없음) 작업 트리가 더럽거나
   더러운지 알 수 없으면(git으로 확인하지 못함) 기본 이름을 만들지 않고 거부한다(이름을 직접 준다). NKIDNN_COMMIT은
   사용자가 밝힌 값이므로 받는다. 이름은 영문자, 숫자, `._+-`만(폴더 밖으로 나가지 않게).
-- 덮어쓰기: 이미 기록된 (모드, 문제)는 다시 쓰지 않는다. 출력에 영향을 주는 코드(OUTPUT_CODE: 커널, 드라이버)의
-  해시가 기록과 다르면 실행 전에 거부하고(check_save), 같은 코드인데 출력 바이트가 다르면 쓰지 않고 그 줄을
-  GOLDEN_CONFLICT로 게이트 실패시킨다(비결정성). 같은 바이트면 그대로 둔다. --golden-overwrite가 있을 때만 새 줄을
-  쓰고(overwrite 표시), 읽을 때는 마지막 줄이 쓰인다.
+- 한 이름에는 한 코드 판의 기록만 둔다: 이름에 출력 코드(OUTPUT_CODE: 커널, 드라이버)의 해시가 지금과 다른 기록이
+  하나라도 있으면 실행 전에 저장을 거부한다(check_save. 새 문제를 더하는 것도). --golden-mixed가 있을 때만 섞는다.
+- 덮어쓰기: 이미 기록된 (모드, 문제)는 다시 쓰지 않는다. 코드 해시가 기록과 다르면 실행 전에 거부하고, 같은 코드인데
+  출력 바이트가 다르면 쓰지 않고 그 줄을 GOLDEN_CONFLICT로 게이트 실패시킨다(비결정성). 같은 바이트면 그대로 둔다.
+  --golden-overwrite가 있을 때만 새 줄을 쓰고(overwrite 표시), 읽을 때는 마지막 줄이 쓰인다(다른 코드의 기록을
+  바꾸려면 --golden-mixed도 있어야 한다).
 - 읽기: 같은 키에 바이트가 다른 줄이 overwrite 표시 없이 둘 이상이면(옛 형식이나 손으로 고친 파일) 어느 쪽이 기준인지
   모르므로 거부한다.
 """
@@ -94,13 +96,18 @@ def load(label, out_path=None):
     return out
 
 
-def check_save(label, keys, code, out_path=None, overwrite=False):
-    """저장 전에: 저장할 키 중 이미 기록된 것의 출력 코드 해시가 지금과 다르면 ValueError(overwrite면 통과).
-    -> 이미 있는 기록 {key: 줄}(없으면 {})."""
+def check_save(label, keys, code, out_path=None, overwrite=False, mixed=False):
+    """저장 전에: 이름에 다른 출력 코드의 기록이 있으면 ValueError(mixed면 통과). 저장할 키 중 이미 기록된 것의 출력
+    코드 해시가 지금과 다르면 ValueError(overwrite면 통과). -> 이미 있는 기록 {key: 줄}(없으면 {})."""
     have = _read(label, out_path) or {}
+    now = _code(code)
+    other = sorted(k for k, g in have.items() if _code(g.get("code")) != now)
+    if other and not mixed:
+        raise ValueError(f"golden {label!r} holds {len(other)} record(s) from other code (e.g. {other[0]}: "
+                         f"{_code(have[other[0]].get('code'))}, now {now}). One name keeps one code version: use a "
+                         f"new name, or --golden-mixed to mix versions")
     if overwrite:
         return have
-    now = _code(code)
     stale = sorted(k for k in keys if k in have and _code(have[k].get("code")) != now)
     if stale:
         old = _code(have[stale[0]].get("code"))

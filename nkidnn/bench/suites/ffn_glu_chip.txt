@@ -2,33 +2,34 @@
 # 원본: scripts/remote/ffn_glu_check.py의 SUITES["chip"](K3 소유, 그대로 둔다). 원본의 pass 줄은 보통 줄, fail 줄은
 # 틀린 변형 줄(게이트가 base를 자동으로 더 돌리고 base가 PASS여야 한다), record 줄은 `record` 표시(판정과 무관하게
 # 기록만)로 옮겼다. 문제 문자열은 원본과 같다.
+# 원본과 수치를 대조하는 줄은 inp=bal을 적었다(이 드라이버의 inp 기본값이 res=fp32면 big으로 바뀌어서. 문제는 원본과 같다).
 # 칩에서는 걸음을 나눠 부른다: NKIDNN_SRC=... bash ~/nkidnn/bench/remote/bench_staged.sh ffn_glu_chip 0
 
-ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0
-ffn_glu:D=3072,H=8192,L=8192,act=situ,ga=6.0,ua=15.0
-ffn_glu:D=3072,H=8192,L=12377,act=situ,ga=6.0,ua=15.0
-ffn_glu:D=3072,H=8192,L=20480,act=situ,ga=6.0,ua=15.0
-ffn_glu:D=3072,H=8192,L=4224,act=situ,bg=3.0,ga=6.0,ua=15.0
-ffn_glu:D=4096,H=12288,L=128,act=swiglu,mod=0,res=fp32
-ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32
-ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=fp32
+ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,inp=bal
+ffn_glu:D=3072,H=8192,L=8192,act=situ,ga=6.0,ua=15.0,inp=bal
+ffn_glu:D=3072,H=8192,L=12377,act=situ,ga=6.0,ua=15.0,inp=bal
+ffn_glu:D=3072,H=8192,L=20480,act=situ,ga=6.0,ua=15.0,inp=bal
+ffn_glu:D=3072,H=8192,L=4224,act=situ,bg=3.0,ga=6.0,ua=15.0,inp=bal
+ffn_glu:D=4096,H=12288,L=128,act=swiglu,mod=0,res=fp32,inp=bal
+ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=bal
+ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=fp32,inp=bal
 ffn_glu:D=4096,H=12288,L=128,act=swiglu,mod=0,res=bf16,out=bf16
 ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=bf16,out=bf16
 ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=bf16,out=bf16
-ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,wrong=swap
-ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,wrong=beta
-ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,wrong=gate
-ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=swap
-ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=gate
-ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=s1p16  record 판정과 무관하게 기록만(원본의 record)
+ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,inp=bal,wrong=swap
+ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,inp=bal,wrong=beta
+ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,inp=bal,wrong=gate
+ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=bal,wrong=swap
+ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=bal,wrong=gate
+ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=bal,wrong=s1p16  record 판정과 무관하게 기록만(원본의 record)
 ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=bf16,out=bf16,wrong=s1p16  record 판정과 무관하게 기록만(원본의 record)
-ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,wrong=nobarrier
-ffn_glu:D=3072,H=8192,L=600,act=situ,bias=1,ga=6.0,ua=15.0
-ffn_glu:D=3072,H=8192,L=4224,act=situ,norm=layer,ga=6.0,ua=15.0
+ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=bal,wrong=nobarrier
+ffn_glu:D=3072,H=8192,L=600,act=situ,bias=1,ga=6.0,ua=15.0,inp=bal
+ffn_glu:D=3072,H=8192,L=4224,act=situ,norm=layer,ga=6.0,ua=15.0,inp=bal
 # MOSS 텍스트 블록 꼴(리뷰 B1): 토큰 나누기(리뷰어의 문제), 은닉 나누기 fp32·bf16 잔차
-ffn_glu:D=3072,H=8192,L=2000,act=situ,mod=0,bias=1,res=fp32,seed=25
-ffn_glu:D=3072,H=8192,L=2000,act=situ,mod=0,bias=1,res=fp32,seed=25,wrong=bdroll
-ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0
+ffn_glu:D=3072,H=8192,L=2000,act=situ,mod=0,bias=1,res=fp32,seed=25,inp=bal
+ffn_glu:D=3072,H=8192,L=2000,act=situ,mod=0,bias=1,res=fp32,seed=25,inp=bal,wrong=bdroll
+ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,inp=bal
 ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,res=bf16,out=bf16,ga=6.0,ua=15.0
 # fp32 잔차 보존(리뷰 R1): 잔차가 갱신항보다 훨씬 큰 입력
 ffn_glu:D=3072,H=8192,L=4224,act=situ,inp=big,seed=26
@@ -38,7 +39,10 @@ ffn_glu:D=4096,H=12288,L=4096,act=swiglu,mod=0,res=fp32,inp=big,wrong=x16
 ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=big
 ffn_glu:D=4096,H=12288,L=512,act=swiglu,mod=0,res=fp32,inp=big,wrong=x16
 # 빠졌던 경로(리뷰 R3): 일반 SiTU + bias, gate 없음 + b_d, shift 없음 + 배치 2, 은닉 나누기 + 배치 2
-ffn_glu:D=3072,H=8192,L=4224,act=situ,bg=3.0,bias=1,ga=6.0,ua=15.0
-ffn_glu:D=4096,H=12288,L=600,act=swiglu,mod=0,bias=1
-ffn_glu:D=4096,H=12288,L=600,B=2,act=swiglu,mod=0
-ffn_glu:D=3072,H=8192,L=200,B=2,act=situ,ga=6.0,ua=15.0
+ffn_glu:D=3072,H=8192,L=4224,act=situ,bg=3.0,bias=1,ga=6.0,ua=15.0,inp=bal
+ffn_glu:D=4096,H=12288,L=600,act=swiglu,mod=0,bias=1,inp=bal
+ffn_glu:D=4096,H=12288,L=600,B=2,act=swiglu,mod=0,inp=bal
+ffn_glu:D=3072,H=8192,L=200,B=2,act=situ,ga=6.0,ua=15.0,inp=bal
+# ---- 원본 이후에 더한 줄(V 델타 리뷰. 시뮬레이터 크기에서 확인했고 칩에서는 아직 돌리지 않았다)
+ffn_glu:D=3072,H=8192,L=4224,act=situ,ga=6.0,ua=15.0,inp=shift,wrong=x16
+ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,inp=shift,wrong=x16

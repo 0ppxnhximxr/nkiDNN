@@ -6,7 +6,7 @@
     gate <묶음 이름|파일> [--mode sim|chip|perf|neff] [--stage ...] [-j N] [--timeout 초] [--out 파일] [--filter 문자열]
         [--part K/N]
         [--torch-check auto|none|first|all] [--prepare] [--force] [--warmup N] [--iters N] [--rounds N] [--profile]
-        [--golden-save [이름]] [--golden 이름] [--golden-overwrite] [--skip-golden-only]
+        [--golden-save [이름]] [--golden 이름] [--golden-overwrite] [--golden-mixed] [--skip-golden-only]
     list <묶음 이름|파일> [--part K/N]   묶음의 문제(정규형)와 기대를 출력한다(실행하지 않는다)
     show "<문제>"                  정규형, 해시, 이 문제에 걸 수 있는 틀린 변형
     denom ["<문제>" ...] [--suite 묶음] [--out 파일]
@@ -108,7 +108,7 @@ def _opts(a, **extra):
             o[k] = getattr(a, k)
     if getattr(a, "stage", None):
         o["stage"] = a.stage
-    for k in ("golden_overwrite", "skip_golden_only"):
+    for k in ("golden_overwrite", "golden_mixed", "skip_golden_only"):
         if getattr(a, k, False):
             o[k] = True
     o.update(extra)
@@ -286,6 +286,8 @@ def main(argv=None):
     g.add_argument("--golden", default=None, metavar="NAME", help="golden/<NAME>과 출력 바이트를 대조")
     g.add_argument("--golden-overwrite", action="store_true",
                    help="--golden-save가 이미 기록된 문제(다른 코드, 다른 바이트)를 새 값으로 바꾸게 한다(명시적으로만)")
+    g.add_argument("--golden-mixed", action="store_true",
+                   help="--golden-save가 다른 코드 판의 기록이 있는 이름에 쓰게 한다(명시적으로만. 기본은 거부)")
     g.add_argument("--skip-golden-only", action="store_true",
                    help="--golden 없이 돌 때 golden_only 줄을 명시적으로 뺀다(없으면 그 줄 때문에 종료 코드 3)")
     g.add_argument("--torch-check", default="auto", choices=["auto", "none", "first", "all"],

@@ -3,14 +3,18 @@
 K3-T2/T3의 scripts/remote/ffn_glu_driver.py(K3 소유, 그대로 둔다)를 옮겼다. 문제 키, 기준, 모사, 틀린 변형, 판정
 항목은 원본과 같다(같은 문제에서 같은 비율이 나온다. 묶음 ffn_glu_sim, ffn_glu_text_sim, ffn_glu_chip,
 ffn_glu_text_chip이 원본 검사 스크립트 scripts/remote/ffn_glu_check.py의 sim, text_sim, chip, text_chip 묶음이다).
-바꾼 것: torch_bf16(분모 대조 인터페이스)을 ref_torch_bf16의 별칭으로 더했다.
-이 드라이버의 inp 기본값은 원본대로 res와 무관하게 bal이다(다른 잔차형 드라이버는 res=fp32면 big. fp32 잔차 보존은
-묶음이 inp=big 줄로 따로 본다).
+원본과 다른 점:
+- torch_bf16(분모 대조 인터페이스)을 ref_torch_bf16의 별칭으로 더했다.
+- 판정 항목은 다른 잔차형 드라이버(_common.residual_items)와 같다: 출력 개수, shape, dtype(out 키)을 보고, res=fp32면
+  갱신항(out - x)의 비율과 타일도 판정에 넣는다(upd_binding).
+- inp 기본값은 다른 잔차형 드라이버와 같이 res=fp32면 big이다(_common.inp_key). 원본과 수치를 대조하던 묶음 줄은
+  inp=bal을 적어 원본과 같은 문제로 둔다. shift(big + 토큰별 공통 이동 8192)도 받는다.
+- 틀린 변형 outdtype16(fp32 출력을 같은 값의 bf16 dtype으로 돌려줌, out=fp32), extraout(출력을 하나 더 돌려줌).
 
     out = x + gate * (W_d act2(W_u h + b_u, W_g h + b_g) + b_d),   h = Norm(x) * s1p + shift
 
 기술자: `ffn_glu:D=,H=,L=,B=,act=swiglu|situ,bg=,bu=,norm=rms|layer,mod=1|0,bias=0|1,res=bf16|fp32,out=bf16|fp32,
-         inp=bal|big,ga=,ua=`
+         inp=bal|big|tiny|shift,ga=,ua=`(inp 기본: res=fp32면 big, 아니면 bal)
 꼴(act x mod)마다 정규화 가중치의 뜻과 모사 순서가 다르다(기준 구현을 따른다).
 - act=situ, mod=1: MOSS DiT 결합 블록(pipeline_moss_image._Block). 정규화 가중치 w(1 중심, bf16), scale, shift,
   gate가 bf16 값이고 커널에는 호스트가 접은 s1p = w * (1 + scale)(fp32)를 넘긴다.
@@ -20,7 +24,8 @@ ffn_glu_text_chip이 원본 검사 스크립트 scripts/remote/ffn_glu_check.py�
 - act=swiglu, mod=1: 변조가 있는 SwiGLU 블록(일반 꼴). s1p = w * (1 + scale).
 - ga, ua: g, u 가지 가중치의 표준편차 배수(기본 1/sqrt(D) x 1). SiTU의 포화 구간(tanh(g/4), tanh(u/25))을 시험하려면
   키운다(묶음은 ga=6, ua=15). 작으면 beta를 틀려도 출력이 거의 안 바뀐다.
-- inp=big: 잔차가 갱신항보다 훨씬 크다(표준편차 200). fp32 잔차가 보존되는지는 이 입력에서만 보인다.
+- inp=big: 잔차가 갱신항보다 훨씬 크다(표준편차 200). fp32 잔차가 보존되는지는 이 입력에서만 보인다. SiTU 실사용
+  꼴(ga=6, ua=15)은 갱신항이 커서 big으로도 모자라고 shift(공통 이동 8192)에서 x16이 걸린다.
 - pad: 샘플마다 끝 토큰 pad개의 잔차를 0으로 둔다(텍스트 버킷 채움. 기준 구현처럼 채운 토큰의 입력이 0이다).
 
 기준(fp64): 위 식 그대로(s1p는 정확한 값).
@@ -43,9 +48,10 @@ import sys
 
 import numpy as np
 
-from nkidnn.bench.drivers._common import (Call, Wrong, kernel_residual, kw_opts, positive, residual, standard_run,
+from nkidnn.bench.drivers._common import (Call, Wrong, inp_key, kernel_residual, kw_opts, positive, residual,
+                                          standard_run,
                                           to_fm, weight)
-from nkidnn.bench.judge import Item
+from nkidnn.bench.judge import Item, outputs_items
 from nkidnn.bench.problem import Key
 from nkidnn.bench.refs import bf, bf_vals, layer_norm, linear_emul, r16, r32, silu
 
@@ -59,7 +65,7 @@ KEYS = (
     Key("bias", int, 0, (0, 1)),
     Key("res", str, "fp32", ("bf16", "fp32")),
     Key("out", str, "fp32", ("bf16", "fp32")),
-    Key("inp", str, "bal", ("bal", "big")),
+    inp_key(),
     Key("ga", float, 1.0), Key("ua", float, 1.0),
     Key("pad", int, 0, doc="샘플마다 끝 토큰 pad개를 0으로(버킷 채움)"),
 )
@@ -76,7 +82,9 @@ WRONGS = {"gate": Wrong(1.25, float, "gate 벡터 x 인자"),
           "s1p16": Wrong(1, int, "s1p를 bf16로 반올림해 넘김(오차 증가 기록용)"),
           "nobarrier": Wrong(1, int, "split=hidden의 코어 장벽을 뺌(칩에서 틀려야 한다)"),
           "bdroll": Wrong(1, int, "b_d를 출력 타일 하나만큼 밀어 넘김(bias=1)"),
-          "x16": Wrong(1, int, "fp32 잔차를 bf16로 반올림한 값으로 넘김(res=fp32)")}
+          "x16": Wrong(1, int, "fp32 잔차를 bf16로 반올림한 값으로 넘김(res=fp32)"),
+          "outdtype16": Wrong(1, int, "fp32 출력을 같은 값의 bf16 dtype 배열로 돌려줌(out=fp32. dtype 판정의 음성 대조)"),
+          "extraout": Wrong(1, int, "출력을 하나 더 돌려줌(출력 개수 판정의 음성 대조)")}
 
 
 def validate(p):
@@ -292,7 +300,17 @@ def wrongs(p):
     def x16(call, x, _):
         call.args["x_T"] = r16(call.args["x_T"]).astype(np.float32)
         return call
-    out = {"gate": gate, "swap": swap, "s1p16": s1p16, "nobarrier": nobarrier}
+
+    def outdtype16(call, x, _):
+        call.post = lambda outs: [bf(o) if np.asarray(o).dtype == np.float32 else o for o in outs]
+        return call
+
+    def extraout(call, x, _):
+        call.post = lambda outs: list(outs) + [np.array(outs[0], copy=True)]
+        return call
+    out = {"gate": gate, "swap": swap, "s1p16": s1p16, "nobarrier": nobarrier, "extraout": extraout}
+    if p.out == "fp32":
+        out["outdtype16"] = outdtype16
     if p.act == "situ":
         out["beta"] = beta
     if p.bias:
@@ -307,11 +325,16 @@ def run(p, x, mode, art_dir=None):
 
 
 def items(p, x, outs, ref, emu):
-    o = outs[0]
-    upd = None
-    if np.asarray(o).dtype == np.float32:
-        upd = (to_fm(x["x"]), ref["upd"], emu["upd"])
-    return [Item("out", o, ref["out"], emu["out"], axis=1, upd=upd)]
+    """출력 하나 'out'. 개수·shape·dtype을 보고(outputs_items, expect_dtype), fp32 출력이면 갱신항을 기록하며
+    res=fp32면 갱신항을 판정에 넣는다(_common.residual_items와 같은 규칙)."""
+    want = "float32" if p.out == "fp32" else "bfloat16"
+
+    def make(n, o):
+        upd = None
+        if o is not None and np.asarray(o).dtype == np.float32:
+            upd = (to_fm(x["x"]), ref["upd"], emu["upd"])
+        return Item(n, o, ref[n], emu[n], axis=1, upd=upd, upd_binding=(p.res == "fp32"), expect_dtype=want)
+    return outputs_items(["out"], outs, make)
 
 
 def gflop(p):
