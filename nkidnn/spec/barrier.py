@@ -20,10 +20,18 @@ neuronx-cc의 코어 장벽 검사기(kernel.enable_core_barrier_checker)를 켜
               추적 소스 해시: nkidnn/kernels/*.py, 커널을 정의한 파일, 이 파일(barrier.py. 추적 중에 _zeros 등이 돈다),
               그리고 그 파일들이 (함수 안에서라도) import하는 nkidnn 모듈(blockspec.py, callcheck.py, 패키지 __init__)의
               내용. 추적이 읽는 코드가 하나라도 바뀌면 별칭이 맞지 않는다(추적으로 IR 기록을 찾으므로 안전한 쪽이다).
-              파일 내용은 디스크를 그때 읽지 않고, 패키지를 처음 import할 때 찍은 값(nkidnn.SOURCE_SNAPSHOT. 그 밖의
-              파일은 처음 쓸 때 읽은 값)을 쓴다. 별칭을 읽고 쓰기 직전에 디스크를 다시 재서 다르면 SourceChangedError를
-              낸다(바뀐 파일 이름과 함께). 프로세스가 import한 뒤 디스크의 커널 소스가 바뀌면(공유 소스 트리를 갱신하는 등)
-              별칭이 "디스크의 소스"를 "메모리의 프로그램"의 통과에 잘못 잇기 때문이다. 그 프로세스는 다시 띄운다.
+              파일 내용은 디스크를 그때 읽지 않고, 패키지를 처음 import할 때 찍은 값(nkidnn.SOURCE_SNAPSHOT: nkidnn 안
+              모든 .py의 sha256·mtime·크기)을 쓴다. 범위에 들어온 nkidnn 파일이 스냅숏에 없으면(import 뒤에 생긴 파일)
+              오류다. nkidnn 밖의 파일(스크립트에서 정의한 커널)만 처음 쓸 때 읽은 값을 쓴다.
+              별칭을 읽고 쓰기 직전에 다시 대조하고, 다르면 SourceChangedError(파일 이름과 함께)를 낸다: (가) 디스크의
+              sha256이 스냅숏과 다르다, (나) 로드된 모듈의 pyc 머리에 적힌 소스 mtime·크기가 스냅숏과 다르고 그 pyc가
+              스냅숏 뒤에 쓰였다(패키지 import와 그 모듈 import 사이에 디스크가 바뀌었다). 프로세스가 import한 뒤 디스크의
+              커널 소스가 바뀌면(공유 소스 트리를 갱신하는 등) 별칭이 "디스크의 소스"를 "메모리의 프로그램"의 통과에 잘못
+              잇기 때문이다. 그 프로세스는 다시 띄운다.
+              남는 한계: 패키지 import와 모듈 import 사이에 바뀌었다가 같은 초 안에 같은 크기로 돌아온 경우, pyc를 쓰지
+              못하는 환경(PYTHONDONTWRITEBYTECODE, 쓸 수 없는 __pycache__, 해시 기반 pyc)에서 그 사이에 바뀌었다가 돌아온
+              경우(A-B-A)는 잡지 못한다. 그래서 규칙: 프로세스가 뜨는 동안 소스 트리를 갱신하지 않는다. 공유 소스를 갱신할
+              때는 그 트리를 쓰는 프로세스가 없는지 먼저 본다.
 
 ensure_barrier_checked의 순서: 별칭이 있고 그 IR 키의 기록이 있으면 추적 없이 통과. 아니면 추적만 해서 IR 키를 구하고,
 그 기록이 있으면 별칭을 쓰고 통과(커널 파일에 주석만 더한 경우 등). 없으면 그 추적 결과를 그대로 컴파일해 검사하고,
@@ -350,20 +358,69 @@ def _file_sha(path):
         return None
 
 
-def _src_hash(path):
-    """이 프로세스가 실행한 소스의 sha256: 패키지 import 때의 스냅숏(nkidnn.SOURCE_SNAPSHOT), 없으면 처음 읽은 값."""
+def _snapshot():
+    """(nkidnn.SOURCE_SNAPSHOT {경로: (sha256, int(mtime), 크기)}, nkidnn.SNAPSHOT_TIME)."""
     import nkidnn
-    snap = getattr(nkidnn, "SOURCE_SNAPSHOT", None) or {}
+    return getattr(nkidnn, "SOURCE_SNAPSHOT", None) or {}, getattr(nkidnn, "SNAPSHOT_TIME", None)
+
+
+def _rel(path):
+    return os.path.relpath(path, os.path.dirname(_PKG_DIR)).replace(os.sep, "/")
+
+
+def _src_hash(path):
+    """이 프로세스가 실행한 소스의 sha256: nkidnn 안의 파일은 패키지 import 때의 스냅숏(없으면 SourceChangedError),
+    nkidnn 밖의 파일은 처음 읽은 값."""
+    snap, _ = _snapshot()
     if path in snap:
-        return snap[path]
+        return snap[path][0]
+    if os.path.abspath(path).startswith(_PKG_DIR + os.sep):
+        raise SourceChangedError(
+            f"{_rel(path)} is among the barrier-check trace sources but not in the import-time snapshot "
+            "(nkidnn.SOURCE_SNAPSHOT): it appeared on disk after this process imported nkidnn. Restart the process.")
     if path not in _FIRST_SEEN:
         _FIRST_SEEN[path] = _file_sha(path)
     return _FIRST_SEEN[path]
 
 
+def _pyc_source_stat(module):
+    """로드된 모듈의 pyc 머리에 적힌 소스 (mtime, 크기)와 pyc 파일의 mtime. 시간 기반 pyc가 아니거나 없으면 None."""
+    cached = getattr(module, "__cached__", None)
+    if not cached:
+        return None
+    try:
+        with open(cached, "rb") as f:
+            head = f.read(16)
+        pyc_mtime = os.stat(cached).st_mtime
+    except OSError:
+        return None
+    if len(head) < 16 or int.from_bytes(head[4:8], "little") != 0:      # 해시 기반 pyc는 mtime이 없다
+        return None
+    return (int.from_bytes(head[8:12], "little"), int.from_bytes(head[12:16], "little")), pyc_mtime
+
+
+def _loaded_differs(path):
+    """path의 모듈이 로드돼 있고, 그 pyc가 스냅숏 뒤에 쓰였는데 머리의 소스 mtime·크기가 스냅숏과 다르면 True(패키지
+    import와 그 모듈 import 사이에 디스크가 바뀌었다). 알 수 없으면 False."""
+    snap, t0 = _snapshot()
+    ent = snap.get(path)
+    name = _module_name(path)
+    mod = sys.modules.get(name) if name else None
+    if ent is None or t0 is None or mod is None:
+        return False
+    if os.path.abspath(getattr(mod, "__file__", None) or "") != path:
+        return False
+    ps = _pyc_source_stat(mod)
+    if ps is None:
+        return False
+    (mt, sz), pyc_mtime = ps
+    return (mt, sz) != (ent[1] & 0xFFFFFFFF, ent[2] & 0xFFFFFFFF) and pyc_mtime >= t0 - 1.0
+
+
 def check_sources_unchanged(kernel=None):
-    """추적 소스(trace_sources_hash의 파일들)의 디스크 내용이 이 프로세스가 실행한 것(_src_hash)과 같은지 본다.
-    다르면 SourceChangedError(바뀐 파일 이름). 별칭을 읽고 쓰기 직전에 부른다."""
+    """추적 소스(trace_sources_hash의 파일들)가 이 프로세스가 실행한 것과 같은지 본다: 디스크의 sha256이 스냅숏과
+    같고, 로드된 모듈이 스냅숏과 다른 판에서 컴파일되지 않았는가(_loaded_differs). 다르면 SourceChangedError(파일
+    이름). 별칭을 읽고 쓰기 직전에 부른다."""
     _, rel, files = _trace_sources(kernel)
     changed = [r for r, p in zip(rel, files) if _file_sha(p) != _src_hash(p)]
     if changed:
@@ -371,6 +428,12 @@ def check_sources_unchanged(kernel=None):
             "nkidnn sources changed on disk after this process imported them: " + ", ".join(changed)
             + ". The barrier-check alias would tie the new sources to the program loaded in memory; "
             "restart the process (or restore the files).")
+    loaded = [r for r, p in zip(rel, files) if _loaded_differs(p)]
+    if loaded:
+        raise SourceChangedError(
+            "nkidnn modules were loaded from a different version than the import-time snapshot (the file changed "
+            "between `import nkidnn` and the module import; its .pyc header disagrees with the snapshot): "
+            + ", ".join(loaded) + ". Restart the process without updating the source tree while it starts.")
 
 
 def _defining_file(kernel):
