@@ -1,0 +1,173 @@
+{
+ "images": {
+  "p012_1024x1024_s1000|shared|fp32|b128": {
+   "ratio": 0.17334251944005225,
+   "sha256": "4077439af478fbad206c2da9e6ce67582adb2d1d45c77c7765740ad26dfcfa71",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p012_1024x1024_s2000|shared|fp32|b128": {
+   "ratio": 0.18547322119400686,
+   "sha256": "878c378dbe2f7f1f7d1184f2563e252cb691668277163b97ce4542d5e1761a6b",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p023_1024x1024_s1001|shared|fp32|b128": {
+   "ratio": 0.11015737308405557,
+   "sha256": "5f3e17901fbcdcbb5a004683862f2aeece4bb4c842e147f4fb4c4aea50a122a6",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p023_1024x1024_s2001|shared|fp32|b128": {
+   "ratio": 0.22272918502388625,
+   "sha256": "1bb8296d2bdc280732d24c838b1ddcf0d9a3dd9901f56a609d2794d7aa4af310",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p034_1024x1024_s1002|shared|fp32|b128": {
+   "ratio": 0.5180134087775621,
+   "sha256": "af5bfd52e80679c3bef8d25a33227f6b27bf4e83a7c59dd2dd145b74fab6de6a",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p034_1024x1024_s2002|shared|fp32|b128": {
+   "ratio": 0.45055307718409554,
+   "sha256": "82771f5a0ec2de7fac518bbd1ad819c8d796379d3e449ed3e6d9a23da9760540",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p062_1024x1024_s1003|shared|fp32|b128": {
+   "ratio": 0.31495431163094695,
+   "sha256": "e30a609f0c696eacd6f80502072b9998812c029a5c84bb8a9d3c2a35c6e132f0",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p062_1024x1024_s2003|shared|fp32|b128": {
+   "ratio": 0.754747478279146,
+   "sha256": "be88e7ae92ed5f39d85be405bbadb8df7d6eee93bf74c92965111bf86865ecaa",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p1000_1024x1024_s1007|shared|fp32|b128": {
+   "ratio": 0.5640270045665046,
+   "sha256": "458c050ddfeb73826239622573b38a12f3ff5c02e538bc6c11fe2b0c1d959cf2",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p1000_1024x1024_s2007|shared|fp32|b128": {
+   "ratio": 0.454534811535092,
+   "sha256": "03c674ac84ffb60a2680e64127b70a0e05314892e82e7326d5c183c58fa089fd",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p1500_1024x1024_s1008|shared|fp32|b128": {
+   "ratio": 0.7257191272369441,
+   "sha256": "d4f559caff6c83eebad7191bd7e5796c5cc0c609b6cbce4e79d15225aac4353e",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p1500_1024x1024_s2008|shared|fp32|b128": {
+   "ratio": 0.56330419609435,
+   "sha256": "9dee4d6cbae26c4cb1d47ce7881f2ff97f26f5dc769c1f3504247b417c9477d0",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p150_1024x1024_s1004|shared|fp32|b128": {
+   "ratio": 1.157905826997175,
+   "sha256": "8f9f0768499b62272bd1e72481a8a043fd6c7f8954458c1a36ff03683b8ba254",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p150_1024x1024_s2004|shared|fp32|b128": {
+   "ratio": 0.47265218996901304,
+   "sha256": "c448c60cdb697daa880442ecaec2850185635c6b08aafba64a248476a81f8efa",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p2500_1024x1024_s1009|shared|fp32|b128": {
+   "ratio": 0.4855078358942128,
+   "sha256": "2c2513c33c69ab93c59309d3c5553ee04790a0a86d1627434272df340dc132a7",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p2500_1024x1024_s2009|shared|fp32|b128": {
+   "ratio": 0.5393570608132429,
+   "sha256": "144d1f0ae6c6c4a1a3d4f1768e7ec28293c2ad2e08b21d6fd47fa0f70302c13b",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p300_1024x1024_s1005|shared|fp32|b128": {
+   "ratio": 0.43676997490997166,
+   "sha256": "2236f44d5c2b5060aeec33bc3c18378f619e778f2f5d22d55321de1a05374137",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p300_1024x1024_s2005|shared|fp32|b128": {
+   "ratio": 0.6294813020709674,
+   "sha256": "393f76bedf2665b118a944839655ddc36af82f498d9f33a9eb3e0d08cdb85bfb",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p3500_1024x1024_s1010|shared|fp32|b128": {
+   "ratio": 0.251893682602239,
+   "sha256": "3fdd062eaa937658c0f90f90939bf2f70a0fc2674753f74c3084fdef285ee9de",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p3500_1024x1024_s2010|shared|fp32|b128": {
+   "ratio": 0.3601715749036231,
+   "sha256": "e2b1eacb23484e61bc9a679f854eb37a866a4a3f6bd897d7284e629b7d372955",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p4096_1024x1024_s1011|shared|fp32|b128": {
+   "ratio": 0.619156302713325,
+   "sha256": "e8fb7723245fb9ef3c5ec95a379aa5e684f91995d12871333675e2186de5b89e",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p4096_1024x1024_s2011|shared|fp32|b128": {
+   "ratio": 1.082568419305518,
+   "sha256": "a0faa30d07b8e5001d64010226ea765009c6874d7ffdc0738f3e2e617634af0b",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p512_1024x1024_s1006|shared|fp32|b128": {
+   "ratio": 0.5712157031599273,
+   "sha256": "88a13ae213cc41e42cc28f73037db9932a294c33f8a998f951e8148815231091",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  },
+  "p512_1024x1024_s2006|shared|fp32|b128": {
+   "ratio": 0.8253700281287062,
+   "sha256": "116e9bd9b8f98ed2ad578691256df1a125cc17b56159c5a3450ce21df3c6e0cd",
+   "code_hash": "b670864d3ea0ce2d5cbf03fcfbb7823d50fa5f704065fcaa5a07292bf6c92f71",
+   "guidance": null,
+   "shift": null
+  }
+ },
+ "about": "MOSS-Image 이미지 생성(moss_trn2_generate.py)의 이미지별 기준 기록. 키: 이미지|상수 규칙|잔차 dtype|버킷. ratio = Trn2 최종 latent의 GPU FP32 대비 차이 / GPU BF16의 같은 값, sha256은 최종 latent, code_hash는 생성한 코드. judge: 비율 <= 1.15 x 기준, 같은 코드면 sha256 동일, 기준이 없으면 실패."
+}

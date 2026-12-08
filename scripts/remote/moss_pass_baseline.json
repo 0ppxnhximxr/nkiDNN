@@ -1,335 +1,335 @@
 {
  "cases": {
-  "b128|p062_1024x1024_s1003|0|cond": {
+  "b128|shared|fp32|p062_1024x1024_s1003|0|cond": {
    "ratio": 0.273426600110535,
    "sha256": "b0e7af553d82f1a38f95d990b95f7d57f04e76723fb125588c18e190caa88218",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 62,
    "Lb": 128
   },
-  "b128|p062_1024x1024_s1003|0|uncond": {
+  "b128|shared|fp32|p062_1024x1024_s1003|0|uncond": {
    "ratio": 0.2762346837451074,
    "sha256": "31516b863c78d7c0dc34aacaa0b6748d71dbd77989ac3f467de5f1ea847e751d",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p062_1024x1024_s1003|25|cond": {
+  "b128|shared|fp32|p062_1024x1024_s1003|25|cond": {
    "ratio": 0.23240169613404743,
    "sha256": "0d68139ee06bdcdbd9f52a436d4ec3ea794b8a1ecc1e1bf2f8a3ab3015407c0a",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 62,
    "Lb": 128
   },
-  "b128|p062_1024x1024_s1003|25|uncond": {
+  "b128|shared|fp32|p062_1024x1024_s1003|25|uncond": {
    "ratio": 0.24025512263762783,
    "sha256": "05d672a02431d139163820c546116cdf241c923f7d5994e7ea686ebc7a78f444",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p062_1024x1024_s1003|49|cond": {
+  "b128|shared|fp32|p062_1024x1024_s1003|49|cond": {
    "ratio": 0.3088685543265997,
    "sha256": "1cd4962949252bd932b84b8418f193575ad00dac88eff16d529c9e04bfdc9a15",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 62,
    "Lb": 128
   },
-  "b128|p062_1024x1024_s1003|49|uncond": {
+  "b128|shared|fp32|p062_1024x1024_s1003|49|uncond": {
    "ratio": 0.3086905249942893,
    "sha256": "e4fb9e4b6df607bcef0eef59f35a1880d7e0e0d05bebcdf940f83f413d8cd233",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p1500_1024x1024_s1008|0|cond": {
+  "b128|shared|fp32|p1500_1024x1024_s1008|0|cond": {
    "ratio": 0.3063902079038408,
    "sha256": "1e9ee19300b2bb6d2fbc5d77a939ccf8aac27d8ef969097daabcec0abc615a2c",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 1478,
    "Lb": 1536
   },
-  "b128|p1500_1024x1024_s1008|0|uncond": {
+  "b128|shared|fp32|p1500_1024x1024_s1008|0|uncond": {
    "ratio": 0.27805610311569134,
    "sha256": "2417b77a0ae2e0aa5c5e68904c58658a8218463af3fe36a8dab8b4e428d03321",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p1500_1024x1024_s1008|25|cond": {
+  "b128|shared|fp32|p1500_1024x1024_s1008|25|cond": {
    "ratio": 0.22931881126014933,
    "sha256": "55beb378f2572b09eeb2d447fd2bce84419825626f2d16c1ec1a117f643c588b",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 1478,
    "Lb": 1536
   },
-  "b128|p1500_1024x1024_s1008|25|uncond": {
+  "b128|shared|fp32|p1500_1024x1024_s1008|25|uncond": {
    "ratio": 0.22819724266821204,
    "sha256": "837fbb024c44028281511999d15a2113fccc6b2ffdc41b53c30c883a35c8475a",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p1500_1024x1024_s1008|49|cond": {
+  "b128|shared|fp32|p1500_1024x1024_s1008|49|cond": {
    "ratio": 0.2742706484871067,
    "sha256": "fd960d73e2485ca01c09e159e15c57aee6ac0f07318476f4e768a85b12b523f8",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 1478,
    "Lb": 1536
   },
-  "b128|p1500_1024x1024_s1008|49|uncond": {
+  "b128|shared|fp32|p1500_1024x1024_s1008|49|uncond": {
    "ratio": 0.2720140445478937,
    "sha256": "9394f59eedde9395a7846e7d7af7b5af8420ad478bf689bcd95e2e6fe6c4880f",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p4096_1024x1024_s1011|0|cond": {
+  "b128|shared|fp32|p4096_1024x1024_s1011|0|cond": {
    "ratio": 0.2658789648404654,
    "sha256": "1b0180f15a9c08259318bf4d50ea4e1db5f72fa466823d43e61a68b63b9b545c",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 4096,
    "Lb": 4096
   },
-  "b128|p4096_1024x1024_s1011|0|uncond": {
+  "b128|shared|fp32|p4096_1024x1024_s1011|0|uncond": {
    "ratio": 0.2793996601177642,
    "sha256": "6c64aa18cec8ef6ac4801262b945293f4f4a74a11fcced7d4cd334c485f80b53",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p4096_1024x1024_s1011|25|cond": {
+  "b128|shared|fp32|p4096_1024x1024_s1011|25|cond": {
    "ratio": 0.23835862208010528,
    "sha256": "6c6d1755ec63f70cffaa22947135bdbdf91e9e6aada2d92beef74fbc7e2bdfef",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 4096,
    "Lb": 4096
   },
-  "b128|p4096_1024x1024_s1011|25|uncond": {
+  "b128|shared|fp32|p4096_1024x1024_s1011|25|uncond": {
    "ratio": 0.25956688642077747,
    "sha256": "905862a054cd76fe0c3f214a1908f8ed624ecfba4b4daa2341baf0b3fce965c7",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p4096_1024x1024_s1011|49|cond": {
+  "b128|shared|fp32|p4096_1024x1024_s1011|49|cond": {
    "ratio": 0.29845416583292417,
    "sha256": "d8fecb9187e24c5abc9810af92a1b5943513a0ccda5ae08b4e13622528c6a87f",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 4096,
    "Lb": 4096
   },
-  "b128|p4096_1024x1024_s1011|49|uncond": {
+  "b128|shared|fp32|p4096_1024x1024_s1011|49|uncond": {
    "ratio": 0.2894738946097176,
    "sha256": "665638726dd7510e3318f894a3d3c263c8358e00f0a1aa1a489c6c59e2755e05",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p512_1024x1024_s1006|0|cond": {
+  "b128|shared|fp32|p512_1024x1024_s1006|0|cond": {
    "ratio": 0.2756809311453057,
    "sha256": "c71effd8c7c2237f562563201146f2c5fd90220ebed9e8e7df971aa0d745f0d6",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 512,
    "Lb": 512
   },
-  "b128|p512_1024x1024_s1006|0|uncond": {
+  "b128|shared|fp32|p512_1024x1024_s1006|0|uncond": {
    "ratio": 0.2786267735462806,
    "sha256": "a3c25ba63ab30137816320a912ef5cae93b7733184819df4ad2ea6c6876cb231",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p512_1024x1024_s1006|25|cond": {
+  "b128|shared|fp32|p512_1024x1024_s1006|25|cond": {
    "ratio": 0.257778056377923,
    "sha256": "310274c9eb3764850b63639765aa54dfdbd5cf8408639c413bb87c75f2abbb5e",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 512,
    "Lb": 512
   },
-  "b128|p512_1024x1024_s1006|25|uncond": {
+  "b128|shared|fp32|p512_1024x1024_s1006|25|uncond": {
    "ratio": 0.2487531411917815,
    "sha256": "b841ae334735361c2d54085e146b51b03e82b75a9c75fd4a9dcb711529b0ea3c",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "b128|p512_1024x1024_s1006|49|cond": {
+  "b128|shared|fp32|p512_1024x1024_s1006|49|cond": {
    "ratio": 0.3134722076369606,
    "sha256": "3d29cc1c308078bed44ff025804a4882b42cf22fc40e3c3fed14a3cf7baf2279",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 512,
    "Lb": 512
   },
-  "b128|p512_1024x1024_s1006|49|uncond": {
+  "b128|shared|fp32|p512_1024x1024_s1006|49|uncond": {
    "ratio": 0.31239942916194163,
    "sha256": "c4a09b46bd36c3e973c94aca3cc8262889e925c05d7b2dddd1ffadacee611e82",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 128
   },
-  "exact|p062_1024x1024_s1003|0|cond": {
+  "exact|shared|fp32|p062_1024x1024_s1003|0|cond": {
    "ratio": 0.2678111693517802,
    "sha256": "6999c033932e36a5bf10be0f3af62aa26a896fd56c1e3398a1ccd16d308b610c",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 62,
    "Lb": 62
   },
-  "exact|p062_1024x1024_s1003|0|uncond": {
+  "exact|shared|fp32|p062_1024x1024_s1003|0|uncond": {
    "ratio": 0.2763282640910668,
    "sha256": "4e2db8661992bbab3de65b38e7aa149e0715b55dc41028fc294900ea1c5a3d5d",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p062_1024x1024_s1003|25|cond": {
+  "exact|shared|fp32|p062_1024x1024_s1003|25|cond": {
    "ratio": 0.22872419007349182,
    "sha256": "0dd011394542ca30de2b454c39affdf2edb2d454283e1fc154e11ecfaffea5ab",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 62,
    "Lb": 62
   },
-  "exact|p062_1024x1024_s1003|25|uncond": {
+  "exact|shared|fp32|p062_1024x1024_s1003|25|uncond": {
    "ratio": 0.2302851312040343,
    "sha256": "591b41da18cf9fc62761afb84bee21230d6474ec355a8e763687e7767de70965",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p062_1024x1024_s1003|49|cond": {
+  "exact|shared|fp32|p062_1024x1024_s1003|49|cond": {
    "ratio": 0.30972485273873807,
    "sha256": "48b9e110ea666310ea00cd96b57e6d3034e0e5d811b40049521f17ca5b00510e",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 62,
    "Lb": 62
   },
-  "exact|p062_1024x1024_s1003|49|uncond": {
+  "exact|shared|fp32|p062_1024x1024_s1003|49|uncond": {
    "ratio": 0.30937932974366084,
    "sha256": "2c248500506b22b6289250648e05ecfe685e4184159fe461784902f0ec777cb4",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p1500_1024x1024_s1008|0|cond": {
+  "exact|shared|fp32|p1500_1024x1024_s1008|0|cond": {
    "ratio": 0.2900396980174114,
    "sha256": "ff976b728df0180ac9429aa558d0c9f9d18ae66f57c4a687e51c27549012ae53",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 1478,
    "Lb": 1478
   },
-  "exact|p1500_1024x1024_s1008|0|uncond": {
+  "exact|shared|fp32|p1500_1024x1024_s1008|0|uncond": {
    "ratio": 0.27882240456428337,
    "sha256": "48bf4d1c65d785450ad87de995ef04ae2746fb98d73b4ffc8879c66cf3aee83f",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p1500_1024x1024_s1008|25|cond": {
+  "exact|shared|fp32|p1500_1024x1024_s1008|25|cond": {
    "ratio": 0.23425817259594597,
    "sha256": "84614f4bc2190585be26b65019e8e6fa8c49ff271c89f72a9b59d044729bde6a",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 1478,
    "Lb": 1478
   },
-  "exact|p1500_1024x1024_s1008|25|uncond": {
+  "exact|shared|fp32|p1500_1024x1024_s1008|25|uncond": {
    "ratio": 0.2256885106282767,
    "sha256": "50a6b3fd721ba0b81fcf06bb1e6e2648f5e34390eadf92bf05c95946e2e4d081",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p1500_1024x1024_s1008|49|cond": {
+  "exact|shared|fp32|p1500_1024x1024_s1008|49|cond": {
    "ratio": 0.27330781707453067,
    "sha256": "0150f3ccb1cdff72d4d578ddde56d8c771048f33698809a8da910cc056b04ebf",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 1478,
    "Lb": 1478
   },
-  "exact|p1500_1024x1024_s1008|49|uncond": {
+  "exact|shared|fp32|p1500_1024x1024_s1008|49|uncond": {
    "ratio": 0.2707882368267274,
    "sha256": "9333412ccd3e24a0321dd4b1daed3c93e539074bb731cbfc05437193972d7e5b",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p4096_1024x1024_s1011|0|cond": {
+  "exact|shared|fp32|p4096_1024x1024_s1011|0|cond": {
    "ratio": 0.2628057999739991,
    "sha256": "53201f78e105a9f44197af03b89a9e06d781f837b96e1ffad1c5edecf7320014",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 4096,
    "Lb": 4096
   },
-  "exact|p4096_1024x1024_s1011|0|uncond": {
+  "exact|shared|fp32|p4096_1024x1024_s1011|0|uncond": {
    "ratio": 0.2801939067298572,
    "sha256": "f410dc11f24f55e47a2057e21b47d5007bb018442982c1caf09ef3f88c428ec3",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p4096_1024x1024_s1011|25|cond": {
+  "exact|shared|fp32|p4096_1024x1024_s1011|25|cond": {
    "ratio": 0.23490872125009762,
    "sha256": "56db8e8e3558627d9ca785740e18987b00e93ee650919912b68ff332b1e8b04a",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 4096,
    "Lb": 4096
   },
-  "exact|p4096_1024x1024_s1011|25|uncond": {
+  "exact|shared|fp32|p4096_1024x1024_s1011|25|uncond": {
    "ratio": 0.25971163138743236,
    "sha256": "1303b410ac7f09b0031aed8d84fbba6ef43b8bdd508f99ee0c1ab610b71dbf1b",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p4096_1024x1024_s1011|49|cond": {
+  "exact|shared|fp32|p4096_1024x1024_s1011|49|cond": {
    "ratio": 0.2995814700117546,
    "sha256": "b01f8fb7aa0bb302f570953b1dfa7450a58fba3f0ac3aed0ad74a8d44c55b579",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 4096,
    "Lb": 4096
   },
-  "exact|p4096_1024x1024_s1011|49|uncond": {
+  "exact|shared|fp32|p4096_1024x1024_s1011|49|uncond": {
    "ratio": 0.28962162491542687,
    "sha256": "5ad1da6af25f83bab9d50a7dedd21c3fe6cbd21dca61c9407bff35653ef5db3d",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p512_1024x1024_s1006|0|cond": {
+  "exact|shared|fp32|p512_1024x1024_s1006|0|cond": {
    "ratio": 0.27537845075173006,
    "sha256": "5217cc2a08861fc595f16a0ce55a890073c73e71348552b73ab54f1c094e918a",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 512,
    "Lb": 512
   },
-  "exact|p512_1024x1024_s1006|0|uncond": {
+  "exact|shared|fp32|p512_1024x1024_s1006|0|uncond": {
    "ratio": 0.279664099473176,
    "sha256": "a07591d58b7d70b062dd8c292e6f091f072fcf8f62fd1136fa993c86b6bdbe22",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p512_1024x1024_s1006|25|cond": {
+  "exact|shared|fp32|p512_1024x1024_s1006|25|cond": {
    "ratio": 0.2591529895491267,
    "sha256": "e36d500ba82259ac91f1cd67a9c6c82ee4f99dbba26e1a4fad229e20a10f0712",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 512,
    "Lb": 512
   },
-  "exact|p512_1024x1024_s1006|25|uncond": {
+  "exact|shared|fp32|p512_1024x1024_s1006|25|uncond": {
    "ratio": 0.2902107045428988,
    "sha256": "c4e9beaf093395770971584b6bc495b0575f65c1a3a3d1c7d4bf9684c25918cc",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 10,
    "Lb": 10
   },
-  "exact|p512_1024x1024_s1006|49|cond": {
+  "exact|shared|fp32|p512_1024x1024_s1006|49|cond": {
    "ratio": 0.3115273072185734,
    "sha256": "66323bbe43887585a0b38ac23dad983c52b7e791da53ddf6d15fb617286218fa",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
    "L": 512,
    "Lb": 512
   },
-  "exact|p512_1024x1024_s1006|49|uncond": {
+  "exact|shared|fp32|p512_1024x1024_s1006|49|uncond": {
    "ratio": 0.3137931322146732,
    "sha256": "b479d02cad903557b0e6ecb862511cf212643ee478bb501370bd63e9ebaf5573",
    "code_hash": "965285406e4a4d77c203ec4464b5641bf4ea598a45c2f326b6cf8b19bf728538",
@@ -337,5 +337,5 @@
    "Lb": 10
   }
  },
- "about": "MOSS-Image 1024² 통과의 기준 기록(moss_trn2_pass.py pass --save-baseline). 경우마다 GPU BF16 대비 비율(ratio = Trn2의 FP32 대비 오차 / GPU BF16의 FP32 대비 오차), 출력 sha256, 그 출력을 낸 코드의 해시(nkidnn/kernels, spec, models/specs, models). 판정: 비율 <= 1.15 x 기준, 같은 코드면 sha256 동일."
+ "about": "MOSS-Image 1024² 통과의 기준 기록(moss_trn2_pass.py pass --save-baseline). 키: 경로|상수 규칙|잔차 dtype|이미지|스텝|종류. 경우마다 GPU BF16 대비 비율(ratio = Trn2의 FP32 대비 오차 / GPU BF16의 FP32 대비 오차), 출력 sha256, 그 출력을 낸 코드의 해시(nkidnn/kernels, spec, models/specs, models). 판정: 비율 <= 1.15 x 기준, 같은 코드면 sha256 동일, 기준이 없으면 실패. 코드가 바뀐 재기록은 prev(앞 기록)와 ratio_vs_prev를 남긴다."
 }

@@ -12,9 +12,12 @@ neuron:1 = 논리 코어 2(die 0)):
         bf16_c32)에 대한 비율, Trn2 대 GPU BF16. 스텝 시간(첫 스텝, 중앙값, 마지막 10스텝 평균)과 호스트 부하 평균.
         --traj의 이미지는 스텝마다 DiT 입력 latent를 GPU FP32 궤적(traj_fp32_c32.pt)과 대조한다. --power의 이미지는
         생성 중에 power_probe.py로 die 전력·스로틀·온도를 기록한다. --variant no_skip은 비조건 통과에서 블록 22를
-        건너뛰지 않는 틀린 샘플러(변이). 결과 json은 이미지마다 m_t3/img/<id><tag>.json, 최종 latent는
-        m_t3/latents/<id><tag>.pt.
-  judge [--tag T]   m_t3/img/*<tag>.json을 모아 비율의 기하평균 판정(1.15 이하, NaN·Inf 없음)과 표.
+        건너뛰지 않는 틀린 샘플러(변이). --guidance, --shift로 샘플러 값을 바꿀 수 있다. 정상 구성(normal, 3, 5)이
+        아니면 태그가 자동으로 붙어 정상 기록을 덮어쓰지 않는다. 결과 json은 이미지마다 m_t3/img/<id><tag>.json,
+        최종 latent는 m_t3/latents/<id><tag>.pt.
+  judge [--tag T] [--expect N] [--save-baseline] [--allow-no-baseline] [--force]
+        m_t3/img/<id><tag>.json의 판정: 장수(n == N, 태그 없으면 24), 유한, 비율 기하평균 <= 1.15, 이미지마다 기준
+        기록(moss_gen_baseline.json) 대비 비율 <= 1.15 x 기준과 같은 코드면 최종 latent sha256 동일. 기준이 없으면 실패.
   same  --images <id> --tags a b   두 생성의 최종 latent가 바이트 동일한지(결정성).
 
 기준 자료: ~/nkidnn/out/moss/ref/img/<id>/{noise.pt, fp32_c32.pt, bf16_c32.pt, traj_fp32_c32.pt(일부)},
@@ -151,7 +154,19 @@ def _power_summary(path):
     return out
 
 
+def gen_tag(a):
+    """정상 구성(variant normal, guidance 3, shift 5)이 아니면 태그 없는 정상 기록을 덮어쓰지 않게 태그를 붙인다."""
+    nonstd = a.variant != "normal" or a.guidance != 3.0 or a.shift != 5.0
+    if nonstd and not a.tag:
+        parts = ([a.variant] if a.variant != "normal" else []) + \
+                ([f"cfg{a.guidance:g}"] if a.guidance != 3.0 else []) + ([f"shift{a.shift:g}"] if a.shift != 5.0 else [])
+        a.tag = "_" + "_".join(parts)
+        mc.log(f"non-standard sampler: results go to tag {a.tag}")
+    return a.tag
+
+
 def cmd_gen(a):
+    gen_tag(a)
     multi = make_multi(tuple(a.bucket_list) if a.bucket_list else a.buckets)
     w = multi.runners[0].wiring
     u_emb = mc.load_cond("c32", NEG)[0][None]
@@ -181,7 +196,8 @@ def cmd_gen(a):
             probe = subprocess.Popen(["python3", PROBE, "--t0", str(now), "--until", str(now + 600), "--out", str(ppath)])
         la0 = loadavg()
         t0 = time.time()
-        x, times, text_s = generate(multi, noise, c_emb, u_emb, uncond_skip=skip, on_input=on_input)
+        x, times, text_s = generate(multi, noise, c_emb, u_emb, guidance=a.guidance, shift=a.shift, uncond_skip=skip,
+                                    on_input=on_input)
         wall = time.time() - t0
         la1 = loadavg()
         if probe is not None:
@@ -190,6 +206,8 @@ def cmd_gen(a):
         finite = bool(torch.isfinite(x).all())
         e_trn, e_bf = mc.rel_l2(x, f32), mc.rel_l2(b16, f32)
         rec = {"image": image, "L": L, "bucket": w.text_bucket(L).length, "variant": a.variant,
+               "guidance": a.guidance, "shift": a.shift, "constants": "shared", "residual": w.residual,
+               "buckets": a.bucket_list or a.buckets, "latent_sha256": mc.tensor_sha256(x),
                "trn2_vs_fp32": e_trn, "gpu_bf16_vs_fp32": e_bf, "ratio": e_trn / e_bf,
                "trn2_vs_gpu_bf16": mc.rel_l2(x, b16), "finite": finite,
                "steps": len(times), "step_ms_first": times[0], "step_ms_median": statistics.median(times),
@@ -214,35 +232,125 @@ def cmd_gen(a):
     multi.close()
 
 
+GEN_BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moss_gen_baseline.json")
+REL_TOL = 1.15
+
+
+def gen_key(r):
+    """이미지별 기준 기록의 키: 이미지, 상수 규칙, 잔차 dtype, 버킷. 샘플러 값(guidance, shift)은 키에 넣지 않는다(틀린
+    샘플러가 상대 판정에서 걸려야 한다)."""
+    b = r.get("buckets", 128)
+    b = "-".join(map(str, b)) if isinstance(b, (list, tuple)) else str(b)
+    return f"{r['image']}|{r.get('constants', 'shared')}|{r.get('residual', 'fp32')}|b{b}"
+
+
+def load_gen_baseline(path=None):
+    p = path or GEN_BASELINE
+    if not os.path.exists(p):
+        return {"images": {}}
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def cmd_judge(a):
+    """이미지 기록(img/<image><tag>.json)의 판정: 장수(n == --expect), 모두 유한, 비율 기하평균 <= 1.15, 이미지마다 기준
+    기록(moss_gen_baseline.json) 대비 비율 <= 1.15 x 기준, 같은 코드면 최종 latent sha256 동일. 기준이 없는 이미지는
+    실패(--allow-no-baseline이면 상대 판정 없이 둔다). --save-baseline: 판정을 통과할 때만 쓴다(코드가 바뀐 재기록은
+    예전 기준 대비 1.15배 이하, 넘으면 --force)."""
     import glob
     recs = []
     for f in sorted(glob.glob(str(R / "img" / f"*{a.tag}.json"))):
-        r = json.load(open(f))
-        if a.tag == "" and os.path.basename(f) != f"{r['image']}.json":
-            continue                     # 태그 없는 판정에는 태그 붙은 파일(변이, 반복)을 넣지 않는다
-        if r.get("variant", "normal") != "normal":
-            continue
+        r = json.load(open(f, encoding="utf-8"))
+        if os.path.basename(f) != f"{r['image']}{a.tag}.json":
+            continue                     # 태그가 정확히 같은 기록만(태그 없는 판정에 반복·변이 기록이 섞이지 않게)
         recs.append(r)
+    expect = a.expect if a.expect is not None else (24 if a.tag == "" else len(recs))
     if not recs:
         raise SystemExit("no records")
+    base = load_gen_baseline(a.baseline)
+    rows = []
+    for r in recs:
+        lat = _load(R / "latents" / f"{r['image']}{a.tag}.pt", "latent")
+        sha = mc.tensor_sha256(lat)
+        b = base["images"].get(gen_key(r))
+        row = {k: r.get(k) for k in ("image", "L", "bucket", "trn2_vs_fp32", "gpu_bf16_vs_fp32", "ratio",
+                                     "trn2_vs_gpu_bf16", "finite", "step_ms_first", "step_ms_median",
+                                     "step_ms_last10_mean", "loadavg_before", "guidance", "shift", "variant")}
+        row.update(key=gen_key(r), latent_sha256=sha, code_hash=r.get("kernel_files"),
+                   sha_matches_record=r.get("latent_sha256") in (None, sha))
+        if b is None:
+            row.update(base_ratio=None, ratio_vs_base=None, pass_rel=None, bytes_equal=None, no_baseline=True)
+        else:
+            row.update(base_ratio=b["ratio"], ratio_vs_base=r["ratio"] / b["ratio"], no_baseline=False,
+                       pass_rel=r["ratio"] <= REL_TOL * b["ratio"],
+                       bytes_equal=(sha == b["sha256"]) if b.get("code_hash") == r.get("kernel_files") else None)
+        row["pass"] = bool(r["finite"] and row["sha_matches_record"] and row["pass_rel"] is not False
+                           and row["bytes_equal"] is not False and (not row["no_baseline"] or a.allow_no_baseline))
+        rows.append(row)
     ratios = [r["ratio"] for r in recs]
     gm = math.exp(sum(math.log(v) for v in ratios) / len(ratios))
-    res = {"n": len(recs), "ratio_geomean": gm, "ratio_min": min(ratios), "ratio_max": max(ratios),
-           "all_finite": all(r["finite"] for r in recs), "pass": gm <= 1.15 and all(r["finite"] for r in recs),
+    rel_checked = sum(r["pass_rel"] is not None for r in rows)
+    ok = (len(recs) == expect and gm <= 1.15 and all(r["pass"] for r in rows)
+          and (rel_checked > 0 or a.allow_no_baseline))
+    res = {"tag": a.tag, "n": len(recs), "expect": expect, "ratio_geomean": gm, "ratio_min": min(ratios),
+           "ratio_max": max(ratios), "all_finite": all(r["finite"] for r in recs), "pass": ok,
+           "rel_checked": rel_checked, "bytes_checked": sum(r["bytes_equal"] is not None for r in rows),
+           "no_baseline": [r["image"] for r in rows if r["no_baseline"]],
+           "failed": [r["image"] for r in rows if not r["pass"]],
            "over_1": [r["image"] for r in recs if r["ratio"] > 1.0],
            "gpu_bf16_geomean": math.exp(sum(math.log(r["gpu_bf16_vs_fp32"]) for r in recs) / len(recs)),
            "trn2_geomean": math.exp(sum(math.log(r["trn2_vs_fp32"]) for r in recs) / len(recs)),
-           "step_ms_median_of_medians": statistics.median(r["step_ms_median"] for r in recs),
-           "rows": [{k: r[k] for k in ("image", "L", "bucket", "trn2_vs_fp32", "gpu_bf16_vs_fp32", "ratio",
-                                       "trn2_vs_gpu_bf16", "finite", "step_ms_first", "step_ms_median",
-                                       "step_ms_last10_mean", "loadavg_before")} for r in recs]}
+           "step_ms_median_of_medians": statistics.median(r["step_ms_median"] for r in recs), "rows": rows}
+    if a.save_baseline:
+        res["baseline_written"], res["baseline_refused"] = save_gen_baseline(rows, base, a, ok)
     mc.write_json(R / f"judge{a.tag}.json", res)
-    for r in res["rows"]:
+    for r in rows:
+        vb = "-" if r["ratio_vs_base"] is None else f"{r['ratio_vs_base']:.3f}"
         mc.log(f"{r['image']:24s} L={r['L']:5d} b={r['bucket']:5d} trn2 {100 * r['trn2_vs_fp32']:6.2f}% "
-               f"bf16 {100 * r['gpu_bf16_vs_fp32']:6.2f}% ratio {r['ratio']:.3f} vs_bf16 {100 * r['trn2_vs_gpu_bf16']:6.2f}% "
+               f"bf16 {100 * r['gpu_bf16_vs_fp32']:6.2f}% ratio {r['ratio']:.3f} vs_base {vb} bytes {r['bytes_equal']} "
                f"step {r['step_ms_median']:.1f} ms")
     mc.log({k: v for k, v in res.items() if k != "rows"})
+    if not ok:
+        raise SystemExit(1)
+
+
+def save_gen_baseline(rows, base, a, judged_ok):
+    """이미지별 기준 기록을 쓴다(판정을 통과하고 가드를 지날 때만). -> (썼는가, 거부 이유 목록)."""
+    why, forced = [], False
+    if not judged_ok:
+        why.append("judgement failed")
+    for r in rows:
+        old = base["images"].get(r["key"])
+        if r["no_baseline"] and not a.allow_no_baseline:
+            why.append(f"{r['image']}: no baseline (first record needs --allow-no-baseline)")
+        if old is not None and old.get("code_hash") != r["code_hash"] and r["ratio"] / old["ratio"] > REL_TOL:
+            if a.force:
+                forced = True
+            else:
+                why.append(f"{r['image']}: ratio {r['ratio']:.4f} > {REL_TOL} x previous {old['ratio']:.4f} (--force)")
+    if why:
+        mc.log("generation baseline NOT written:", why[:8])
+        return False, why
+    p = a.baseline or GEN_BASELINE
+    base["about"] = ("MOSS-Image 이미지 생성(moss_trn2_generate.py)의 이미지별 기준 기록. 키: 이미지|상수 규칙|잔차 dtype|버킷. "
+                     "ratio = Trn2 최종 latent의 GPU FP32 대비 차이 / GPU BF16의 같은 값, sha256은 최종 latent, code_hash는 "
+                     "생성한 코드. judge: 비율 <= 1.15 x 기준, 같은 코드면 sha256 동일, 기준이 없으면 실패.")
+    for r in rows:
+        old = base["images"].get(r["key"])
+        rec = {"ratio": r["ratio"], "sha256": r["latent_sha256"], "code_hash": r["code_hash"],
+               "guidance": r["guidance"], "shift": r["shift"]}
+        if old is not None and old.get("code_hash") != r["code_hash"]:
+            rec["prev"] = {"ratio": old["ratio"], "code_hash": old.get("code_hash"), "sha256": old.get("sha256")}
+            rec["ratio_vs_prev"] = r["ratio"] / old["ratio"]
+        if forced:
+            rec["forced"] = True
+        base["images"][r["key"]] = rec
+    base["images"] = dict(sorted(base["images"].items()))
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(base, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    mc.log(f"generation baseline: {len(rows)} images written to {p}" + (" (forced)" if forced else ""))
+    return True, []
 
 
 COARSE = (128, 512, 1024, 2048, 4096)
@@ -285,6 +393,32 @@ def cmd_policy(a):
                                             "note": "CFG step median, corerun.sh 1-2 normal lock, shared chip"})
 
 
+def cmd_record(a):
+    """다른 곳에서 만든 최종 latent 파일(--file, 텐서 또는 {"latent": 텐서})을 이미지 기록으로 만든다(판정만 다시 할 때:
+    예: 리뷰어가 다른 샘플러 값으로 만든 latent). img/<image><tag>.json과 latents/<image><tag>.pt를 쓴다. 생성 코드를
+    모르므로 code_hash가 없어 judge의 바이트 대조는 건너뛴다(상대 판정은 한다)."""
+    if not a.tag:
+        raise SystemExit("record needs --tag (do not overwrite the untagged generation records)")
+    image = a.images[0]
+    o = torch.load(os.path.expanduser(a.file), map_location="cpu", weights_only=True)
+    x = (o["latent"] if isinstance(o, dict) else o).float()
+    p = ref_paths(image)
+    f32, b16 = _load(p["fp32"], "latent"), _load(p["bf16"], "latent")
+    e_trn, e_bf = mc.rel_l2(x, f32), mc.rel_l2(b16, f32)
+    L = int(mc.load_cond("c32", image.split("_")[0])[0].shape[0])
+    rec = {"image": image, "L": L, "bucket": -(-L // 128) * 128, "variant": "external", "source": str(a.file),
+           "guidance": a.guidance, "shift": a.shift, "constants": "shared", "residual": "fp32", "buckets": a.buckets,
+           "latent_sha256": mc.tensor_sha256(x), "trn2_vs_fp32": e_trn, "gpu_bf16_vs_fp32": e_bf, "ratio": e_trn / e_bf,
+           "trn2_vs_gpu_bf16": mc.rel_l2(x, b16), "finite": bool(torch.isfinite(x).all()), "steps": None,
+           "step_ms_first": float("nan"), "step_ms_median": float("nan"), "step_ms_last10_mean": float("nan"),
+           "loadavg_before": None, "kernel_files": None}
+    (R / "latents").mkdir(parents=True, exist_ok=True)
+    (R / "img").mkdir(parents=True, exist_ok=True)
+    torch.save({"latent": x, "image": image, "variant": "external", "tag": a.tag}, R / "latents" / f"{image}{a.tag}.pt")
+    mc.write_json(R / "img" / f"{image}{a.tag}.json", rec)
+    mc.log({k: rec[k] for k in ("image", "ratio", "trn2_vs_fp32", "gpu_bf16_vs_fp32", "source")})
+
+
 def cmd_same(a):
     x = _load(R / "latents" / f"{a.images[0]}{a.tags[0]}.pt", "latent")
     y = _load(R / "latents" / f"{a.images[0]}{a.tags[1]}.pt", "latent")
@@ -295,7 +429,8 @@ def cmd_same(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["gen", "judge", "same", "policy"])
+    p.add_argument("cmd", choices=["gen", "judge", "same", "policy", "record"])
+    p.add_argument("--file", default=None, help="record: 판정만 다시 할 최종 latent 파일")
     p.add_argument("--images", nargs="*", default=[])
     p.add_argument("--buckets", type=int, default=128, help="텍스트 버킷 단위(0이면 정확한 길이)")
     p.add_argument("--bucket-list", nargs="*", type=int, default=None,
@@ -303,10 +438,17 @@ def main():
     p.add_argument("--traj", nargs="*", default=[])
     p.add_argument("--power", nargs="*", default=[])
     p.add_argument("--variant", default="normal", choices=["normal", "no_skip"])
+    p.add_argument("--guidance", type=float, default=3.0, help="gen: CFG 배수(3이 아니면 태그가 붙는다)")
+    p.add_argument("--shift", type=float, default=5.0, help="gen: 스케줄 shift(5가 아니면 태그가 붙는다)")
+    p.add_argument("--expect", type=int, default=None, help="judge: 기대 장수(태그 없으면 24)")
+    p.add_argument("--baseline", default=None, help="judge: 이미지별 기준 기록(기본 이 스크립트 옆 moss_gen_baseline.json)")
+    p.add_argument("--save-baseline", action="store_true", help="judge: 판정을 통과하면 기준 기록에 쓴다")
+    p.add_argument("--allow-no-baseline", action="store_true", help="judge: 기준이 없는 이미지를 실패로 하지 않는다(처음 기록)")
+    p.add_argument("--force", action="store_true", help="judge --save-baseline: 코드가 바뀐 재기록에서 1.15배를 넘어도 쓴다")
     p.add_argument("--tag", default="")
     p.add_argument("--tags", nargs=2, default=None)
     a = p.parse_args()
-    {"gen": cmd_gen, "judge": cmd_judge, "same": cmd_same, "policy": cmd_policy}[a.cmd](a)
+    {"gen": cmd_gen, "judge": cmd_judge, "same": cmd_same, "policy": cmd_policy, "record": cmd_record}[a.cmd](a)
 
 
 if __name__ == "__main__":

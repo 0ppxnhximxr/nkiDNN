@@ -371,8 +371,9 @@ def out_sha256(t):
     return mc.tensor_sha256(t)
 
 
-def case_key(mode, image, step, kind):
-    return f"{mode}|{image}|{step}|{kind}"
+def case_key(mode, image, step, kind, constants="shared", residual="fp32"):
+    """기준 기록의 키: 경로(exact | b<g>), 셀프 어텐션 상수 규칙, 잔차 dtype, 이미지, 스텝, 종류."""
+    return f"{mode}|{constants}|{residual}|{image}|{step}|{kind}"
 
 
 def load_baseline(path=None):
@@ -380,21 +381,25 @@ def load_baseline(path=None):
     p = path or BASELINE
     if not os.path.exists(p):
         return {"cases": {}}
-    with open(p) as f:
+    with open(p, encoding="utf-8") as f:
         return json.load(f)
 
 
-def apply_baseline(rows, outs, mode, base, code_hash):
+def apply_baseline(rows, outs, mode, base, code_hash, constants="shared", residual="fp32", allow_no_baseline=False):
     """행마다 기준 기록과 비교한다: 비율이 기준의 REL_TOL배 이하(pass_rel), 같은 코드(kernels, spec, models)면 출력
-    sha256이 기준과 같다(bytes_equal). 기준이 없는 경우는 base_ratio None(상대 판정 없음)."""
+    sha256이 기준과 같다(bytes_equal). 기준이 없는 행은 실패다(no_baseline). allow_no_baseline이면(처음 기록할 때만)
+    상대 판정 없이 둔다."""
     for r in rows:
-        k = case_key(mode, r["image"], r["step"], r["kind"])
+        k = case_key(mode, r["image"], r["step"], r["kind"], constants, residual)
         b = base["cases"].get(k)
         sha = out_sha256(outs[f"{r['image']}|{r['step']}|{r['kind']}"])
-        r["sha256"] = sha
+        r.update(sha256=sha, baseline_key=k)
         if b is None:
-            r.update(base_ratio=None, ratio_vs_base=None, pass_rel=None, bytes_equal=None)
+            r.update(base_ratio=None, ratio_vs_base=None, pass_rel=None, bytes_equal=None, no_baseline=True)
+            if not allow_no_baseline:
+                r["pass"] = False
             continue
+        r["no_baseline"] = False
         r["base_ratio"] = b["ratio"]
         r["ratio_vs_base"] = r["ratio"] / b["ratio"]
         r["pass_rel"] = r["ratio"] <= REL_TOL * b["ratio"]
@@ -402,21 +407,61 @@ def apply_baseline(rows, outs, mode, base, code_hash):
         r["pass"] = bool(r["pass"] and r["pass_rel"] and r["bytes_equal"] is not False)
 
 
-def save_baseline(rows, mode, code_hash, path=None):
+def baseline_guard(rows, base, code_hash, allow_no_baseline=False, force=False):
+    """기준 기록에 써도 되는지: 모든 행이 절대·텍스트 판정을 통과하고, 기준이 있는 행은 상대 판정(같은 코드면 바이트
+    포함)을 통과한다. 기준이 없던 행은 allow_no_baseline(처음 기록)일 때만. 코드 해시가 바뀐 행은 예전 기준 대비 비율
+    <= REL_TOL이어야 하고, 넘으면 force일 때만 쓴다(기록에 forced를 남긴다). -> (써도 되는가, 이유 목록, 강제 여부)."""
+    why, forced = [], False
+    for r in rows:
+        name = r.get("baseline_key", "?")
+        if not r["pass_abs"]:
+            why.append(f"{name}: absolute judgement failed")
+        if r.get("pass_text") is False:
+            why.append(f"{name}: text-path check failed")
+        if r.get("no_baseline"):
+            if not allow_no_baseline:
+                why.append(f"{name}: no baseline (first record needs --allow-no-baseline)")
+            continue
+        old = base["cases"].get(name)
+        if old is not None and old.get("code_hash") != code_hash:
+            if r["ratio"] / old["ratio"] > REL_TOL:
+                if force:
+                    forced = True
+                else:
+                    why.append(f"{name}: ratio {r['ratio']:.4f} > {REL_TOL} x previous {old['ratio']:.4f} "
+                               "(code changed; --force to record anyway)")
+        elif r.get("pass_rel") is False or r.get("bytes_equal") is False:
+            why.append(f"{name}: relative or byte judgement failed")
+    return not why, why, forced
+
+
+def save_baseline(rows, code_hash, path=None, forced=False):
+    """baseline_guard를 통과한 행만 부른다. 코드가 바뀐 재기록이면 바로 앞 기록(비율, 코드 해시, sha256)과 비율의
+    변화를 같이 남긴다."""
     import json
     p = path or BASELINE
     base = load_baseline(p)
-    base["about"] = ("MOSS-Image 1024² 통과의 기준 기록(moss_trn2_pass.py pass --save-baseline). 경우마다 GPU BF16 대비 비율"
-                     "(ratio = Trn2의 FP32 대비 오차 / GPU BF16의 FP32 대비 오차), 출력 sha256, 그 출력을 낸 코드의 해시"
-                     "(nkidnn/kernels, spec, models/specs, models). 판정: 비율 <= 1.15 x 기준, 같은 코드면 sha256 동일.")
+    base["about"] = ("MOSS-Image 1024² 통과의 기준 기록(moss_trn2_pass.py pass --save-baseline). 키: 경로|상수 규칙|잔차 dtype|"
+                     "이미지|스텝|종류. 경우마다 GPU BF16 대비 비율(ratio = Trn2의 FP32 대비 오차 / GPU BF16의 FP32 대비 오차), "
+                     "출력 sha256, 그 출력을 낸 코드의 해시(nkidnn/kernels, spec, models/specs, models). 판정: 비율 <= 1.15 x 기준, "
+                     "같은 코드면 sha256 동일, 기준이 없으면 실패. 코드가 바뀐 재기록은 prev(앞 기록)와 ratio_vs_prev를 남긴다.")
     for r in rows:
-        base["cases"][case_key(mode, r["image"], r["step"], r["kind"])] = {
-            "ratio": r["ratio"], "sha256": r["sha256"], "code_hash": code_hash, "L": r["L"], "Lb": r["Lb"]}
+        k = r["baseline_key"]
+        old = base["cases"].get(k)
+        rec = {"ratio": r["ratio"], "sha256": r["sha256"], "code_hash": code_hash, "L": r["L"], "Lb": r["Lb"]}
+        if old is not None and old.get("code_hash") != code_hash:
+            rec["prev"] = {"ratio": old["ratio"], "code_hash": old.get("code_hash"), "sha256": old.get("sha256")}
+            rec["ratio_vs_prev"] = r["ratio"] / old["ratio"]
+        elif old is not None and "prev" in old:
+            rec["prev"], rec["ratio_vs_prev"] = old["prev"], r["ratio"] / old["prev"]["ratio"]
+        if forced:
+            rec["forced"] = True
+        base["cases"][k] = rec
     base["cases"] = dict(sorted(base["cases"].items()))
-    with open(p, "w") as f:
+    with open(p, "w", encoding="utf-8") as f:
         json.dump(base, f, indent=1, ensure_ascii=False)
         f.write("\n")
-    mc.log(f"baseline: {len(rows)} cases written to {p}")
+    mc.log(f"baseline: {len(rows)} cases written to {p}" + (" (forced)" if forced else ""))
 
 
 def text_check(ctx, emb, tc):
@@ -462,10 +507,11 @@ def _contexts(w, cond_pid="p062", embs=None):
     return c
 
 
-def judged_passes(runner, tc, images, steps, mode, base, code_hash, check_text=True, text_dumps=None):
+def judged_passes(runner, tc, images, steps, mode, base, code_hash, check_text=True, text_dumps=None,
+                  constants="shared", allow_no_baseline=False):
     """이미지마다 텍스트 경로(칩 대 FP32 계약 계산 대조)와 통과(절대 판정 + 기준 대비 상대 판정 + 바이트 대조).
-    text_dumps: dict를 주면 텍스트 경로 출력(유효 토큰)을 "<image>|text|<kind>"로 담는다.
-    -> (행 목록, 출력 dict, 텍스트 대조 dict, 텍스트 경로 시간 dict)."""
+    text_dumps: dict를 주면 텍스트 경로 출력(유효 토큰)을 "<image>|text|<kind>"로 담는다. 기준 키에는 상수 규칙과
+    배선의 잔차 dtype이 들어간다. -> (행 목록, 출력 dict, 텍스트 대조 dict, 텍스트 경로 시간 dict)."""
     w = runner.wiring
     rows, outs, texts, text_s = [], {}, {}, {}
     for image in images:
@@ -491,7 +537,7 @@ def judged_passes(runner, tc, images, steps, mode, base, code_hash, check_text=T
             if t is not None and not t["pass"]:
                 r["pass"] = False
         rows += rr
-    apply_baseline(rows, outs, mode, base, code_hash)
+    apply_baseline(rows, outs, mode, base, code_hash, constants, w.residual, allow_no_baseline)
     return rows, outs, texts, text_s
 
 
@@ -502,9 +548,10 @@ def pass_mode(buckets):
 def cmd_pass(a):
     """통과 품질 표: 이미지(캡처)마다 스텝 x 조건·비조건. 조건 텍스트는 이미지 id의 앞(p062 등), C32. --buckets g면 버킷.
 
-    판정(행의 pass): 절대(FP32 대비 오차 <= 1.5 x GPU BF16, 유한), 기준 기록(--baseline, 기본 moss_pass_baseline.json)이
-    있는 경우 상대(비율 <= 1.15 x 기준)와 같은 코드면 출력 sha256 동일, 칩 텍스트 경로 대 FP32 계약 계산 <= 0.5%.
-    --save-baseline이면 이번 행을 기준 기록에 쓴다(판정 전 기록과 비교한 결과는 그대로 남는다)."""
+    판정(행의 pass): 절대(FP32 대비 오차 <= 1.5 x GPU BF16, 유한), 기준 기록(--baseline, 기본 moss_pass_baseline.json)
+    대비 상대(비율 <= 1.15 x 기준)와 같은 코드면 출력 sha256 동일, 칩 텍스트 경로 대 FP32 계약 계산 <= 0.5%. 기준이
+    없는 행은 실패이고(--allow-no-baseline이면 상대 판정 없이 둔다), 상대 판정이 한 행에도 걸리지 않으면 전체가 실패다.
+    --save-baseline: baseline_guard를 통과할 때만 쓴다(코드가 바뀐 재기록은 예전 기준 대비 1.15배 이하, 넘으면 --force)."""
     runner, dev, tc = chip_runner(a.constants, a.buckets, text_copy=not a.no_text_check)
     timing, pads = [], []
     if a.block_timing:
@@ -519,18 +566,28 @@ def cmd_pass(a):
     base = load_baseline(a.baseline)
     rows, outs, texts, text_s = judged_passes(runner, tc, a.images, a.steps, mode, base, code_hash,
                                               check_text=not a.no_text_check,
-                                              text_dumps=dumps if a.dump_blocks else None)
+                                              text_dumps=dumps if a.dump_blocks else None,
+                                              constants=a.constants, allow_no_baseline=a.allow_no_baseline)
     if a.dump_blocks:
         from pathlib import Path
         Path(a.dump_dir).mkdir(parents=True, exist_ok=True)
         torch.save(dumps, Path(a.dump_dir) / f"dump{a.tag}.pt")
+    rel_checked = sum(r["pass_rel"] is not None for r in rows)
+    all_pass = all(r["pass"] for r in rows) and (rel_checked > 0 or a.allow_no_baseline)
+    written, why = False, []
     if a.save_baseline:
-        save_baseline(rows, mode, code_hash, a.baseline)
+        ok, why, forced = baseline_guard(rows, base, code_hash, a.allow_no_baseline, a.force)
+        if ok:
+            save_baseline(rows, code_hash, a.baseline, forced)
+            written = True
+        else:
+            mc.log("baseline NOT written:", why[:8])
     keys = sorted(runner._schedules)
     res = {"constants": a.constants, "buckets": a.buckets, "mode": mode, "rows": rows,
-           "all_pass": all(r["pass"] for r in rows), "text_checks": texts,
-           "rel_checked": sum(r["pass_rel"] is not None for r in rows),
-           "bytes_checked": sum(r["bytes_equal"] is not None for r in rows),
+           "all_pass": all_pass, "text_checks": texts,
+           "rel_checked": rel_checked, "bytes_checked": sum(r["bytes_equal"] is not None for r in rows),
+           "no_baseline_rows": sum(bool(r.get("no_baseline")) for r in rows),
+           "allow_no_baseline": a.allow_no_baseline, "baseline_written": written, "baseline_refused": why,
            "text_path_s": text_s, "block_seconds": timing, "summary": runner.summary(),
            "kernel_files": code_hash,
            "schedules": {str(k): {i: describe(s) for i, s in enumerate(runner._schedules[k])} for k in keys}}
@@ -544,7 +601,10 @@ def cmd_pass(a):
     mc.log({"all_pass": res["all_pass"], "ratios": [round(r["ratio"], 3) for r in rows],
             "max_ratio": max(r["ratio"] for r in rows), "rel_checked": res["rel_checked"],
             "bytes_checked": res["bytes_checked"], "bytes_equal": sum(bool(r["bytes_equal"]) for r in rows),
+            "no_baseline_rows": res["no_baseline_rows"], "baseline_written": written,
             "text": {k: round(v["rel_l2"], 6) for k, v in texts.items()}})
+    if not res["all_pass"]:
+        raise SystemExit(1)
 
 
 def _out_path(p):
@@ -565,12 +625,15 @@ def cmd_compare(a):
     files = list(a.files) if a.files else [str(R / f"pass_out{t}.pt") for t in a.tags]
     if len(files) % 2:
         raise SystemExit("compare: --files takes pairs (bucket path, exact path)")
-    caps, res = {}, {"pairs": [], "rows": {}, "rule": f"ratio(bucket) / ratio(exact) <= {REL_TOL}"}
+    caps, res = {}, {"pairs": [], "rows": {}, "rule": f"ratio(bucket) / ratio(exact) <= {REL_TOL}",
+                     "only_a": [], "only_b": []}
     for fa, fb in zip(files[0::2], files[1::2]):
         fa, fb = _out_path(fa), _out_path(fb)
         res["pairs"].append([str(fa), str(fb)])
         x = torch.load(fa, weights_only=True)
         y = torch.load(fb, weights_only=True)
+        res["only_a"] += [f"{fa.name}:{k}" for k in sorted(set(x) - set(y))]
+        res["only_b"] += [f"{fb.name}:{k}" for k in sorted(set(y) - set(x))]
         for k in sorted(x):
             if k not in y:
                 continue
@@ -589,11 +652,19 @@ def cmd_compare(a):
             mc.log(k, {kk: (round(v, 4) if isinstance(v, float) else v) for kk, v in res["rows"][k].items()})
     rs = list(res["rows"].values())
     q = [r["bucket_over_exact"] for r in rs]
-    res.update(n=len(rs), all_pass=all(r["pass"] for r in rs), all_identical=all(r["identical"] for r in rs),
+    one_sided = bool(res["only_a"] or res["only_b"])
+    # 겹치는 경우가 없거나 한쪽에만 있는 경우가 있으면 실패(--allow-partial이면 한쪽에만 있는 경우를 허용한다:
+    # 일부 경우만 다시 낸 출력과 바이트 대조할 때)
+    res.update(n=len(rs), one_sided=one_sided, allow_partial=a.allow_partial,
+               all_pass=bool(rs) and all(r["pass"] for r in rs) and (not one_sided or a.allow_partial),
+               all_identical=bool(rs) and all(r["identical"] for r in rs),
                bucket_over_exact_min=min(q, default=None), bucket_over_exact_max=max(q, default=None))
     name = a.name or ("compare_" + "_".join(_out_path(f).stem for f in files[:2]))
     mc.write_json(R / f"{name}.json", res)
-    mc.log({k: v for k, v in res.items() if k not in ("rows", "pairs")})
+    mc.log({k: v for k, v in res.items() if k not in ("rows", "pairs", "only_a", "only_b")},
+           {"only_a": len(res["only_a"]), "only_b": len(res["only_b"])})
+    if not res["all_pass"]:
+        raise SystemExit(1)
 
 
 def block_gflop(N, D=D, hidden=HIDDEN):
@@ -607,7 +678,10 @@ def cmd_neff(a):
     import json as _json
     from pathlib import Path
 
-    from nkidnn.spec.barrier import barrier_check
+    try:
+        from nkidnn.spec.barrier import barrier_check
+    except ImportError:            # K1-T9 이전 트리(옛 커널 사본과 시간을 비교할 때)
+        from nkidnn.kernels.block_gen import barrier_check
     out = {}
     for N in a.tokens:
         w = ZeroWiring("cpu", a.constants, key_mask=bool(a.mask_tail))
@@ -765,7 +839,7 @@ def cmd_wrong_chip(a):
     code_hash = mc.kernel_files_hash()
     base = load_baseline(a.baseline)
     images = a.images[:1]
-    rows0, outs0, texts0, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash)
+    rows0, outs0, texts0, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash, constants=a.constants)
     res = {"mode": mode, "image": images[0], "steps": a.steps, "baseline_run": _wrong_summary(rows0, texts0),
            "variants": {}}
     mc.log("baseline run", res["baseline_run"])
@@ -773,7 +847,7 @@ def cmd_wrong_chip(a):
     for name in variants:
         undo = _chip_mutation(name, w, a.buckets)
         try:
-            rows, outs, texts, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash)
+            rows, outs, texts, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash, constants=a.constants)
             row = _wrong_summary(rows, texts)
             row["result"] = "caught" if row["caught_by"] else "missed"
         except Exception as e:  # noqa: BLE001 (예외는 판정으로 걸린 것과 따로 적는다)
@@ -783,7 +857,7 @@ def cmd_wrong_chip(a):
                 f()
         res["variants"][name] = row
         mc.log(name, row)
-    rows1, outs1, _, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash)
+    rows1, outs1, _, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash, constants=a.constants)
     res["after_restore_identical"] = all(torch.equal(outs1[k], outs0[k]) for k in outs0)
     res["all_caught"] = all(v["result"] == "caught" for v in res["variants"].values())
     res["caught_without_bytes"] = {k: [c for c in v.get("caught_by", []) if c != "bytes"]
@@ -805,6 +879,8 @@ def _wrong_summary(rows, texts):
             by.add("bytes")
         if r["pass_text"] is False:
             by.add("text")
+        if r.get("no_baseline"):
+            by.add("no_baseline")
     rel = [r["ratio_vs_base"] for r in rows if r["ratio_vs_base"] is not None]
     return {"caught_by": sorted(by), "ratios": [round(r["ratio"], 4) for r in rows],
             "ratio_vs_base": [round(v, 3) for v in rel], "ratio_vs_base_max": max(rel, default=None),
@@ -1109,15 +1185,19 @@ def pass_flops(hw, L, blocks=42, D=D, hidden=HIDDEN, lat=LAT):
 
 
 def cmd_time(a):
+    """통과 시간(corerun --perf 안에서): 조건·비조건 통과를 a.repeat번씩. --buckets g면 버킷 경로. 부하 평균을 같이 적는다."""
     from nkidnn.models.multicore import _chip_temps
-    runner, dev = chip_runner(a.constants)
+    runner, dev = chip_runner(a.constants, a.buckets)
     w = runner.wiring
     image = a.images[0]
     cap = mc.load_capture(image)
     si = cap["steps"].index(a.step)
     x, t = cap["x"][si], cap["timesteps"][si].reshape(1)
     ctxs = _contexts(w, image.split("_")[0])
-    res = {"image": image, "constants": a.constants}
+    with open("/proc/loadavg") as f:
+        load0 = f.read().split()[:3]
+    res = {"image": image, "constants": a.constants, "buckets": a.buckets, "kernel_files": mc.kernel_files_hash(),
+           "loadavg_before": load0}
     for kind, skip, n in (("cond", (), 42), ("uncond", (22,), 41)):
         runner.forward_cpu(x, t, ctxs[kind], skip_blocks=skip)          # 데우기(커널 적재)
         temps0 = _chip_temps()
@@ -1130,10 +1210,14 @@ def cmd_time(a):
         fl = pass_flops(4096, L, blocks=n)
         med = sorted(ts)[len(ts) // 2]
         res[kind] = {"ms": [round(v, 2) for v in ts], "median_ms": round(med, 2), "min_ms": round(min(ts), 2), "L": L,
+                     "Lb": ctxs[kind].bucket.length,
+                     "tflop_computed": pass_flops(4096, ctxs[kind].bucket.length, blocks=n) / 1e12,   # 채운 토큰 포함
                      "blocks": n, "tflop": fl / 1e12, "util_median": fl / (med / 1e3) / 157.2e12,
                      "util_min": fl / (min(ts) / 1e3) / 157.2e12, "ideal_ms": fl / 157.2e12 * 1e3,
                      "temps_before": temps0, "temps_after": _chip_temps()}
         mc.log(kind, res[kind])
+    with open("/proc/loadavg") as f:
+        res["loadavg_after"] = f.read().split()[:3]
     mc.write_json(R / f"time{a.tag}.json", res)
 
 
@@ -1147,7 +1231,12 @@ def main():
     p.add_argument("--tags", nargs=2, default=None)
     p.add_argument("--files", nargs="+", default=None, help="compare: pass 출력 파일 쌍(버킷 경로, 정확한 길이 경로)들")
     p.add_argument("--baseline", default=None, help="pass: 기준 기록 json(기본 이 스크립트 옆 moss_pass_baseline.json)")
-    p.add_argument("--save-baseline", action="store_true", help="pass: 이번 행을 기준 기록에 쓴다")
+    p.add_argument("--save-baseline", action="store_true", help="pass: 판정을 통과하면 이번 행을 기준 기록에 쓴다")
+    p.add_argument("--allow-no-baseline", action="store_true",
+                   help="pass: 기준이 없는 행을 실패로 하지 않는다(처음 기록할 때만)")
+    p.add_argument("--force", action="store_true",
+                   help="pass --save-baseline: 코드가 바뀐 재기록에서 예전 기준 대비 1.15배를 넘어도 쓴다(기록에 forced)")
+    p.add_argument("--allow-partial", action="store_true", help="compare: 한쪽 파일에만 있는 경우를 허용한다")
     p.add_argument("--no-text-check", action="store_true", help="pass: 칩 텍스트 경로 대 FP32 계약 계산 대조를 끈다")
     p.add_argument("--name", default=None, help="compare: 결과 파일 이름(확장자 없이)")
     p.add_argument("--outdir", default="m_t1", help="결과 폴더(~/nkidnn/out/moss/<outdir>)")
