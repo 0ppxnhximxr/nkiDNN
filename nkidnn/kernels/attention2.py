@@ -262,18 +262,32 @@ def a2_window_limit(tk, v_absmax=1.0):
     return min(A2_LN_BF16_MAX, A2_LN_FP32_MAX - math.log(max(1, int(tk))) - math.log(max(1.0, float(v_absmax))))
 
 
-def a2_check_window(den, over=None, tk=None, v_absmax=1.0, low=A2_LOGDEN_MIN):
+def a2_check_window(den, over=None, tk=None, v_absmax=1.0, low=A2_LOGDEN_MIN, valid=None):
     """check=True(와 check_over=True)로 받은 den [G, Tq], over [G, Tq]가 창 안인지 본다. 어기면 ValueError.
-    반환 dict: logden_min, logden_max, over_max, U(tk를 주면), 여유(아래 = logden_min - low, 위 = U - over_max)."""
+    반환 dict: logden_min, logden_max, over_max, U(tk를 주면), 여유(아래 = logden_min - low, 위 = U - over_max), n_rows.
+
+    계약: 판정에는 유효 query 행만 넣는다. 호출자가 유효 행만 잘라 넘기거나 valid를 준다. 채운 query 행(키 마스크의 버킷
+    채움 등)의 분모·초과는 커널이 계산하지만 쓰이지 않는 값이라, 그대로 넣으면 창을 어기지 않았는데 위반으로 나올 수 있다.
+    valid: bool 배열(1이 유효), den과 같은 모양이거나 [Tq](모든 head에 같은 행) 또는 [G, 1]처럼 넓혀 맞출 수 있는 모양.
+        None이면 모든 행을 본다(예전과 같다).
+    """
     import numpy as np
     d = np.asarray(den, dtype=np.float64)
-    with np.errstate(divide="ignore"):
+    o = None if over is None else np.asarray(over, dtype=np.float64)
+    if valid is not None:
+        m = np.broadcast_to(np.asarray(valid, dtype=bool), d.shape)
+        d = d[m]
+        if o is not None:
+            o = o[np.broadcast_to(np.asarray(valid, dtype=bool), o.shape)]
+    with np.errstate(divide="ignore", invalid="ignore"):
         ld = np.log(d)
     res = {"logden_min": float(np.min(ld)) if np.all(np.isfinite(ld)) else float("-inf"),
            "logden_max": float(np.max(ld)) if np.all(np.isfinite(ld)) else float("inf"),
-           "finite": bool(np.all(np.isfinite(d)) and np.all(d > 0))}
-    if over is not None:
-        res["over_max"] = float(np.max(np.asarray(over, dtype=np.float64)))
+           "finite": bool(np.all(np.isfinite(d)) and np.all(d > 0)),
+           "n_rows": int(d.size)}
+    if o is not None:
+        res["over_max"] = float(np.max(o)) if np.all(np.isfinite(o)) else float("inf")
+        res["finite"] = res["finite"] and bool(np.all(np.isfinite(o)))
     if tk is not None:
         res["U"] = a2_window_limit(tk, v_absmax)
     res["margin_low"] = res["logden_min"] - low

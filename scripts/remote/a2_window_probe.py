@@ -25,8 +25,12 @@ lo20(score_max = C' - 20: 넘치게 한 틀린 변형), hi40(C' + 40: 밑넘치�
     mix38   K2-T4의 블록 38 꼴: 특수 query 절반은 upP44.8, 절반은 loF-30.5.
     vB{V}_{X}  upA{X}에 v의 앞 8 특징을 모든 키에서 V로(분자 = N e^X V: 분자 쪽 한계 88.72 - ln N - ln V).
 판정(입력 x 변형): 출력 전체가 유한, 고른 행(특수 query 전부 + 보통 query 48개, head 전부)의 fp64 기준 대비 상대 L2가
-BF16 모사(torch CPU flash 꼴)의 1.5배 이하(특수 행만으로도: 1.5배 또는 2^-8 중 큰 값 이하). check 변형은 over·log 분모가
-호스트 계산과 맞는지도 본다. 특수 query의 실제 초과·log 분모(bf16로 반올림된 입력으로 호스트가 계산)를 같이 적는다.
+BF16 모사(torch CPU flash 꼴)의 1.5배 이하(특수 행만으로도: 1.5배 또는 2^-8 중 큰 값 이하)면 accurate. check 변형은 감시
+출력(over, log 분모)이 고른 행 전부에서 유한하고 호스트 계산과 OVER_TOL(1e-3)·LOGDEN_TOL(0.02) 안이면 monitor_ok.
+게이트(gate_fail, 하나라도 있으면 종료 코드 1): 약속 안의 입력(log 분모 >= -60, 초과 <= U)인데 출력이 틀림(base·check),
+check에서 출력이 맞거나 약속 안인데 감시 출력이 틀림(비유한 포함), check 출력이 base와 바이트로 다름. 약속 밖 입력과 틀린
+변형(lo20, hi40)은 깨지는 지점을 재는 기록이라 게이트에 넣지 않는다. 특수 query의 실제 초과·log 분모(bf16로 반올림된
+입력으로 호스트가 계산)를 같이 적는다.
 """
 
 import argparse
@@ -48,6 +52,11 @@ from nkidnn.kernels import attention2 as a2mod  # noqa: E402
 
 BF16 = ml_dtypes.bfloat16
 LN2 = math.log(2.0)
+# check 변형의 감시 출력(over, log 분모) 판정 한계. 고치지 않은 판(커밋 2ab0aa7)의 칩 창 검사 138행에서 over 오차는 모든
+# 행에서 0(소수 넷째 자리까지), log 분모 오차는 출력이 맞은 104행에서 최대 0.010이었다(분모는 bf16로 반올림한 P를 fp32로
+# 더한 값이라 fp64 정확값과 그만큼 다르다). 한계는 그 값의 두 배 남짓으로 둔다. 비유한 값은 실패다.
+OVER_TOL = 1e-3
+LOGDEN_TOL = 0.02
 SHAPES = {   # 이름: (head, N, 마스크 꼬리, 유효 텍스트)
     "n4224": (24, 4224, None, None),
     "n4224m": (24, 4224, 128, 62),
@@ -274,8 +283,13 @@ def summary(path):
                 eq = [r.get("bytes_equal_base") for r in vs]
                 good = [r for r in vs if r["accurate"]]
                 print(f"    check 출력 = base 바이트 동일 {sum(1 for x in eq if x)}/{len(eq)}; 맞는 입력 {len(good)}개에서 "
-                      f"over 오차 최대 {max((r.get('over_abs_err') or 0) for r in good)}, log 분모 오차 최대 "
-                      f"{max((r.get('logden_abs_err') or 0) for r in good if r.get('logden_abs_err') is not None)}")
+                      f"over 오차 최대 {max([r.get('over_abs_err') or 0 for r in good] or [0])}, log 분모 오차 최대 "
+                      f"{max([r.get('logden_abs_err') for r in good if r.get('logden_abs_err') is not None] or [0])}, "
+                      f"감시 판정 실패(비유한 포함) {sum(1 for r in good if r.get('monitor_ok') is False)}")
+            if any("pass" in r for r in vs):
+                gf = [r for r in vs if not r.get("pass", True)]
+                print(f"    게이트 통과 {len(vs) - len(gf)}/{len(vs)}" +
+                      ("; 실패: " + ", ".join(f"{r['input']}{r['gate_fail']}" for r in gf) if gf else ""))
         # 깨지는 지점: base 변형에서 입력 계열마다 처음 accurate가 아닌 값과 계산 한계
         base = {r["input"]: r for r in rs if r["variant"] == "base"}
         for fam, vals in (("upP", UP_PEAK), ("upA", UP_ALL), ("loF", LO_FLAT), ("loP", LO_PEAK)):
@@ -303,10 +317,46 @@ def summary(path):
     return 0
 
 
+def checkfn():
+    """a2_check_window의 valid(유효 query 행) 확인: 채운 query 행에 극단 값(log 분모 -92, 초과 200)을 둔 합성 den·over로
+    마스크를 주면 통과하고 주지 않으면 위반(ValueError)이어야 한다. 비유한 over도 위반이어야 한다."""
+    G, Tq, n_valid, tk = 2, 1152, 1090, 1152
+    rng = np.random.default_rng(0)
+    den = np.exp(rng.uniform(-30.0, 4.0, size=(G, Tq)))
+    over = rng.uniform(-10.0, 30.0, size=(G, Tq))
+    den[:, n_valid:] = 1e-40
+    over[:, n_valid:] = 200.0
+    valid = np.arange(Tq) < n_valid
+    out = {}
+    try:
+        res = a2mod.a2_check_window(den, over, tk=tk, valid=valid)
+        out["masked"] = dict(ok=True, logden_min=round(res["logden_min"], 3), over_max=round(res["over_max"], 3),
+                             U=round(res["U"], 3), n_rows=res["n_rows"])
+    except ValueError as e:
+        out["masked"] = dict(ok=False, err=str(e)[:200])
+    try:
+        a2mod.a2_check_window(den, over, tk=tk)
+        out["unmasked"] = dict(ok=True)
+    except ValueError as e:
+        out["unmasked"] = dict(ok=False, err=str(e)[:160])
+    o2 = over.copy()
+    o2[0, 5] = float("nan")
+    try:
+        a2mod.a2_check_window(den, o2, tk=tk, valid=valid)
+        out["nonfinite_over"] = dict(ok=True)
+    except ValueError as e:
+        out["nonfinite_over"] = dict(ok=False, err=str(e)[:120])
+    expected = out["masked"]["ok"] and not out["unmasked"]["ok"] and not out["nonfinite_over"]["ok"]
+    out["as_expected"] = bool(expected)
+    print(json.dumps(out), flush=True)
+    return 0 if expected else 1
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["sim", "compile", "device", "summary"], required=True,
-                   help="summary: --out의 JSONL을 꼴·입력·변형별 표와 깨지는 지점으로 요약한다")
+    p.add_argument("--mode", choices=["sim", "compile", "device", "summary", "checkfn"], required=True,
+                   help="summary: --out의 JSONL을 꼴·입력·변형별 표와 깨지는 지점으로 요약한다. checkfn: 호스트 도우미 "
+                        "a2_check_window의 유효 행 마스크를 합성 입력으로 확인한다(칩·시뮬레이터 없음)")
     p.add_argument("--shape", default="n4224")
     p.add_argument("--variants", default="base,check,lo20,hi40")
     p.add_argument("--inputs", default=",".join(DEFAULT_INPUTS))
@@ -318,6 +368,8 @@ def main():
     a = p.parse_args()
     if a.mode == "summary":
         return summary(os.path.expanduser(a.out))
+    if a.mode == "checkfn":
+        return checkfn()
     G, N, tail, valid_txt = SHAPES[a.shape]
     n_valid = N if tail is None else N - tail + valid_txt
     mask = None
@@ -346,6 +398,7 @@ def main():
 
     rng = np.random.default_rng(12345)
     out_f = open(os.path.expanduser(a.out), "a") if a.out else None
+    n_gate_fail = 0
     for name in inputs:
         t0 = time.time()
         (q, k, v), spec, types = make_input(name, G, N, n_valid, cprime, a.seed)
@@ -413,18 +466,42 @@ def main():
                     k_logden = np.log(den[:, rows])
                 k_over = ov[:, rows]
                 ref_over = h_over_pad if mask is not None else h_over
-                r.update(k_over_max=round(float(np.nanmax(k_over[:, :ns])), 3),
-                         k_logden_min=round(float(np.nanmin(k_logden[:, :ns])), 3),
-                         over_abs_err=round(float(np.nanmax(np.abs(k_over - ref_over))), 4),
-                         logden_abs_err=round(float(np.nanmax(np.abs(k_logden - h_logden))), 4)
-                         if np.isfinite(k_logden).all() else None)
+                # 감시 출력 판정: 고른 행(모두 유효 query) 전부가 유한하고 호스트 계산과 한계 안에서 맞아야 한다
+                mon_fin = bool(np.isfinite(k_over).all() and np.isfinite(k_logden).all())
+                with np.errstate(invalid="ignore"):
+                    over_err = float(np.max(np.abs(k_over - ref_over))) if mon_fin else float("inf")
+                    ld_err = float(np.max(np.abs(k_logden - h_logden))) if mon_fin else float("inf")
+                r.update(k_over_max=round(float(np.nanmax(k_over[:, :ns])), 3) if np.isfinite(k_over[:, :ns]).any() else None,
+                         k_logden_min=round(float(np.nanmin(k_logden[:, :ns])), 3)
+                         if np.isfinite(k_logden[:, :ns]).any() else None,
+                         over_abs_err=round(over_err, 6) if mon_fin else None,
+                         logden_abs_err=round(ld_err, 6) if mon_fin else None,
+                         monitor_finite=mon_fin,
+                         monitor_nonfinite=int((~np.isfinite(k_over)).sum() + (~np.isfinite(k_logden)).sum()),
+                         monitor_ok=bool(mon_fin and over_err <= OVER_TOL and ld_err <= LOGDEN_TOL))
+            # 게이트: 약속 안의 입력(log 분모 >= -60, 초과 <= U)은 출력이 맞아야 하고(base·check), check는 출력이 맞거나
+            # 약속 안이면 감시 출력도 맞아야 하며 출력이 base와 바이트까지 같아야 한다. 약속 밖 입력의 출력과 틀린 변형
+            # (lo20, hi40)은 기록만 한다(깨지는 지점을 재는 입력이다).
+            r["in_promise"] = bool(r["host_logden_min"] >= a2mod.A2_LOGDEN_MIN and r["host_over_max"] <= r["U"])
+            fails = []
+            if var in ("base", "check") and r["in_promise"] and not r["accurate"]:
+                fails.append("output")
+            if var == "check":
+                if (r["in_promise"] or r["accurate"]) and not r.get("monitor_ok", False):
+                    fails.append("monitor")
+                if r.get("bytes_equal_base") is False:
+                    fails.append("check_bytes")
+            r["gate_fail"] = fails
+            r["pass"] = not fails
+            n_gate_fail += bool(fails)
             print(json.dumps(r), flush=True)
             if out_f:
                 out_f.write(json.dumps(r) + "\n")
                 out_f.flush()
     if out_f:
         out_f.close()
-    return 0
+    print(json.dumps({"gate_summary": True, "shape": a.shape, "n_gate_fail": n_gate_fail}), flush=True)
+    return 1 if n_gate_fail else 0
 
 
 if __name__ == "__main__":
