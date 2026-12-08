@@ -21,8 +21,15 @@
 #         코어를 쥔 채로 칩을 기다리지 않으므로, 칩을 독점한 측정과 서로 기다리는 일이 없다.
 #   측정: 문 -> 칩 잠금(독점). 코어 잠금은 잡지 않는다(칩을 독점하면 도는 일반 작업이 없다).
 #
+# 호스트 CPU: 잠금은 칩만 비운다. 다른 작업의 컴파일은 측정 중에도 호스트 CPU를 쓴다(부하 평균 30~50이던 때가 있다).
+# 그래서 측정은 물리 코어 둘(기본 CPU 0,1,6,7)을 따로 쓴다. 측정이 도는 동안 이 사용자의 다른 프로세스는 나머지 CPU로
+# 옮기고(taskset. 새로 뜨는 프로세스도 10초마다 옮긴다), 측정이 끝나면 되돌린다. 멈추는 프로세스는 없다.
+#
 # 환경 변수: NKIDNN_PERF_REST(마지막 일반 작업이 끝난 뒤 쉬는 초, 기본 90), NKIDNN_PERF_PERIOD(창 주기 초, 기본 1800),
-# NKIDNN_PERF_WINDOW(창 길이 초, 기본 600), NKIDNN_PERF_NOW=1(창을 기다리지 않는다), NKIDNN_LOCK_DIR(잠금 폴더).
+# NKIDNN_PERF_WINDOW(창 길이 초, 기본 600), NKIDNN_PERF_NOW=1(창을 기다리지 않는다), NKIDNN_LOCK_DIR(잠금 폴더),
+# NKIDNN_PERF_CPUS(측정이 쓸 CPU 목록, 기본 "0,1,6,7". 빈 값이면 CPU를 나누지 않는다),
+# NKIDNN_OTHER_CPUS(그동안 다른 프로세스가 쓸 CPU 목록, 기본 "2-5,8-11"),
+# NKIDNN_PERF_PGREP(옮길 프로세스를 이 pgrep -f 패턴으로 좁힌다. 시험용).
 set -euo pipefail
 
 perf=0
@@ -53,6 +60,55 @@ period="${NKIDNN_PERF_PERIOD:-1800}"
 window="${NKIDNN_PERF_WINDOW:-600}"
 rest="${NKIDNN_PERF_REST:-90}"
 marker="$locks/perf.$$.q"
+perf_cpus="${NKIDNN_PERF_CPUS-0,1,6,7}"
+other_cpus="${NKIDNN_OTHER_CPUS:-2-5,8-11}"
+n_cpu="$(nproc --all)"
+all_cpus="0-$(( n_cpu - 1 ))"
+watcher=""
+
+# CPU 목록("0,1,6-7") -> taskset -p가 찍는 16진 마스크
+cpu_mask() {
+    local m=0 part a b c
+    for part in ${1//,/ }; do
+        a="${part%%-*}"; b="${part##*-}"
+        for c in $(seq "$a" "$b"); do m=$(( m | (1 << c) )); done
+    done
+    printf '%x' "$m"
+}
+
+user_pids() {
+    if [ -n "${NKIDNN_PERF_PGREP:-}" ]; then
+        pgrep -u "$(id -u)" -f "$NKIDNN_PERF_PGREP" || true
+    else
+        pgrep -u "$(id -u)" || true
+    fi
+}
+
+# 마스크가 from인 이 사용자의 프로세스를 to 목록으로 옮긴다. 측정 명령의 프로세스(마스크가 측정용)는 건드리지 않는다.
+move_cpus() {
+    local from="$1" to="$2" p cur
+    for p in $(user_pids); do
+        cur="$(taskset -p "$p" 2>/dev/null | awk '{print $NF}')" || continue
+        if [ "$cur" = "$from" ]; then
+            taskset -a -p -c "$to" "$p" >/dev/null 2>&1 || true
+        fi
+    done
+}
+
+reserve_cpus() {
+    [ -n "$perf_cpus" ] || return 0
+    local full; full="$(cpu_mask "$all_cpus")"
+    move_cpus "$full" "$other_cpus"
+    # 측정 중에 새로 뜬 프로세스도 옮긴다.
+    ( while :; do sleep 10; move_cpus "$full" "$other_cpus"; done ) &
+    watcher=$!
+}
+
+release_cpus() {
+    [ -n "$perf_cpus" ] || return 0
+    if [ -n "$watcher" ]; then kill "$watcher" 2>/dev/null || true; wait "$watcher" 2>/dev/null || true; fi
+    move_cpus "$(cpu_mask "$other_cpus")" "$all_cpus"
+}
 
 in_window() {
     [ $(( $(date +%s) % period )) -lt "$window" ]
@@ -75,6 +131,7 @@ perf_pending() {
 
 cleanup() {
     if [ "$perf" = 1 ]; then
+        if [ "${reserved:-0}" = 1 ]; then release_cpus; fi
         rm -f "$marker"
     elif [ "${held:-0}" = 1 ]; then
         date +%s > "$locks/last_normal"
@@ -113,6 +170,8 @@ if [ "$perf" = 1 ]; then
     flock -u 7
     exec 7>&-
     held=1
+    reserved=1
+    reserve_cpus
     # 마지막 일반 작업이 끝난 때부터 rest초가 지나야 잰다. 측정끼리는 이어서 돈다.
     t_last=0
     [ -s "$locks/last_normal" ] && t_last="$(cat "$locks/last_normal")"
@@ -146,7 +205,11 @@ fi
 
 export NEURON_RT_VISIBLE_CORES="$cores"
 set +e
-"$@"
+if [ "$perf" = 1 ] && [ -n "$perf_cpus" ]; then
+    taskset -c "$perf_cpus" "$@"
+else
+    "$@"
+fi
 rc=$?
 set -e
 exit "$rc"
