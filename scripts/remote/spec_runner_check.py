@@ -225,7 +225,7 @@ def cmd_warm(a):
                     mods = w.timestep_modulation(t)
                     patches_T, grid, _ = w.patchify_cpu(x)
                     x_T = w.embed(patches_T)
-                    skey = (x_T.shape[1] // x.shape[0], x.shape[0], w.n_ctx(kv))
+                    skey = (x_T.shape[1] // x.shape[0], x.shape[0], w.n_ctx(kv), 0)
                     sch = r.schedules(*skey)
                     y = r._block(blk, x_T, sch[blk], mods, kv, grid, skey)
                 torch.neuron.synchronize()
@@ -370,7 +370,7 @@ def cmd_bcheck(a):
                 t0 = time.time()
                 try:
                     done = r.check_barriers(x_T, B, mods, kv, grid, blocks)
-                    skey = (x_T.shape[1] // B, B, w.n_ctx(kv))
+                    skey = (x_T.shape[1] // B, B, w.n_ctx(kv), 0)
                     info = {"segments": len(done), "compiled": sum(not c["cached"] for c in done),
                             "keys": len({c["key"] for c in done}), "seconds": round(time.time() - t0, 1),
                             "rungs": sorted({r.schedules(*skey)[i].rung for i in (blocks or range(w.num_blocks))}),

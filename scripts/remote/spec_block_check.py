@@ -614,7 +614,13 @@ def cmd_sim_gate(a):
            plan=BlockPlan(stages=(StagePlan(half=0, kernel="attn_front_fm", params=(("eps", 1e-5),)),)
                           + plan.stages[1:], barriers=plan.barriers, mask_tail=0))
     masked = dataclasses.replace(spec, halves=(dataclasses.replace(spec.halves[0], key_mask=True),) + spec.halves[1:])
-    expect("key_mask_not_yet", NotImplementedError, spec=masked, plan=plan)
+    expect("key_mask_tensor_missing", ValueError, spec=masked, plan=plan)
+    expect("key_mask_without_masked_half", ValueError, key_mask=np.ones((inp["B"], inp["x"].shape[1] // inp["B"]),
+                                                                         np.float32))
+    masked_cross = dataclasses.replace(spec, halves=(spec.halves[0], dataclasses.replace(spec.halves[1], key_mask=True),
+                                                      spec.halves[2]))
+    expect("key_mask_on_cross", NotImplementedError, spec=masked_cross, plan=plan)
+    expect("key_mask_shape", ValueError, spec=masked, plan=plan, key_mask=np.ones((inp["B"], 64), np.float32))
     expect("x_dim_mismatch", AssertionError, spec=dataclasses.replace(spec, dim=spec.dim + 128))
     expect("missing_slot", ValueError, h2_w2=None)
     expect("extra_slot", ValueError, h0_cb=args["h1_cb"])
@@ -844,6 +850,234 @@ def cmd_barrier_check(a):
 
 # ---------------------------------------------------------------- gate형 FFN 블록을 칩에서(nki.execute)
 
+# ---------------------------------------------------------------- 키 마스크(MOSS 꼴 블록, L-T5a)
+
+MOSS_D, MOSS_HEADS, MOSS_DH, MOSS_H = 3072, 24, 128, 8192
+
+
+def moss_like_spec(key_mask, residual="fp32"):
+    """MOSS 결합 블록 꼴: 셀프 어텐션(RMSNorm, q·k RMSNorm, split-half RoPE) + SiTU gate형 FFN, fp32 잔차."""
+    return BlockSpec(dim=MOSS_D, residual=residual, halves=(
+        AttnHalf(kind="self", heads=MOSS_HEADS, kv_heads=MOSS_HEADS, head_dim=MOSS_DH, norm="rms", norm_eps=EPS,
+                 qk_norm="rms", qk_norm_eps=EPS, rope="split_half", qkv_bias=False, out_bias=False,
+                 key_mask=key_mask, softmax_scale=None, fused=False),
+        FfnHalf(norm="rms", norm_eps=EPS, hidden=MOSS_H, kind="glu", act="situ", act_params=(4.0, 25.0), bias=False)))
+
+
+def mask_inputs(n_img, bucket, pad, seed=0):
+    """채운 실행의 입력(numpy). 토큰 [이미지 n_img | 텍스트 bucket], 끝 pad개가 채움(마스크 0). 채운 토큰의 x와 RoPE
+    값도 0이 아닌 값으로 둔다(마스크가 정말 빼는지 보려고)."""
+    from nkidnn.kernels.ffn_glu import glu_kernel_args
+    rng = np.random.default_rng(seed)
+    D, F, dh = MOSS_D, MOSS_HEADS * MOSS_DH, MOSS_DH
+    L = n_img + bucket
+    x = (rng.standard_normal((D, L)) * 30.0).astype(np.float32)
+    ang = rng.uniform(-math.pi, math.pi, size=(L, dh // 2))
+    rope = attn_rope_table_fm(np.stack([np.cos(ang), np.sin(ang)]).astype(np.float32))
+    sc0, sh0, ga0 = mods(rng, 1, D)
+    sa = {"s1p": s1p(sc0), "shift": sh0, "gate": ga0}
+    wq, wk, wv, wo = weight(rng, F, D), weight(rng, F, D), weight(rng, F, D), weight(rng, D, F)
+    qn = bf_vals(1.0 + 0.2 * rng.standard_normal(dh))
+    kn = bf_vals(1.0 + 0.2 * rng.standard_normal(dh))
+    sa.update(wq=attn_tile_qk_weight(bf(wq), dh), wk=attn_tile_qk_weight(bf(wk), dh), wv=attn_tile_v_weight_tm(bf(wv)),
+              wo=attn_tile_weight(bf(wo)), qn=qn, kn=kn)
+    sc, sh, ga = mods(rng, 1, D)
+    ga_ = glu_kernel_args(weight(rng, MOSS_H, D), weight(rng, MOSS_H, D), weight(rng, D, MOSS_H))
+    ff = {"s1p": s1p(sc), "shift": sh, "gate": ga, "w1": ga_["w_ug_t"], "w2": ga_["w_d_t"]}
+    mask = np.ones((1, L), np.float32)
+    mask[0, L - pad:] = 0.0
+    return {"x": x, "rope": rope, "sa": sa, "ff": ff, "mask": mask, "n_img": n_img, "bucket": bucket, "pad": pad,
+            "L": L, "valid": L - pad, "c_self": self_score_max(qn, kn, dh)}
+
+
+def mask_regarbage(mi, seed=99):
+    """채운 토큰의 x와 RoPE 값만 다른 값으로 바꾼 입력(유효 토큰과 마스크는 그대로)."""
+    rng = np.random.default_rng(seed)
+    out = dict(mi)
+    x = mi["x"].copy()
+    x[:, mi["valid"]:] = (rng.standard_normal((x.shape[0], mi["L"] - mi["valid"])) * 1000.0).astype(np.float32)
+    rope = mi["rope"].copy()
+    ang = rng.uniform(-math.pi, math.pi, size=(rope.shape[1], mi["L"] - mi["valid"]))
+    rope[0, :, mi["valid"]:] = np.cos(ang)
+    rope[1, :, mi["valid"]:] = np.sin(ang)
+    out.update(x=x, rope=rope)
+    return out
+
+
+def mask_gen_args(mi, valid_only):
+    """block_gen_fm 인자. valid_only면 채운 토큰을 뺀 실행(x, RoPE 앞 valid열, 마스크 없음)."""
+    n = mi["valid"] if valid_only else mi["L"]
+    a = {"x_T": np.ascontiguousarray(mi["x"][:, :n]), "rope_T": np.ascontiguousarray(mi["rope"][:, :, :n])}
+    for k_, v_ in mi["sa"].items():
+        a[f"h0_{k_}"] = v_
+    for k_, v_ in mi["ff"].items():
+        a[f"h1_{k_}"] = v_
+    if not valid_only:
+        a["key_mask"] = mi["mask"]
+    return a
+
+
+def mask_plan(spec, mi, n_tokens, tail, path, lnc):
+    from nkidnn.kernels.block_gen import simple_plan
+    c = mi["c_self"] if path == "fast" else None
+    return simple_plan(spec, score_max={0: c}, n_tokens=n_tokens, n_cores=lnc, mask_tail=tail)
+
+
+def mask_manual(mi, mode, front_mask, attn_mask, tail, path):
+    """틀린 변형용: 단계 커널을 따로 부르고 마스크를 앞단·어텐션에 골라 넘긴다(채운 실행)."""
+    from nkidnn.kernels.attention2 import attention2_fm
+    from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+    from nkidnn.kernels.ffn_glu import ffn_glu_fm
+    sa, ff = mi["sa"], mi["ff"]
+    mt = None if tail == mi["L"] else tail
+    mk = {"key_mask": mi["mask"], "mask_tail": mt}
+    q, k, v = call(attn_front_fm, mode, dict(x_T=mi["x"], scale1p=sa["s1p"], shift=sa["shift"], wq_t=sa["wq"],
+                                             wk_t=sa["wk"], wv_t=sa["wv"], q_norm_w=sa["qn"], k_norm_w=sa["kn"],
+                                             rope_T=mi["rope"], **(mk if front_mask else {})),
+                   dict(head_dim=MOSS_DH, eps=EPS, norm_eps=EPS, x_norm="rms"))
+    c = mi["c_self"] if path == "fast" else None
+    o = call(attention2_fm, mode, dict(q_T=q, k_T=k, v=v, **(mk if attn_mask else {})),
+             dict(heads=MOSS_HEADS, score_max=c))
+    x = call(attn_back_fm, mode, dict(x_T=mi["x"], o_T=o, gate=sa["gate"], wo_t=sa["wo"]), {})
+    return call(ffn_glu_fm, mode, dict(x_T=x, scale1p=ff["s1p"], shift=ff["shift"], gate=ff["gate"], w_ug_t=ff["w1"],
+                                       w_d_t=ff["w2"]),
+                dict(act="situ", act_params=(4.0, 25.0), norm="rms", eps=EPS))
+
+
+def _valid_diff(y_pad, y_valid, valid):
+    a = np.asarray(y_pad)[:, :valid].astype(np.float64)
+    b = np.asarray(y_valid).astype(np.float64)
+    ra = np.ascontiguousarray(np.asarray(y_pad)[:, :valid]).view(np.uint32)
+    rb = np.ascontiguousarray(np.asarray(y_valid)).view(np.uint32)
+    return {"bytes_equal": bool(ra.shape == rb.shape and (ra == rb).all()), "n_diff": int((ra != rb).sum()),
+            "max_abs": float(np.abs(a - b).max()),
+            "rel_l2": float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30)),
+            "finite": bool(np.isfinite(a).all())}
+
+
+def mask_neff(a, mi, sp_m, sp_p, lnc):
+    """칩 확인을 컴파일(코어 없음, --mode compile)과 실행(코어, --mode neff)으로 나눈다. 구성마다 NEFF 둘(채움 + 마스크,
+    유효 토큰만)을 <neff-root>/<path>_{masked,valid}/kernel.neff에 두고, 실행은 nrtpy로 한 번씩 돌려 대조한다."""
+    from nkidnn.kernels.block_gen import barrier_check, block_gen_fm
+    root = os.path.expanduser(a.neff_root)
+    rows, bad = [], []
+    for path in a.paths.split(","):
+        runs = {"masked": (mask_gen_args(mi, False), sp_m, mask_plan(sp_m, mi, mi["L"], a.bucket, path, lnc)),
+                "valid": (mask_gen_args(mi, True), sp_p, mask_plan(sp_p, mi, mi["valid"], 0, path, lnc))}
+        if a.mode == "compile":
+            for name, (args, spec, plan) in runs.items():
+                t0 = time.time()
+                barrier_check(block_gen_fm, {**args, "spec": spec, "plan": plan},
+                              artifacts_dir=os.path.join(root, f"{path}_{name}"), checker=a.checker)
+                print(json.dumps({"compiled": f"{path}_{name}", "checker": a.checker,
+                                  "seconds": round(time.time() - t0, 1)}), flush=True)
+            continue
+        from nrtpy import NrtpyModel, NrtpyTensor
+        outs = {}
+        for name, (args, spec, plan) in runs.items():
+            m = NrtpyModel.load_from_neff(os.path.join(root, f"{path}_{name}", "kernel.neff"))
+            feed = {t: NrtpyTensor.from_numpy(np.ascontiguousarray(args[t]), name=t) for t in m.input_tensors_info}
+            out = m.allocate_output_tensors()
+            m.benchmark(inputs=feed, outputs=out, warmup_iter=0, benchmark_iter=1, mode="device")
+            outs[name] = next(iter(out.values())).numpy()
+        d = _valid_diff(outs["masked"], outs["valid"], mi["valid"])
+        row = {"mode": "chip", "lnc": lnc, "path": path, "variant": "gen", "wrong": False, "n_img": a.n_img,
+               "bucket": a.bucket, "pad": a.pad, "tail": a.bucket,
+               "ok": d["finite"] and (d["bytes_equal"] if a.strict else d["rel_l2"] < 1e-4), **d}
+        rows.append(row)
+        if not row["ok"]:
+            bad.append(path)
+        print("RESULT " + json.dumps(row), flush=True)
+    if a.mode == "neff":
+        print(json.dumps({"summary": {"mode": "chip", "lnc": lnc, "checked": len(rows), "failed": bad}}), flush=True)
+        if a.out:
+            os.makedirs(os.path.dirname(os.path.abspath(os.path.expanduser(a.out))), exist_ok=True)
+            with open(os.path.expanduser(a.out), "a") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+    return 0 if not bad else 1
+
+
+def cmd_mask_check(a):
+    """MOSS 꼴 블록(fp32 잔차)에 텍스트 채움을 넣은 실행(key_mask, mask_tail)의 유효 토큰 출력을 채움 없이 유효 토큰만
+    넣은 실행과 대조한다. 변형:
+      gen      block_gen_fm(마스크) 대 block_gen_fm(유효 토큰만)
+      stages   run_stages(마스크) 대 같은 기준
+      front_only / attn_only / tail_short: 틀린 변형(앞단만 마스크, 어텐션만 마스크, mask_tail을 한 타일 짧게). 차이가
+               커야 한다(검증의 검증)
+    --mode sim이면 nki.simulate, chip이면 nki.execute. 결과는 JSON 줄(RESULT)."""
+    from nkidnn.kernels.block_gen import block_gen_fm, check_key_mask, run_stages
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
+    mi = mask_inputs(a.n_img, a.bucket, a.pad, a.seed)
+    check_key_mask(mi["mask"], a.bucket)
+    sp_m, sp_p = moss_like_spec(True), moss_like_spec(False)
+    if a.mode in ("compile", "neff"):
+        return mask_neff(a, mi, sp_m, sp_p, lnc)
+    rows, bad = [], []
+    runner = (lambda k, *p, **kw: nki.simulate(k)(*p, **kw)) if a.mode == "sim" else \
+        (lambda k, *p, **kw: nki.execute(k, *p, **kw))
+    for path in a.paths.split(","):
+        plan_p = mask_plan(sp_p, mi, mi["valid"], 0, path, lnc)
+        t0 = time.time()
+        y_valid = np.asarray(runner(block_gen_fm, **mask_gen_args(mi, True), spec=sp_p, plan=plan_p))
+        t_valid = time.time() - t0
+        for v in a.variants.split(","):
+            t0 = time.time()
+            tail = a.bucket
+            if v == "gen":
+                y = runner(block_gen_fm, **mask_gen_args(mi, False), spec=sp_m,
+                           plan=mask_plan(sp_m, mi, mi["L"], tail, path, lnc))
+            elif v == "stages":
+                ag = mask_gen_args(mi, False)
+                x_, r_, m_ = ag.pop("x_T"), ag.pop("rope_T"), ag.pop("key_mask")
+                y = run_stages(x_, sp_m, mask_plan(sp_m, mi, mi["L"], tail, path, lnc), rope_T=r_, key_mask=m_,
+                               call=runner, **ag)
+            elif v == "pad_garbage":
+                # 같은 토큰 수에서 채운 토큰의 값만 바꾼다: 유효 토큰 출력이 비트까지 같아야 한다(채움이 새지 않는다)
+                plan_m = mask_plan(sp_m, mi, mi["L"], tail, path, lnc)
+                y = runner(block_gen_fm, **mask_gen_args(mask_regarbage(mi), False), spec=sp_m, plan=plan_m)
+                y_ref = runner(block_gen_fm, **mask_gen_args(mi, False), spec=sp_m, plan=plan_m)
+            elif v == "tail_short":
+                tail = a.bucket - 128
+                if tail <= 0 or a.pad <= tail:
+                    raise SystemExit("tail_short needs bucket > 128 and pad > bucket - 128")
+                y = runner(block_gen_fm, **mask_gen_args(mi, False), spec=sp_m,
+                           plan=mask_plan(sp_m, mi, mi["L"], tail, path, lnc))
+            elif v in ("front_only", "attn_only", "manual"):
+                y = mask_manual(mi, "sim" if a.mode == "sim" else "chip", v != "attn_only", v != "front_only", tail,
+                                path)
+            else:
+                raise SystemExit(f"unknown variant {v}")
+            if v == "pad_garbage":
+                d = _valid_diff(np.asarray(y), np.asarray(y_ref)[:, :mi["valid"]], mi["valid"])
+            else:
+                d = _valid_diff(np.asarray(y), y_valid, mi["valid"])
+            wrong = v in ("front_only", "attn_only", "tail_short")
+            # 기준: 채운 토큰 값만 바꾼 실행은 비트 동일. 유효 토큰만 넣은 실행과는 상대 1e-4 이하(시뮬레이터는 numpy
+            # 행렬곱의 합 순서가 열 수에 따라 달라 비트 동일이 될 수 없다: 같은 열의 fp32 결과가 N 192와 142에서
+            # 18176개 중 297개 달랐다. 칩은 비트 동일을 본다). 틀린 변형은 상대 1e-3 이상이어야 한다.
+            if v == "pad_garbage":
+                ok = d["bytes_equal"]
+            elif wrong:
+                ok = d["rel_l2"] > 1e-3
+            else:
+                ok = d["finite"] and (d["bytes_equal"] if a.mode == "chip" and a.strict else d["rel_l2"] < 1e-4)
+            row = {"mode": a.mode, "lnc": lnc, "path": path, "variant": v, "wrong": wrong, "n_img": a.n_img,
+                   "bucket": a.bucket, "pad": a.pad, "tail": tail, "ok": ok, **d,
+                   "seconds": round(time.time() - t0, 1), "valid_run_seconds": round(t_valid, 1)}
+            rows.append(row)
+            if not ok:
+                bad.append(f"{path}/{v}")
+            print("RESULT " + json.dumps(row), flush=True)
+    print(json.dumps({"summary": {"mode": a.mode, "lnc": lnc, "checked": len(rows), "failed": bad}}), flush=True)
+    if a.out:
+        os.makedirs(os.path.dirname(os.path.abspath(os.path.expanduser(a.out))), exist_ok=True)
+        with open(os.path.expanduser(a.out), "a") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+    return 0 if not bad else 1
+
+
 def cmd_glu_chip(a):
     """셀프 어텐션 + ffn_glu_fm 블록: 생성기(gen, gen_all), 단계 커널 따로(seq), run_stages(stages)를 칩에서 돌려
     바이트를 대조한다. 구성: 토큰 512(은닉 나누기)·1024(토큰 나누기) x bf16·fp32 x bias. 종료 코드 0이면 모두 같다."""
@@ -1025,6 +1259,19 @@ def main():
     cp.add_argument("--seed", type=int, default=0)
     cp.add_argument("--rungs", default="relaxed,split")
     cp.add_argument("--neff-root", required=True)
+    mk = sub.add_parser("mask-check")
+    mk.add_argument("--mode", choices=["sim", "chip", "compile", "neff"], default="sim",
+                    help="compile: NEFF만 만든다(코어 없음), neff: 만든 NEFF를 nrtpy로 돌려 대조(코어)")
+    mk.add_argument("--neff-root", default="~/nkidnn/out/link/l_t5/mask_neff")
+    mk.add_argument("--checker", action="store_true", help="compile 때 코어 장벽 검사기도 켠다")
+    mk.add_argument("--n-img", type=int, default=256)
+    mk.add_argument("--bucket", type=int, default=128)
+    mk.add_argument("--pad", type=int, default=50)
+    mk.add_argument("--paths", default="fast,general")
+    mk.add_argument("--variants", default="gen,stages,pad_garbage,front_only,attn_only")
+    mk.add_argument("--strict", action="store_true", help="chip: 유효 토큰만 넣은 실행과 비트 동일을 요구")
+    mk.add_argument("--seed", type=int, default=0)
+    mk.add_argument("--out", default=None)
     gc = sub.add_parser("glu-chip")
     gc.add_argument("--configs", default="1:bf16:nobias,2:bf16:nobias,1:fp32:bias,2:fp32:bias")
     gc.add_argument("--seed", type=int, default=0)
@@ -1057,6 +1304,8 @@ def main():
         return cmd_rung_time(a)
     if a.cmd == "glu-chip":
         return cmd_glu_chip(a)
+    if a.cmd == "mask-check":
+        return cmd_mask_check(a)
     return cmd_time(a)
 
 

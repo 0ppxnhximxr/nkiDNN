@@ -54,7 +54,13 @@ check_slots):
         h{i}_bd [D] fp32(b_u, b_g, b_d). 변조가 없는 블록(텍스트 블록 등)은 h{i}_shift, h{i}_gate를 None으로 둔다(이
         절반 종류에서만 선택 자리). 활성: 명세 act "situ"(act_params 둘) -> situ, "silu" -> swiglu. 정규화 "rms"/"layer".
 
-아직 커널이 없는 명세 값(qkv_bias, out_bias, key_mask, plain FFN의 bias, silu·situ 밖의 gate형 활성)은
+키 마스크(셀프 어텐션 절반의 key_mask=True): key_mask [B, L] fp32(1 유효, 0 채움, 실행 중 값)를 블록 인자로 받고, 같은
+값과 계획의 mask_tail(샘플당 꼬리 key 수, 0이면 L)을 그 절반의 attn_front_fm(채운 토큰의 k·v를 0으로)과
+attention2_fm(분모 열에서 뺀다)에 넘긴다. 마스크 계약(값 0/1, 꼬리 밖 모두 1, 샘플마다 유효 키 1개 이상, 꼬리 128타일
+이하)은 마스크를 만드는 쪽이 지키고 check_key_mask로 호스트에서 확인한다. key_mask=None이면 두 커널에 아무것도 더 넘기지
+않는다(마스크 이전과 같은 IR).
+
+아직 커널이 없는 명세 값(qkv_bias, out_bias, 크로스 어텐션의 key_mask, plain FFN의 bias, silu·situ 밖의 gate형 활성)은
 NotImplementedError다.
 """
 
@@ -90,7 +96,8 @@ HEAD_UNIT_SPLIT = ("head_qblock", "contiguous range of (sample*head, query block
 GLU_HIDDEN_SPLIT = ("glu_hidden", "every core reads all tokens; core c writes output feature tiles [c*D/n, (c+1)*D/n)")
 
 # 생성기가 명세에서 정하는 인자: 계획의 params에 둘 수 없다
-RESERVED_PARAMS = ("head_dim", "eps", "norm_eps", "x_norm", "act", "softmax_scale", "heads", "act_params", "norm")
+RESERVED_PARAMS = ("head_dim", "eps", "norm_eps", "x_norm", "act", "softmax_scale", "heads", "act_params", "norm",
+                   "key_mask", "mask_tail")
 
 # 계획(StagePlan.params)이 커널에 넘길 수 있는 일정 인자. 단계 사이의 배치나 dtype을 바꾸는 인자(layout, v_layout,
 # o_layout, out_dtype, pin_plan, check 등)와 명세에서 정하는 인자는 없다. 여기 없는 이름은 check_plan이 거부한다.
@@ -351,8 +358,8 @@ def _unsupported(h):
     if type(h) is AttnHalf:
         if h.qkv_bias or h.out_bias:
             return "attention projection bias (attn_front_fm/attn_back_fm have no bias input yet)"
-        if h.key_mask:
-            return "key mask (attention2_fm mask, K2-T2)"
+        if h.key_mask and h.kind != "self":
+            return "key mask on cross attention (only the self-attention path has it: attn_front_fm, attention2_fm)"
     if type(h) is FfnHalf:
         if h.kind == "glu":
             if h.act not in ("situ", "silu"):
@@ -370,10 +377,99 @@ def glu_act(h):
     return ("situ", tuple(h.act_params)) if h.act == "situ" else ("swiglu", ())
 
 
+# ---------------------------------------------------------------- 키 마스크(호스트에서도 쓴다)
+
+def spec_needs_mask(spec):
+    return any(type(h) is AttnHalf and h.key_mask for h in spec.halves)
+
+
+def mask_args(spec, plan, x_shape, slots, mask_shape):
+    """키 마스크 인자: 명세에 key_mask가 켜진 절반이 있으면 key_mask [B, L]이 있어야 하고 없으면 없어야 한다.
+    mask_tail은 계획의 정적 값(plan.mask_tail, 0이면 샘플 전체). -> {"mask_tail": ...} 또는 {}(마스크 없음)."""
+    need = spec_needs_mask(spec)
+    if need != (mask_shape is not None):
+        raise ValueError(f"block_gen_fm: key_mask {'missing' if need else 'given'} but the spec "
+                         f"{'has a' if need else 'has no'} masked attention half")
+    if not need:
+        return {}
+    D, T = x_shape
+    B = next(int(tuple(slots[i]["s1p"].shape)[0]) for i in range(len(spec.halves)) if slots[i].get("s1p") is not None)
+    L = T // B
+    if tuple(mask_shape) != (B, L):
+        raise ValueError(f"block_gen_fm: key_mask has shape {tuple(mask_shape)}, needs ({B}, {L}) [samples, tokens]")
+    tail = int(plan.mask_tail) or L
+    if not 0 < tail <= L:
+        raise ValueError(f"block_gen_fm: plan.mask_tail {plan.mask_tail} is not in (0, {L}]")
+    if -(-tail // 128) > 128:
+        raise ValueError(f"block_gen_fm: mask_tail {tail} spans more than 128 key tiles")
+    return {"mask_tail": None if tail == L else tail}
+
+
+def check_key_mask(mask, mask_tail):
+    """마스크를 만드는 쪽(실행기, 배선)이 지킬 계약을 호스트에서 본다. mask: CPU [B, L](numpy 또는 torch), mask_tail:
+    샘플당 꼬리 key 수(0이면 L). 어기면 ValueError. 어기면 조용히 틀린다(채운 v가 0이 아니면 75~212배, 꼬리 밖 0은
+    무시되어 5.7~7.6배 틀렸다: K1·K2 리뷰 측정).
+      - 값은 0과 1만, dtype fp32
+      - 꼬리 밖(mask[:, :L - mask_tail])은 모두 1
+      - 샘플마다 유효 키 1개 이상
+      - 꼬리는 128 key 타일 이하"""
+    import numpy as np
+    dt = str(getattr(mask, "dtype", ""))
+    if not dt.endswith("float32"):
+        raise ValueError(f"key_mask must be float32, got {dt}")
+    m = mask.numpy() if hasattr(mask, "numpy") and not isinstance(mask, np.ndarray) else np.asarray(mask)
+    if m.ndim != 2:
+        raise ValueError(f"key_mask must be [B, L], got shape {m.shape}")
+    B, L = m.shape
+    tail = int(mask_tail) or L
+    if not 0 < tail <= L:
+        raise ValueError(f"mask_tail {mask_tail} is not in (0, {L}]")
+    if -(-tail // 128) > 128:
+        raise ValueError(f"mask_tail {tail} spans more than 128 key tiles")
+    if not np.isin(m, (0.0, 1.0)).all():
+        raise ValueError("key_mask values must be 0 or 1")
+    if not (m[:, :L - tail] == 1.0).all():
+        raise ValueError(f"key_mask must be 1 outside the tail (first {L - tail} keys of each sample)")
+    bad = [b for b in range(B) if not (m[b] == 1.0).any()]
+    if bad:
+        raise ValueError(f"key_mask needs at least one valid key per sample (samples {bad} have none)")
+
+
+# ---------------------------------------------------------------- 커널 호출 인자 검사
+
+_SIG_OK = {}
+
+
+def check_kernel_args(kernel, args, kwargs):
+    """커널 서명에 인자가 맞는지 본다(맞지 않으면 TypeError). TorchNeuron eager 호출은 커널에 없는 키워드 인자를 오류
+    없이 버린다(V 리뷰어 칩 재현). 같은 (커널, 위치 인자 수, 키워드 이름들)은 한 번만 본다."""
+    key = (id(kernel), len(args), tuple(sorted(kwargs)))
+    if key in _SIG_OK:
+        return
+    import inspect
+    f = getattr(kernel, "func", kernel)
+    try:
+        sig = inspect.signature(f)
+    except (TypeError, ValueError):
+        _SIG_OK[key] = True
+        return
+    try:
+        sig.bind(*args, **kwargs)
+    except TypeError as e:
+        raise TypeError(f"{getattr(f, '__name__', f)}(): {e}") from None
+    _SIG_OK[key] = True
+
+
+def kcall(kernel, *args, **kwargs):
+    """check_kernel_args 뒤에 커널을 부른다(실행기·배선이 eager로 부를 때)."""
+    check_kernel_args(kernel, args, kwargs)
+    return kernel(*args, **kwargs)
+
+
 # ---------------------------------------------------------------- 생성기
 
 @nki.jit
-def block_gen_fm(x_T, spec, plan, rope_T=None,
+def block_gen_fm(x_T, spec, plan, rope_T=None, key_mask=None,
                  h0_s1p=None, h0_shift=None, h0_gate=None, h0_wq=None, h0_wk=None, h0_wv=None, h0_qn=None,
                  h0_kn=None, h0_wo=None, h0_kT=None, h0_v=None, h0_cb=None, h0_w1=None, h0_w2=None,
                  h0_bu=None, h0_bg=None, h0_bd=None,
@@ -404,11 +500,15 @@ def block_gen_fm(x_T, spec, plan, rope_T=None,
                  {i: {n: tuple(slots[i][n].shape) for n in half_slots(h) + half_optional_slots(h)
                       if slots[i][n] is not None} for i, h in enumerate(spec.halves)},
                  tuple(rope_T.shape) if rope_T is not None else None)
+    mask = mask_args(spec, plan, tuple(x_T.shape), slots, None if key_mask is None else tuple(key_mask.shape))
+    if key_mask is not None:
+        assert key_mask.dtype == nl.float32, "key_mask must be fp32 [B, L] (1 valid, 0 padded)"
+        mask["key_mask"] = key_mask
 
     barriers = plan.barriers if n_cores > 1 else ()
     st_ = {"x": x_T, "q": None, "k": None, "v": None, "o": None}
     for si, st in enumerate(plan.stages):
-        outs = _stage(st, spec.halves[st.half], slots[st.half], rope_T, st_, None)
+        outs = _stage(st, spec.halves[st.half], slots[st.half], rope_T, st_, None, mask)
         if si in barriers:
             for t in outs:
                 lnc.core_barrier(t, (0, 1))
@@ -417,13 +517,19 @@ def block_gen_fm(x_T, spec, plan, rope_T=None,
     return x
 
 
-def _stage(st, h, s, rope_T, cur, call):
+def _stage(st, h, s, rope_T, cur, call, mask=None):
     """단계 하나를 부른다(생성기 안에서는 인라인, run_stages에서는 커널 호출 하나). cur: 단계 사이 값 x, q, k, v, o
-    (고쳐 쓴다). call: None이면 커널을 바로 부르고, 아니면 call(커널, *인자, **키워드)(시뮬레이터 등). -> 출력 텐서들."""
+    (고쳐 쓴다). call: None이면 커널을 바로 부르고, 아니면 call(커널, *인자, **키워드)(시뮬레이터 등).
+    mask: mask_args의 결과({"key_mask", "mask_tail"} 또는 빈 dict). key_mask가 켜진 셀프 어텐션 절반의 앞단과
+    attention2_fm에 같은 값을 넘긴다(두 커널의 계약과 단위가 같다). -> 출력 텐서들."""
     def k_(kern, *a, **kw):
+        check_kernel_args(kern, a, kw)
         return kern(*a, **kw) if call is None else call(kern, *a, **kw)
 
     kw = dict(st.params)
+    masked = bool(mask) and type(h) is AttnHalf and h.kind == "self" and h.key_mask
+    if masked and st.kernel in ("attn_front_fm", "attention2_fm"):
+        kw.update(key_mask=mask["key_mask"], mask_tail=mask["mask_tail"])
     x = cur["x"]
     if st.kernel == "attn_front_fm":
         qn = s["qn"] if h.qk_norm == "rms" else None
@@ -468,7 +574,7 @@ def _stage(st, h, s, rope_T, cur, call):
     return (x,)
 
 
-def run_stages(x_T, spec, plan, rope_T=None, call=None, **slots_kw):
+def run_stages(x_T, spec, plan, rope_T=None, call=None, key_mask=None, **slots_kw):
     """계획 사다리의 마지막 칸: 블록의 단계 커널을 하나씩 따로 부른다(커널마다 NEFF 하나, 장벽 없음: 호출 사이에서
     실행이 끝난다). 인자는 block_gen_fm과 같다(h<i>_<자리>). 호스트에서 부르는 보통 파이썬 함수다(torch 텐서면
     TorchNeuron 경로, call=lambda k, *a, **kw: nki.simulate(k)(*a, **kw)면 시뮬레이터)."""
@@ -492,9 +598,15 @@ def run_stages(x_T, spec, plan, rope_T=None, call=None, **slots_kw):
                  {i: {n: tuple(int(m) for m in slots[i][n].shape) for n in half_slots(h) + half_optional_slots(h)
                       if slots[i][n] is not None} for i, h in enumerate(spec.halves)},
                  tuple(int(n) for n in rope_T.shape) if rope_T is not None else None)
+    mask = mask_args(spec, plan, tuple(int(n) for n in x_T.shape), slots,
+                     None if key_mask is None else tuple(int(n) for n in key_mask.shape))
+    if key_mask is not None:
+        if not str(key_mask.dtype).endswith("float32"):
+            raise ValueError("key_mask must be fp32 [B, L] (1 valid, 0 padded)")
+        mask["key_mask"] = key_mask
     cur = {"x": x_T, "q": None, "k": None, "v": None, "o": None}
     for st in plan.stages:
-        _stage(st, spec.halves[st.half], slots[st.half], rope_T, cur, call)
+        _stage(st, spec.halves[st.half], slots[st.half], rope_T, cur, call, mask)
     x = cur["x"]
     if not str(x.dtype).endswith(want):
         raise RuntimeError(f"block output dtype {x.dtype} does not match spec.residual={spec.residual!r}")

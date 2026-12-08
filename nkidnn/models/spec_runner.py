@@ -36,8 +36,9 @@ import time
 import torch
 from torch import nn
 
-from nkidnn.kernels.block_gen import (SBUF_FAILURE_CODES, KernelCompileError, block_gen_fm, compile_code,
-                                      ensure_barrier_checked, kernel_sources_hash, run_stages)
+from nkidnn.kernels.block_gen import (SBUF_FAILURE_CODES, KernelCompileError, block_gen_fm, check_key_mask,
+                                      compile_code, ensure_barrier_checked, kernel_sources_hash, run_stages,
+                                      spec_needs_mask)
 from nkidnn.spec.blockspec import AttnHalf
 from nkidnn.spec.planner import PlanInput, next_rung, plan_block
 
@@ -99,6 +100,7 @@ class SpecRunner(nn.Module):
         self.rung_events = []               # 내려간 기록: {"block", "key", "from", "to", "code"}
         self.last_schedule_key = None
         self.last_residual_dtype = None
+        self._masks = {}                    # (마스크 바이트 해시, mask_tail, 장치) -> 장치 마스크(검사를 마친 것)
         self.block_fn = block_gen_fm        # 검증용으로 바꿔 끼울 수 있다(장벽 변이 등은 패치한 소스 사본으로 한다)
 
     # ---- 프롬프트·타임스텝(배선에 맡긴다)
@@ -123,12 +125,12 @@ class SpecRunner(nn.Module):
             return self._rungs[k]
         return self.rung_table.get(k) if self.rung_table else None
 
-    def schedules(self, tokens, batch, n_ctx):
-        """블록별 BlockSchedule. (샘플당 토큰 수, 배치, context 길이)마다 한 번 만든다."""
-        key = (int(tokens), int(batch), int(n_ctx))
+    def schedules(self, tokens, batch, n_ctx, mask_tail=0):
+        """블록별 BlockSchedule. (샘플당 토큰 수, 배치, context 길이, 마스크 꼬리)마다 한 번 만든다."""
+        key = (int(tokens), int(batch), int(n_ctx), int(mask_tail))
         if key not in self._schedules:
             w = self.wiring
-            inp = PlanInput(tokens=key[0], batch=key[1], lnc=w.lnc, n_ctx=key[2])
+            inp = PlanInput(tokens=key[0], batch=key[1], lnc=w.lnc, n_ctx=key[2], mask_tail=key[3])
             self._schedules[key] = [plan_block(w.block_spec(i), inp, w.self_score_max(i), w.cross_score_max(i),
                                                barriers=self.barriers, rung_of=self._rung_of)
                                     for i in range(w.num_blocks)]
@@ -157,12 +159,37 @@ class SpecRunner(nn.Module):
             return []
         return [(i, *f) for i, s in enumerate(self._schedules[key]) for f in s.fallbacks]
 
+    # ---- 키 마스크
+
+    def device_mask(self, mask, mask_tail):
+        """마스크를 만드는 쪽의 계약을 호스트에서 확인하고(check_key_mask: 값 0/1, 꼬리 밖 모두 1, 샘플마다 유효 키
+        1개 이상, 꼬리 128타일 이하. 어기면 ValueError) 장치로 올린다. 같은 마스크는 한 번만 확인하고 올린다.
+        mask: CPU [B, L] fp32(torch 또는 numpy), mask_tail: 샘플당 꼬리 key 수(0이면 L). -> 장치 텐서."""
+        import hashlib
+        import numpy as np
+        t = torch.as_tensor(np.asarray(mask) if not isinstance(mask, torch.Tensor) else mask)
+        if t.device.type != "cpu":
+            raise ValueError("device_mask takes the CPU mask (it checks the values before upload)")
+        t = t.contiguous()
+        key = (hashlib.sha256(t.numpy().tobytes()).hexdigest(), tuple(t.shape), int(mask_tail),
+               str(self.wiring.device))
+        hit = self._masks.get(key)
+        if hit is None:
+            check_key_mask(t, mask_tail)
+            hit = t.to(self.wiring.device)
+            self._masks[key] = hit
+        return hit
+
     # ---- 통과
 
-    def _segment_kw(self, i, seg, mods, context_kv, grid):
-        """구간 하나(생성기 호출 하나)의 텐서 자리 {h<j>_<자리>: 텐서, rope_T}."""
+    def _segment_kw(self, i, seg, mods, context_kv, grid, key_mask=None):
+        """구간 하나(생성기 호출 하나)의 텐서 자리 {h<j>_<자리>: 텐서, rope_T, key_mask}."""
         w = self.wiring
         kw = {}
+        if spec_needs_mask(seg.spec):
+            if key_mask is None:
+                raise ValueError(f"block {i}: the spec has a masked attention half but the pass has no key_mask")
+            kw["key_mask"] = key_mask
         for j, h in enumerate(seg.halves):
             half_spec = seg.spec.halves[j]
             for name, t in w.half_tensors(i, h, half_spec, mods, context_kv).items():
@@ -181,12 +208,12 @@ class SpecRunner(nn.Module):
             self.barrier_checks.append({"block": i, "segment": si, **r})
             self._barrier_ok.add(ck)
 
-    def check_barriers(self, x_T, batch, mods, context_kv, grid, blocks=None):
+    def check_barriers(self, x_T, batch, mods, context_kv, grid, blocks=None, key_mask=None, mask_tail=0):
         """블록 구간들의 장벽 검사를 미리 한다(처음 부르기 전에, 코어 없이도: 텐서는 모양·dtype만 쓴다. CPU에 둔 배선의
         텐서로 불러도 장치에서 부를 때와 같은 기록 키가 된다). x_T: 블록 입력과 같은 모양·dtype. -> 이번에 한 검사들."""
         if self.wiring.lnc <= 1:
             return []
-        key = (int(x_T.shape[1]) // int(batch), int(batch), int(self.wiring.n_ctx(context_kv)))
+        key = (int(x_T.shape[1]) // int(batch), int(batch), int(self.wiring.n_ctx(context_kv)), int(mask_tail))
         n0 = len(self.barrier_checks)
         for i in (range(self.wiring.num_blocks) if blocks is None else blocks):
             while True:
@@ -194,7 +221,8 @@ class SpecRunner(nn.Module):
                 try:
                     for si, seg in enumerate(sched.segments):
                         if seg.kind == "kernel":
-                            self._check_segment(key, i, si, seg, x_T, self._segment_kw(i, seg, mods, context_kv, grid))
+                            self._check_segment(key, i, si, seg, x_T,
+                                                self._segment_kw(i, seg, mods, context_kv, grid, key_mask))
                     break
                 except KernelCompileError as e:
                     code = _sbuf_failure(e)
@@ -202,13 +230,13 @@ class SpecRunner(nn.Module):
                         raise
         return self.barrier_checks[n0:]
 
-    def _block_once(self, i, x_T, sched, mods, context_kv, grid, sched_key):
+    def _block_once(self, i, x_T, sched, mods, context_kv, grid, sched_key, key_mask=None):
         w = self.wiring
         for si, seg in enumerate(sched.segments):
             if seg.kind == "compiler":
                 x_T = w.compiler_half(i, seg.halves[0], x_T, mods, context_kv, grid)
                 continue
-            kw = self._segment_kw(i, seg, mods, context_kv, grid)
+            kw = self._segment_kw(i, seg, mods, context_kv, grid, key_mask)
             if seg.kind == "stages":
                 x_T = run_stages(x_T, seg.spec, seg.plan, **kw)
                 continue
@@ -217,17 +245,37 @@ class SpecRunner(nn.Module):
             x_T = self.block_fn(x_T, seg.spec, seg.plan, **kw)
         return x_T
 
-    def _block(self, i, x_T, sched, mods, context_kv, grid, sched_key=None):
+    def _block(self, i, x_T, sched, mods, context_kv, grid, sched_key=None, key_mask=None):
         """블록 i. 컴파일이 SBUF 할당 실패로 멈추면 다음 칸으로 내려가 블록을 처음부터 다시 한다(입력 x_T는 그대로)."""
         sched_key = sched_key or self.last_schedule_key
         while True:
             try:
-                return self._block_once(i, x_T, sched, mods, context_kv, grid, sched_key)
+                return self._block_once(i, x_T, sched, mods, context_kv, grid, sched_key, key_mask)
             except Exception as e:  # noqa: BLE001 (TorchNeuron은 컴파일 실패를 여러 예외로 낸다)
                 code = _sbuf_failure(e)
                 if code is None or sched_key not in self._schedules or not self._descend(sched_key, i, code):
                     raise
                 sched = self._schedules[sched_key][i]
+
+    def run_blocks(self, x_T, batch, mods, context_kv, grid, blocks=None, skip_blocks=(), key_mask=None,
+                   mask_tail=0, n_ctx=None):
+        """장치의 잔차 x_T [D, B*L]를 블록들에 차례로 통과시킨다(블록 일정, 사다리, 장벽 검사, 폴백 기록이 붙는다).
+
+        blocks: 블록 번호들(None이면 전부), skip_blocks: 그중 건너뛸 것. key_mask: device_mask가 돌려준 장치 마스크(명세에
+        마스크가 켜진 절반이 있을 때), mask_tail: 계획의 꼬리 key 수. n_ctx: None이면 wiring.n_ctx(context_kv).
+        통과(forward_cpu)와 프롬프트당 한 번 도는 블록(텍스트 블록 등)이 같이 쓴다. -> 블록을 지난 x_T."""
+        w = self.wiring
+        B = int(batch)
+        n_ctx = w.n_ctx(context_kv) if n_ctx is None else int(n_ctx)
+        key = (int(x_T.shape[1]) // B, B, int(n_ctx), int(mask_tail))
+        self.schedules(*key)
+        self.last_schedule_key = key
+        skip = set(int(i) for i in skip_blocks)
+        for i in (range(w.num_blocks) if blocks is None else blocks):
+            if i in skip:
+                continue
+            x_T = self._block(i, x_T, self._schedules[key][i], mods, context_kv, grid, key, key_mask)
+        return x_T
 
     def forward_cpu(self, x, timesteps, context_kv, skip_blocks=()):
         """x [B, C, T, H, W], timesteps [B] (CPU) -> [B, C_out, T, H, W] (CPU float32).
@@ -244,13 +292,7 @@ class SpecRunner(nn.Module):
         with neuron.device(dev.index or 0):
             mods = w.timestep_modulation(timesteps)
             x_T = w.embed(patches_T)
-            key = (x_T.shape[1] // B, B, w.n_ctx(context_kv))
-            self.schedules(*key)
-            self.last_schedule_key = key
-            for i in range(w.num_blocks):
-                if i in skip:
-                    continue
-                x_T = self._block(i, x_T, self._schedules[key][i], mods, context_kv, grid, key)
+            x_T = self.run_blocks(x_T, B, mods, context_kv, grid, skip_blocks=skip)
             want = w.residual_dtype()
             if x_T.dtype != want:
                 raise RuntimeError(f"residual stream is {x_T.dtype}, expected {want}")

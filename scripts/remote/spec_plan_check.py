@@ -178,8 +178,14 @@ def cmd_rules(a):
                 out[f"{name}_{res_key}_b{b}"] = s.describe()
         s = plan_block(spec, PlanInput(tokens=4096 + 128, batch=1, mask_tail=128), 41.6, None)
         reasons = sorted({f[2] for f in s.fallbacks})
-        ck(f"{name}:fallback_reasons_recorded", s.fallbacks and all(r.startswith("no kernel yet") for r in reasons),
-           "; ".join(reasons))
+        if name == "moss_joint":
+            # 키 마스크(K1-T6, K2)와 gate형 FFN이 커널로 간다: 블록 하나 = 생성기 호출 하나, 계획에 mask_tail 128
+            ck(f"{name}:single_kernel_with_mask", s.single_kernel and not s.fallbacks
+               and s.segments[0].plan.mask_tail == 128, json.dumps(s.describe())[:300])
+        else:
+            # 텍스트 블록: 어텐션 절반은 투영 bias 때문에 컴파일러 경로(이유 기록), FFN 절반은 ffn_glu_fm(bias)
+            ck(f"{name}:fallback_reasons_recorded", s.fallbacks and all(r.startswith("no kernel yet") for r in reasons)
+               and all(f[1] == (0,) for f in s.fallbacks), "; ".join(reasons))
     # MOSS 폭에서 커널이 있는 단계(앞단, 뒷단)의 SBUF 미리 보기: 키 마스크·gate형 FFN을 뺀 같은 폭의 명세로 본다
     probe = dataclasses.replace(joint, halves=(dataclasses.replace(joint.halves[0], key_mask=False),
                                                FfnHalf(norm="rms", norm_eps=1e-6, hidden=8192, kind="plain",
@@ -190,12 +196,43 @@ def cmd_rules(a):
             ck(f"moss_width_{res_key}_b{b}:kernels_fit", s.single_kernel and not s.fallbacks,
                json.dumps(s.describe())[:200])
     glu_rules(ck)
+    mask_rules(ck)
     review_rules(ck)
     print(json.dumps({"checks": len(ck.items), "failed": ck.failed}))
     if a.out:
         with open(os.path.expanduser(a.out), "w") as f:
             json.dump({"checks": ck.items, "plans": out}, f, indent=1)
     return 0 if not ck.failed else 1
+
+
+def mask_rules(ck):
+    """마스크를 만드는 쪽의 계약(block_gen.check_key_mask): 어기면 ValueError(조용히 틀리지 않게)."""
+    from nkidnn.kernels.block_gen import check_key_mask
+    L, tail = 4224, 128
+    good = np.ones((2, L), np.float32)
+    good[0, L - 50:] = 0.0
+    try:
+        check_key_mask(good, tail)
+        ck("mask:valid_passes", True)
+    except ValueError as e:
+        ck("mask:valid_passes", False, str(e))
+    bad = {}
+    m = good.copy()
+    m[0, L - 10] = 0.5
+    bad["value_not_0_or_1"] = (m, tail)
+    m = good.copy()
+    m[1, 100] = 0.0
+    bad["zero_outside_tail"] = (m, tail)
+    bad["no_valid_key"] = (np.zeros((1, 256), np.float32), 256)
+    bad["tail_over_128_tiles"] = (np.ones((1, 128 * 129 + 128), np.float32), 128 * 129)
+    bad["float64"] = (good.astype(np.float64), tail)
+    bad["tail_out_of_range"] = (good, L + 1)
+    for name, case in bad.items():
+        try:
+            check_key_mask(*case)
+            ck(f"mask:reject_{name}", False, "accepted")
+        except ValueError as e:
+            ck(f"mask:reject_{name}", True, str(e)[:100])
 
 
 def glu_rules(ck):
