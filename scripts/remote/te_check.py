@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import sys
@@ -210,7 +211,8 @@ def run_full(runner, prompts, layer_ids=(), label="trn"):
         row = {"id": r["id"], "L": r["L"], "band": band(r["L"]), "bucket": tr.bucket_for(r["L"], runner.buckets),
                "trn_vs_c32": et, "c16_vs_c32": e16, "ratio": et["rel"] / e16["rel"],
                "ratio_excl0": (et["rel_excl0"] / e16["rel_excl0"]) if r["L"] > 1 else None,
-               "seconds": round(sec, 2)}
+               "seconds": round(sec, 2),
+               "out_sha256": hashlib.sha256(out.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()}
         row["pass_1.5"] = bool(et["finite"] and row["ratio"] <= 1.5)
         row["meets_1.0"] = bool(et["finite"] and row["ratio"] <= 1.0)
         if want_layers:

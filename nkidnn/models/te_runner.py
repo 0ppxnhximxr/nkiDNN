@@ -58,6 +58,38 @@ P = 128
 # 출력이 같았다(S 512·4096, gdn_cte·gdn_conv1d_prefill·attention_cte·mlp, te_grid_probe.py). 우리 커널은 격자 없이 부른다.
 LNC = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 
+# eager로 부르는 커널: 이름 -> (모듈, 속성, nkilib 격자 여부). TorchNeuron eager 호출은 커널에 없는 키워드 인자를
+# 조용히 버리므로(V 리뷰어 칩 재현) 모두 block_gen.checked_kernel(인자 이름 검사)로 감싸 부른다. 부를 때마다 모듈
+# 속성을 읽는다(검사 스크립트가 바꿔 끼운 변형을 따르게).
+EAGER_KERNELS = {
+    "gemm_fm": ("nkidnn.kernels.gemm", "gemm_fm", False),
+    "attn_front_fm": ("nkidnn.kernels.attn_proj", "attn_front_fm", False),
+    "attn_back_fm": ("nkidnn.kernels.attn_proj", "attn_back_fm", False),
+    "gdn_conv1d_prefill": ("nkilib.experimental.gdn.gdn_conv1d", "gdn_conv1d_prefill", True),
+    "gdn_cte": ("nkilib.experimental.gdn.gdn_cte", "gdn_cte", True),
+    "attention_cte": ("nkilib.core.attention.attention_cte", "attention_cte", True),
+    "mlp": ("nkilib.core.mlp.mlp", "mlp", True),
+}
+_CHECKED = {}
+
+
+def checked(kernel, grid: bool = False):
+    """kernel(grid면 nkilib 격자 kernel[LNC])을 checked_kernel로 감싼 것. 커널 객체마다 한 번 만들어 둔다(격자 색인은
+    부를 때마다 새 객체를 만들므로 감싼 것이 그 객체를 쥐어 인자 검사 기록의 id가 다시 쓰이지 않게 한다)."""
+    from nkidnn.kernels.block_gen import checked_kernel
+    key = (id(kernel), grid)
+    ent = _CHECKED.get(key)
+    if ent is None or ent[0] is not kernel:
+        ent = _CHECKED[key] = (kernel, checked_kernel(kernel[LNC] if grid else kernel))
+    return ent[1]
+
+
+def eager_kernel(name: str):
+    """EAGER_KERNELS의 이름 -> 인자 이름 검사를 거쳐 부르는 커널."""
+    import importlib
+    mod, attr, grid = EAGER_KERNELS[name]
+    return checked(getattr(importlib.import_module(mod), attr), grid)
+
 
 def bucket_for(L: int, buckets: Sequence[int]) -> int:
     for b in sorted(buckets):
@@ -413,22 +445,16 @@ class TeRunner:
         """층 입력 -> 투영 [F, T] bf16. proj_norm_impl "fused"면 src는 잔차 x(fp32)이고 RMSNorm(1+w)까지 한 커널,
         "compiler"면 src는 이미 정규화한 bf16 xn이다."""
         if self.proj_norm_impl == "fused":
-            from nkidnn.kernels.attn_proj import attn_front_fm
-
             def run():
-                out = attn_front_fm(src, lw["n1_row"], self.zero_row, wv_t=lw["w_in_front"], v_layout="feature",
-                                    layout="global", x_norm="rms", eps=self.cfg.eps)
+                out = eager_kernel("attn_front_fm")(src, lw["n1_row"], self.zero_row, wv_t=lw["w_in_front"],
+                                                    v_layout="feature", layout="global", x_norm="rms", eps=self.cfg.eps)
                 return out[0] if isinstance(out, (list, tuple)) else out
             return tm(f"{name}(attn_front_fm rms)", run)
-        from nkidnn.kernels.gemm import gemm_fm
-        return tm(f"{name}(gemm_fm)", lambda: gemm_fm(src, lw["w_in"], w_layout="tiles"))
+        return tm(f"{name}(gemm_fm)", lambda: eager_kernel("gemm_fm")(src, lw["w_in"], w_layout="tiles"))
 
     # ---------------------------------------------------------------- 층
 
     def _gdn_mixer(self, lw, xn, valid, tm):
-        from nkidnn.kernels.gemm import gemm_fm
-        from nkilib.experimental.gdn.gdn_conv1d import gdn_conv1d_prefill
-        from nkilib.experimental.gdn.gdn_cte import gdn_cte
         c = self.cfg
         nqkv, nz, nab = self._gdn_rows
         proj = self._proj(lw, xn, tm, "gdn_proj")
@@ -436,27 +462,26 @@ class TeRunner:
         a = proj[nqkv + nz:nqkv + nz + nab]
         b = proj[nqkv + nz + nab:nqkv + nz + 2 * nab]
         if self.gdn_impl == "ours" and self.gdn_conv == "fused":
-            y = tm("gdn(ours gdn_fused_fm, conv fused)", lambda: self.gdn_kernel(
+            y = tm("gdn(ours gdn_fused_fm, conv fused)", lambda: checked(self.gdn_kernel)(
                 proj[:nqkv], z, a, b, valid.reshape(1, -1), lw["a_log_col"], lw["dt_bias_col"], lw["norm_w_col"],
                 self.gdn_consts, n_k_heads=c.lin_k_heads, conv_w=lw["conv"], scale=c.lin_k_dim ** -0.5, l2_eps=1e-6,
                 eps=c.eps, rstd_mode=self.gdn_rstd))
             return y, "w_out"
-        conv = tm("gdn_conv1d(nkilib)", lambda: gdn_conv1d_prefill[LNC](proj[:nqkv].unsqueeze(0), lw["conv"])[0])
+        conv = tm("gdn_conv1d(nkilib)", lambda: eager_kernel("gdn_conv1d_prefill")(proj[:nqkv].unsqueeze(0),
+                                                                                    lw["conv"])[0])
         if self.gdn_impl == "ours":
-            y = tm("gdn(ours gdn_fused_fm)", lambda: self.gdn_kernel(
+            y = tm("gdn(ours gdn_fused_fm)", lambda: checked(self.gdn_kernel)(
                 conv[0], z, a, b, valid.reshape(1, -1), lw["a_log_col"], lw["dt_bias_col"], lw["norm_w_col"],
                 self.gdn_consts, n_k_heads=c.lin_k_heads, scale=c.lin_k_dim ** -0.5, l2_eps=1e-6, eps=c.eps,
                 rstd_mode=self.gdn_rstd))
             return y, "w_out"
         q, k, v, g, beta = tm("gdn_prep(compiler)", lambda: self.glue("gdn_prep")(
             conv, a, b, valid, lw["a_log"], lw["dt_bias"], c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim))
-        o = tm("gdn_core(nkilib gdn_cte)", lambda: gdn_cte[LNC](q, k, v, g, beta, scale=c.lin_k_dim ** -0.5,
-                                                                mask_pack=self.mask_pack)[0])
+        o = tm("gdn_core(nkilib gdn_cte)", lambda: eager_kernel("gdn_cte")(q, k, v, g, beta, scale=c.lin_k_dim ** -0.5,
+                                                                           mask_pack=self.mask_pack)[0])
         return tm("gdn_post(compiler)", lambda: self.glue("gdn_post")(o, z, lw["norm_w"], c.eps)), "w_out"
 
     def _attn_mixer(self, lw, xn, T, tm):
-        from nkidnn.kernels.gemm import gemm_fm
-        from nkilib.core.attention.attention_cte import attention_cte
         c = self.cfg
         nq, nkv = self._attn_rows
         proj = self._proj(lw, xn, tm, "attn_proj")
@@ -465,17 +490,17 @@ class TeRunner:
         cos, sin = self.rope(T)
         qn, kn, vt = tm("attn_prep(compiler)", lambda: self.glue("attn_prep")(
             q, k, v, lw["q_scale"], lw["k_scale"], cos, sin, c.eps, c.heads, c.kv_heads, c.head_dim, c.rotary_dim))
-        o = tm("attention(nkilib attention_cte)", lambda: attention_cte[LNC](
+        o = tm("attention(nkilib attention_cte)", lambda: eager_kernel("attention_cte")(
             qn, kn, vt, scale=c.head_dim ** -0.5, causal_mask=True, tp_q=False, tp_k=False, tp_out=True))
         if isinstance(o, (list, tuple)):
             o = o[0]
         return tm("attn_post(compiler)", lambda: self.glue("attn_post")(o, gate)), "w_o"
 
     def _mlp(self, lw, hn, tm):
-        from nkilib.core.mlp.mlp import mlp
         from nkilib.core.utils.common_types import ActFnType, ComputationMode, NormType
-        out = tm("ffn(nkilib mlp)", lambda: mlp[LNC](hn, lw["wg"], lw["wu"], lw["wd"], activation_fn=ActFnType.SiLU,
-                                                normalization_type=NormType.NO_NORM, mode=ComputationMode.PREFILL))
+        out = tm("ffn(nkilib mlp)", lambda: eager_kernel("mlp")(
+            hn, lw["wg"], lw["wu"], lw["wd"], activation_fn=ActFnType.SiLU, normalization_type=NormType.NO_NORM,
+            mode=ComputationMode.PREFILL))
         return out[0] if isinstance(out, (list, tuple)) else out
 
     # ---------------------------------------------------------------- 통과
@@ -499,7 +524,6 @@ class TeRunner:
         pad_ids: 채운 자리의 토큰 번호(정수 하나 또는 길이 T − L 열). neutral_pad=False면 채운 토큰의 a, b를
         그대로 둔다(누출 검사용: causal이므로 유효 토큰은 비트까지 같아야 한다).
         capture(dict)를 주면 부품마다 마지막 출력을 이름으로 넣는다(진단용)."""
-        from nkidnn.kernels.attn_proj import attn_back_fm
         c = self.cfg
         dev = self.device
         ids = torch.as_tensor(ids).reshape(-1)
@@ -564,8 +588,8 @@ class TeRunner:
                 y, wk = self._gdn_mixer(lw, xn, valid_d, tm)
             else:
                 y, wk = self._attn_mixer(lw, xn, T, tm)
-            x = tm("out_proj+residual(attn_back_fm)", lambda: attn_back_fm(x, y, self.ones_gate, lw[wk],
-                                                                            o_layout="global"))
+            x = tm("out_proj+residual(attn_back_fm)", lambda: eager_kernel("attn_back_fm")(
+                x, y, self.ones_gate, lw[wk], o_layout="global"))
             hn = tm("norm2+transpose(compiler)", lambda: self.glue("rms_tm")(x, lw["n2"], c.eps))
             m = self._mlp(lw, hn, tm)
             x = tm("ffn_residual+transpose(compiler)", lambda: self.glue("ffn_add")(x, m))
