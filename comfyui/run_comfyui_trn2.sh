@@ -53,8 +53,13 @@ ln -sfn "$here/nkidnn_trn2" "$run/custom_nodes/nkidnn_trn2"
 
 yaml="$run/extra_model_paths.yaml"
 {
-    echo "nkidnn_nodes:"
-    echo "  custom_nodes: $run/custom_nodes"
+    # If the pack is already installed in ComfyUI/custom_nodes, do not load it a second time.
+    if [ -e "$comfy/custom_nodes/nkidnn_trn2" ]; then
+        echo "run_comfyui_trn2.sh: using $comfy/custom_nodes/nkidnn_trn2 (already installed there)" >&2
+    else
+        echo "nkidnn_nodes:"
+        echo "  custom_nodes: $run/custom_nodes"
+    fi
     if [ -n "${NKIDNN_COMFY_MODELS:-}" ]; then
         echo "nkidnn_models:"
         echo "  base_path: $NKIDNN_COMFY_MODELS"

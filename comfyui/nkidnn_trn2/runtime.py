@@ -46,6 +46,7 @@ logger = logging.getLogger("nkidnn.comfy")
 KEY = "nkidnn"
 _CALL = contextvars.ContextVar("nkidnn_call", default=None)
 _LOCK = threading.RLock()
+_BUILD_LOCK = threading.Lock()
 _STATE = {
     "engine": None,
     "builds": [],
@@ -260,8 +261,8 @@ class Engine:
             with _heartbeat(what):
                 out = self._call(x, timesteps, context)
             dt = time.time() - t0
-            self.seen.add(shape_key)
             with _LOCK:
+                self.seen.add(shape_key)
                 _STATE["first_calls"].append({"time": time.time(), "x": list(x.shape), "context": list(context.shape),
                                               "seconds": round(dt, 2), "estimate_s": round(est)})
             logger.info("nkiDNN Trn2: first call for latent %s done in %.1f s", list(x.shape), dt)
@@ -330,31 +331,47 @@ def _make_multi(entry, make_runner, opts):
         multi.calibrate(*entry.calibration_inputs())
         chosen = multi.select(2)
     sel = {"devices": chosen, "prefer": list(multi.prefer), "calibration": multi.calibration}
-    _STATE["selection"][tuple(devices)] = sel
+    with _LOCK:
+        _STATE["selection"][tuple(devices)] = sel
     logger.info("nkiDNN Trn2: devices=auto picked %s (%s)", chosen,
                 ", ".join(f"{c['device']} {c['sustained_ms']} ms die {c['die']}" for c in multi.calibration))
     return multi, {"mode": "auto", "calibrated": True, "reused": False, **sel}
 
 
+def _current(key, base):
+    eng = _STATE["engine"]
+    if eng is not None and eng.key == key and eng.base_ref() is base:
+        return eng
+    return None
+
+
 def _get_engine(entry, base, patcher, opts):
     key = (entry.name, id(base), str(patcher.patches_uuid), opts)
     with _LOCK:
-        eng = _STATE["engine"]
-        if eng is not None and eng.key == key and eng.base_ref() is base:
-            return eng
-        if eng is None:
+        eng = _current(key, base)
+    if eng is not None:
+        return eng
+    # Building takes seconds to a minute. _BUILD_LOCK serializes builds; _LOCK (read by /nkidnn/status on the
+    # server's event loop) is only held for the short state changes.
+    with _BUILD_LOCK:
+        with _LOCK:
+            eng = _current(key, base)
+            if eng is not None:
+                return eng
+            old = _STATE["engine"]
+            _STATE["engine"] = None
+        if old is None:
             reason = "first use"
-        elif eng.base_ref() is not base:
+        elif old.base_ref() is not base:
             reason = "different model"
-        elif eng.key[2] != key[2]:
+        elif old.key[2] != key[2]:
             reason = "weight patches changed (patches_uuid)"
         else:
             reason = "node options changed"
-        if eng is not None:
+        if old is not None:
             logger.info("nkiDNN Trn2: releasing the previous runner (%s)", reason)
-            _STATE["engine"] = None
-            eng.close()
-            del eng
+            old.close()
+            del old
             gc.collect()
         t0 = time.time()
         logger.info("nkiDNN Trn2: building the %s runner (%s; options %s)", entry.name, reason, asdict(opts))
@@ -365,23 +382,25 @@ def _get_engine(entry, base, patcher, opts):
             del sd, make_runner
         build_s = round(time.time() - t0, 2)
         eng = Engine(entry, opts, key, base, multi, devices_info, build_s)
-        _STATE["engine"] = eng
-        _STATE["builds"].append({"time": time.time(), "reason": reason, "model": entry.name,
-                                 "patches_uuid": key[2], "options": asdict(opts), "devices": list(multi.devices),
-                                 "seconds": build_s})
+        with _LOCK:
+            _STATE["engine"] = eng
+            _STATE["builds"].append({"time": time.time(), "reason": reason, "model": entry.name,
+                                     "patches_uuid": key[2], "options": asdict(opts),
+                                     "devices": list(multi.devices), "seconds": build_s})
         logger.info("nkiDNN Trn2: runner ready on %s in %.1f s", list(multi.devices), build_s)
         return eng
 
 
 def release():
     """Drop the runner (frees its device memory)."""
-    with _LOCK:
-        eng = _STATE["engine"]
-        _STATE["engine"] = None
-    if eng is not None:
-        eng.close()
-        del eng
-        gc.collect()
+    with _BUILD_LOCK:
+        with _LOCK:
+            eng = _STATE["engine"]
+            _STATE["engine"] = None
+        if eng is not None:
+            eng.close()
+            del eng
+            gc.collect()
 
 
 def status(since=0):

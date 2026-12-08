@@ -23,8 +23,11 @@ node pack through an extra-model-paths yaml (the ComfyUI folder is not modified)
 --use-pytorch-cross-attention`. Paths are set with `NKIDNN_COMFYUI` (default `~/ComfyUI`), `NKIDNN_PYTHON`
 (default `~/venvs/anima/bin/python`), `NKIDNN_COMFY_MODELS` (a folder with `diffusion_models/`, `text_encoders/`,
 `vae/`, `loras/`), `NKIDNN_COMFY_LORAS`; other arguments go to ComfyUI. Instead of the yaml you can also link
-`comfyui/nkidnn_trn2` into `ComfyUI/custom_nodes/`, but start ComfyUI through the script either way: if the
-environment is missing, the node refuses to run and says what is missing.
+`comfyui/nkidnn_trn2` into `ComfyUI/custom_nodes/` (the script then uses that copy), but start ComfyUI through the
+script either way: if the environment is missing, the node refuses to run and says what is missing.
+
+ComfyUI logs "Torch already imported" at start: the node's prestartup script imports `torch_neuronx` before
+ComfyUI's model code, the same order as the reference scripts. Set `NKIDNN_PRESTARTUP_IMPORT=0` to skip it.
 
 `workflows/anima_trn2.json` is an API-format graph (Anima, 1024x1024, 30 steps, CFG 4.5): `POST /prompt` it, or load
 it in the UI.
