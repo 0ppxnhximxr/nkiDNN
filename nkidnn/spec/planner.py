@@ -31,6 +31,12 @@
 5. 장벽: 기본은 분할이 바뀌거나 모르는 경계에만("split", block_gen.split_changes, 이 형상의 T와 LNC로 정한다:
    ffn_glu_fm은 토큰을 나누면 토큰 커널과 같은 경계라 앞뒤 장벽이 없고, 은닉을 나누면 앞뒤에 둔다). "all"이면 모든 단계 경계(block.py와
    같다). 컴파일 시점 코어 장벽 검사기(block_gen.barrier_check)가 최종 안전망이다(실행기가 처음 만드는 커널마다).
+6. 컴파일 크기: 고른 칸의 생성기 프로그램마다 컴파일 최대 RSS를 추정하고(program_gb, measured.COMPILE_SIZE), 하나라도
+   한도(measured.COMPILE_LIMIT_GB)를 넘으면 컴파일을 시도하지 않고 stages 칸으로 간다(이유 "size_estimate: ..."). 큰
+   길이에서는 실패하는 컴파일 시도 자체가 호스트 메모리를 다 쓰기 때문이다. stages 칸에서는 셀프 어텐션을 head 묶음
+   G개로 나눠 부른다(Segment.head_groups, 실행기가 run_stages의 call로 넘기는 stage_calls.head_group_call): G는 H의
+   약수이고 LNC 2면 묶음당 head가 짝수인 것 가운데, attention2_fm 한 호출의 추정이 한도 안인 가장 작은 값이다(한도 안이면
+   1. 묶음 1이면 지금과 호출열이 같다). rung 인자로 칸을 정해 부르면 크기로 바꾸지 않는다(시험용).
 
 Anima·MOSS 1024²에서 폴백(규칙 3, 4)이 생기면 실패다(판정 12). 호출 쪽이 schedule.fallbacks를 보고 판정한다.
 """
@@ -97,6 +103,7 @@ class Segment:
     spec: object = None          # kernel/stages: 부분 명세(BlockSpec). halves 순서대로
     plan: object = None          # kernel/stages: BlockPlan
     reason: str = ""             # compiler: 이유
+    head_groups: int = 1         # stages: 셀프 어텐션을 나눠 부를 head 묶음 수(1이면 한 번에)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,21 +113,102 @@ class BlockSchedule:
     notes: tuple                 # 폴백이 아닌 기록(크로스 세 커널 등)
     rung: str = "default"        # 고른 칸(RUNGS)
     key: tuple = ()              # kernel_key(실제로 쓴 명세, 형상, 상수): 실행 중 칸 표의 키
+    size: tuple = ()             # 컴파일 크기 추정 ((이름, 값), ...): program_gb, limit_gb, by_size, head_groups, ...
 
     @property
     def single_kernel(self):
         return len(self.segments) == 1 and self.segments[0].kind == "kernel"
+
+    @property
+    def size_info(self):
+        return dict(self.size)
 
     def describe(self):
         segs = []
         for s in self.segments:
             if s.kind in ("kernel", "stages"):
                 st = [(st.kernel, dict(st.params)) for st in s.plan.stages]
-                segs.append({s.kind: list(s.halves), "stages": st, "barriers": list(s.plan.barriers)})
+                d = {s.kind: list(s.halves), "stages": st, "barriers": list(s.plan.barriers)}
+                if s.kind == "stages":
+                    d["head_groups"] = s.head_groups
+                segs.append(d)
             else:
                 segs.append({"compiler": list(s.halves), "reason": s.reason})
         return {"rung": self.rung, "segments": segs, "fallbacks": [list(f) for f in self.fallbacks],
-                "notes": list(self.notes)}
+                "notes": list(self.notes), "size": dict(self.size)}
+
+
+# ---------------------------------------------------------------- 컴파일 크기 추정(measured.COMPILE_SIZE)
+
+def _cdiv(a, b):
+    return -(-int(a) // int(b))
+
+
+def attn_slots(B, H, lq, lk, lnc, size=None):
+    """attention2_fm 한 호출의 코어당 슬롯: ceil(B·H·ceil(Lq/q_block) / LNC) × ceil(Lk/k_tile)."""
+    c = size or _measured.COMPILE_SIZE
+    units = int(B) * int(H) * _cdiv(lq, c["q_block"])
+    return _cdiv(units, max(1, int(lnc))) * _cdiv(lk, c["k_tile"])
+
+
+def attn_call_gb(B, H, lq, lk, lnc, size=None):
+    c = size or _measured.COMPILE_SIZE
+    return c["gb_per_attn_slot"] * attn_slots(B, H, lq, lk, lnc, c)
+
+
+def token_call_gb(T, lnc, size=None):
+    c = size or _measured.COMPILE_SIZE
+    return c["gb_per_token"] * _cdiv(T, max(1, int(lnc)))
+
+
+def stage_gb(kernel, h, inp, heads=None, size=None):
+    """단계 커널 한 호출의 컴파일 최대 RSS 추정(GB). heads: attention2_fm을 head 묶음으로 부를 때 묶음당 head 수."""
+    if kernel == "attention2_fm":
+        lk = inp.tokens if h.kind == "self" else inp.n_ctx
+        return attn_call_gb(inp.batch, h.heads if heads is None else heads, inp.tokens, lk, inp.lnc, size)
+    return token_call_gb(inp.tokens * inp.batch, inp.lnc, size)
+
+
+def program_gb(halves, inp, size=None):
+    """생성기 프로그램 하나(절반들의 단계를 모두 담은 block_gen_fm 호출)의 컴파일 최대 RSS 추정(GB)."""
+    c = size or _measured.COMPILE_SIZE
+    return c["fused_factor"] * sum(stage_gb(k, h, inp, size=c) for h in halves for k in half_stages(h))
+
+
+def point_gb(shape, size=None):
+    """measured.COMPILE_POINTS의 꼴 하나의 추정(GB). rules 게이트가 실측과 대조한다."""
+    c = size or _measured.COMPILE_SIZE
+    if shape["kind"] == "attention":
+        return attn_call_gb(shape["B"], shape["H"], shape["Lq"], shape["Lk"], shape["lnc"], c)
+    if shape["kind"] == "token":
+        return token_call_gb(shape["T"], shape["lnc"], c)
+    if shape["kind"] == "block":
+        T = shape["B"] * shape["L"]
+        return c["fused_factor"] * (attn_call_gb(shape["B"], shape["H"], shape["L"], shape["L"], shape["lnc"], c)
+                                    + shape["n_token_stages"] * token_call_gb(T, shape["lnc"], c))
+    raise ValueError(f"unknown compile point kind {shape['kind']!r}")
+
+
+def head_group_choices(n_heads, lnc):
+    """가능한 head 묶음 수(오름차순): n_heads의 약수이고, LNC 2면 묶음당 head가 짝수(attention2_fm이 head를 두 물리
+    코어에 나눈다. split.head_group_bounds와 같은 조건)."""
+    out = []
+    for g in range(1, int(n_heads) + 1):
+        if n_heads % g == 0 and (int(lnc) != 2 or (n_heads // g) % 2 == 0):
+            out.append(g)
+    return out
+
+
+def choose_head_groups(h, inp, limit_gb, size=None):
+    """셀프 어텐션 절반 h를 stages로 부를 때의 head 묶음 수: 한 호출의 추정이 한도 안인 가장 작은 G. 없으면 가장 큰
+    G(그래도 한도를 넘는다). -> (G, 묶음당 한 호출의 추정 GB)."""
+    choices = head_group_choices(h.heads, inp.lnc)
+    for g in choices:
+        gb = stage_gb("attention2_fm", h, inp, heads=h.heads // g, size=size)
+        if gb <= limit_gb:
+            return g, gb
+    g = choices[-1]
+    return g, stage_gb("attention2_fm", h, inp, heads=h.heads // g, size=size)
 
 
 # ---------------------------------------------------------------- 단계별 SBUF 미리 보기
@@ -200,14 +288,18 @@ def _ffn_fits(spec, h, inp, budget):
 # ---------------------------------------------------------------- 계획
 
 def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="split", budget=SBUF_BYTES_TRN2,
-               table=_measured, rung=None, rung_of=None, compiler_halves=()):
+               table=_measured, rung=None, rung_of=None, compiler_halves=(), size_limit_gb=None, head_groups=None):
     """블록 하나의 일정. self_score_max / cross_score_max: 이 블록의 셀프 / 비융합 크로스 어텐션 상수(None이면 일반
     경로). 같은 블록 안에 셀프 절반이 여럿이면 같은 상수를 쓴다. rung: 사다리 칸(None이면 rung_of(명세, inp) ->
     (칸, 이유) 또는 None(rung_of(명세, inp, 셀프 상수, 크로스 상수)), 그다음 table.known_rungs()의 표(shape_key),
     없으면 default). compiler_halves: 일부러 컴파일러 경로로
-    보낼 절반 번호들(시험용, 폴백으로 기록한다)."""
+    보낼 절반 번호들(시험용, 폴백으로 기록한다). size_limit_gb: 컴파일 크기 한도(None이면 table.COMPILE_LIMIT_GB,
+    float("inf")면 크기로 칸을 바꾸지 않는다). head_groups: stages 칸의 셀프 어텐션 head 묶음 수(None이면 크기로 고른다.
+    시험용으로 정해 줄 때는 rung="stages"와 같이)."""
     if rung is not None and rung not in RUNGS:
         raise ValueError(f"rung must be one of {RUNGS}, got {rung!r}")
+    requested = rung is not None
+    limit = float(table.COMPILE_LIMIT_GB if size_limit_gb is None else size_limit_gb)
     if type(spec) is not BlockSpec:
         raise TypeError("spec must be BlockSpec")
     if len(spec.halves) > MAX_HALVES:
@@ -275,6 +367,7 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
             cur.append(i)
     if cur:
         groups.append(tuple(cur))
+    base_groups = list(groups)
     eff = dataclasses.replace(spec, halves=tuple(halves))
     key = kernel_key(eff, inp, s_max, c_max)
     for i, why in sorted(compiler.items()):
@@ -305,6 +398,48 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
             else:
                 split_groups.append(g)
         groups = split_groups
+
+    # 컴파일 크기(규칙 6): 생성기 프로그램 하나라도 한도를 넘으면 컴파일하지 않고 stages로
+    size = {"limit_gb": limit}
+    progs = [g for g in groups if not (g and g[0] == "compiler")]
+    if rung != "stages" and progs:
+        est = max(program_gb([halves[i] for i in g], inp, table.COMPILE_SIZE) for g in progs)
+        size["program_gb"] = round(est, 2)
+        if est > limit and not requested:
+            why = (f"size_estimate: {rung} program {est:.1f} GB > limit {limit:g} GB "
+                   f"(measured.COMPILE_SIZE); compiling is not attempted")
+            notes.append(why)
+            size["by_size"] = True
+            size["rung_before_size"] = rung
+            rung = "stages"
+            relax = {}
+            groups = list(base_groups)           # split으로 나눈 것을 되돌린다(stages는 묶음마다 단계를 따로 부른다)
+        elif est > limit:
+            notes.append(f"size_estimate: {rung} program {est:.1f} GB > limit {limit:g} GB, kept (rung requested)")
+    n_groups = 1
+    if rung == "stages":
+        selfs = [h for i in kernel_halves for h in (halves[i],) if type(h) is AttnHalf and h.kind == "self"]
+        if head_groups is not None:
+            n_groups = int(head_groups)
+            if selfs and n_groups not in head_group_choices(selfs[0].heads, inp.lnc):
+                raise ValueError(f"head_groups {n_groups} is not one of {head_group_choices(selfs[0].heads, inp.lnc)} "
+                                 f"(heads {selfs[0].heads}, lnc {inp.lnc})")
+            size["head_groups_requested"] = n_groups
+        elif selfs:
+            n_groups, gb = choose_head_groups(selfs[0], inp, limit, table.COMPILE_SIZE)
+            size["attention_call_gb"] = round(gb, 2)
+            if gb > limit:
+                notes.append(f"size_estimate: attention2_fm with {selfs[0].heads // n_groups} heads per group is still "
+                             f"{gb:.1f} GB > limit {limit:g} GB")
+        stage_max = max((stage_gb(k, h, inp, heads=(h.heads // n_groups if k == "attention2_fm" and h.kind == "self"
+                                                    else None), size=table.COMPILE_SIZE)
+                         for i in kernel_halves for h in (halves[i],) for k in half_stages(h)), default=0.0)
+        size["stage_gb"] = round(stage_max, 2)
+        size["head_groups"] = n_groups
+        if n_groups > 1 and selfs:
+            notes.append(f"stages: self attention in {n_groups} head groups of {selfs[0].heads // n_groups}")
+    elif head_groups is not None and int(head_groups) != 1:
+        raise ValueError("head_groups applies to the stages rung only")
     if rung != "default":
         fallbacks.append((rung, kernel_halves, why or ""))
 
@@ -337,8 +472,11 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
         plan = simple_plan(sub, score_max=sm, barriers=barriers, params=pr, mask_tail=inp.mask_tail, n_tokens=T,
                            n_cores=inp.lnc)
         check_plan(sub, plan, T, inp.lnc)
-        segments.append(Segment(kind="stages" if rung == "stages" else "kernel", halves=tuple(g), spec=sub, plan=plan))
-    return BlockSchedule(segments=tuple(segments), fallbacks=tuple(fallbacks), notes=tuple(notes), rung=rung, key=key)
+        has_self = any(type(halves[i]) is AttnHalf and halves[i].kind == "self" for i in g)
+        segments.append(Segment(kind="stages" if rung == "stages" else "kernel", halves=tuple(g), spec=sub, plan=plan,
+                                head_groups=n_groups if (rung == "stages" and has_self) else 1))
+    return BlockSchedule(segments=tuple(segments), fallbacks=tuple(fallbacks), notes=tuple(notes), rung=rung, key=key,
+                         size=tuple(sorted(size.items())))
 
 
 def required_barriers(plan, spec=None, n_tokens=None, n_cores=None):

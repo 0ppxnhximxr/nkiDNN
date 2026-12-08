@@ -34,6 +34,12 @@ NCC_IBIR229)로 멈추면 그 (명세, 형상)을 다음 칸으로 내리고 블
 컴파일과 같은 단계를 거치므로 실패는 대개 거기서(코어 없이) 드러나고, 검사를 껐으면 호출에서 드러난다. 내린 칸은
 이유와 같이 칸 표(디스크, $NKIDNN_RUNG_DIR 또는 ~/.cache/nkidnn/rungs, 커널 소스 해시별)에 남아 다음 프로세스는 실패하는
 컴파일을 다시 하지 않는다. 이미 아는 구성은 measured.known_rungs()가 처음부터 그 칸을 준다. summary()의 rungs에 남는다.
+
+컴파일 크기(planner 규칙 6): 큰 길이에서는 실패하는 컴파일 시도 자체가 호스트 메모리를 다 쓰므로, 계획기가 추정
+(measured.COMPILE_SIZE)이 한도를 넘는 블록을 처음부터 stages 칸 + 셀프 어텐션 head 묶음 G로 둔다. 실행기는 그 구간을
+run_stages(call=stage_calls.head_group_call)로 부르고(G 1이면 call 없이, 지금과 같은 호출열), 고른 칸·이유·G를
+size_events와 칸 표(source size_estimate: 기록만, 다음 실행도 계획기가 다시 계산한다)에 남긴다. size_limit_gb로 한도를
+바꿀 수 있다(시험용).
 """
 
 import dataclasses
@@ -136,7 +142,11 @@ def _exact_scores(r, mask):
 
 
 class RungTable:
-    """실행 중에 내려간 칸의 디스크 기록. 키: (칸 표 키, 커널 소스 해시). 값: {"rung", "reason", ...}."""
+    """칸의 디스크 기록. 키: (칸 표 키, 커널 소스 해시). 값: {"rung", "reason", "source", ...}.
+
+    source "descent": 실행 중 컴파일이 SBUF 할당 실패로 멈춰 내려간 칸. 다음 실행은 실패하는 컴파일 없이 그 칸으로 간다(get).
+    source "size_estimate": 계획기가 컴파일 크기 추정으로 고른 칸(stages)과 head 묶음 수. 기록만 하고 get은 돌려주지
+    않는다: 추정식(measured.COMPILE_SIZE)은 커널 소스 해시에 들어가지 않으므로, 식이 바뀌면 계획기가 다시 계산해야 한다."""
 
     def __init__(self, root=None):
         self.root = os.path.expanduser(root or os.environ.get("NKIDNN_RUNG_DIR", "~/.cache/nkidnn/rungs"))
@@ -145,20 +155,26 @@ class RungTable:
         h = hashlib.sha256(repr((tuple(key), kernel_sources_hash())).encode()).hexdigest()
         return os.path.join(self.root, h + ".json")
 
-    def get(self, key):
+    def read(self, key):
+        """기록 전체(dict) 또는 None."""
         try:
             with open(self._path(key)) as f:
-                d = json.load(f)
-            return d["rung"], d["reason"]
-        except (OSError, ValueError, KeyError):
+                return json.load(f)
+        except (OSError, ValueError):
             return None
 
-    def put(self, key, rung, reason):
+    def get(self, key):
+        d = self.read(key)
+        if not d or d.get("source", "descent") != "descent" or "rung" not in d:
+            return None
+        return d["rung"], d.get("reason", "")
+
+    def put(self, key, rung, reason, source="descent", **extra):
         os.makedirs(self.root, exist_ok=True)
         path = self._path(key)
         tmp = path + f".tmp{os.getpid()}"
         with open(tmp, "w") as f:
-            json.dump({"rung": rung, "reason": reason, "key": list(key),
+            json.dump({"rung": rung, "reason": reason, "source": source, "key": list(key), **extra,
                        "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f, indent=1)
         os.replace(tmp, path)
 
@@ -177,10 +193,14 @@ class SpecRunner(nn.Module):
     kernel_edges = True          # MultiCoreDiT: forward_cpu 경로를 쓴다
 
     def __init__(self, wiring, barriers="split", check_finite=True, barrier_check=None, rung_table=None,
-                 force_compiler=None, diagnostics=None, diag_blocks=None):
+                 force_compiler=None, diagnostics=None, diag_blocks=None, size_limit_gb=None):
         super().__init__()
         self.wiring = wiring
         self.barriers = barriers
+        self.size_limit_gb = size_limit_gb  # 계획기의 컴파일 크기 한도(None이면 measured.COMPILE_LIMIT_GB)
+        self.size_events = []               # 크기 추정으로 stages를 고른 블록: {"block", "key", "from", "program_gb", ...}
+        self._size_recorded = set()         # 디스크 표에 크기 기록을 남긴 칸 표 키
+        self._stage_calls = {}              # id(구간) -> (구간, run_stages의 call): head 묶음 호출
         self.check_finite = check_finite
         if barrier_check is None:
             barrier_check = os.environ.get("NKIDNN_BARRIER_CHECK", "1") not in ("0", "false", "no", "off")
@@ -241,9 +261,42 @@ class SpecRunner(nn.Module):
             inp = PlanInput(tokens=key[0], batch=key[1], lnc=w.lnc, n_ctx=key[2], mask_tail=key[3])
             self._schedules[key] = [plan_block(w.block_spec(i), inp, w.self_score_max(i), w.cross_score_max(i),
                                                barriers=self.barriers, rung_of=self._rung_of,
-                                               compiler_halves=self.force_compiler.get(i, ()))
+                                               compiler_halves=self.force_compiler.get(i, ()),
+                                               size_limit_gb=self.size_limit_gb)
                                     for i in range(w.num_blocks)]
+            for i, s in enumerate(self._schedules[key]):
+                self._record_size(i, s)
         return self._schedules[key]
+
+    def _record_size(self, i, sched):
+        """계획기가 크기 추정으로 stages를 고른 블록을 기록한다(실행 기록 size_events, 디스크 표: source size_estimate,
+        고른 칸, 이유, head 묶음 수. 디스크 기록은 칸 표 키마다 한 번)."""
+        info = sched.size_info
+        if not info.get("by_size"):
+            return
+        ev = {"block": i, "key": [str(x) for x in sched.key], "from": info.get("rung_before_size"), "to": sched.rung,
+              "program_gb": info.get("program_gb"), "limit_gb": info.get("limit_gb"),
+              "head_groups": info.get("head_groups"), "attention_call_gb": info.get("attention_call_gb")}
+        self.size_events.append(ev)
+        if self.rung_table and sched.key not in self._size_recorded:
+            reason = next((f[2] for f in sched.fallbacks if f[0] == sched.rung), "size_estimate")
+            self.rung_table.put(sched.key, sched.rung, reason, source="size_estimate",
+                                head_groups=info.get("head_groups"), program_gb=info.get("program_gb"),
+                                limit_gb=info.get("limit_gb"), attention_call_gb=info.get("attention_call_gb"))
+            self._size_recorded.add(sched.key)
+
+    def _stage_call(self, seg):
+        """stages 구간의 run_stages call: head 묶음이 1이면 None(지금과 같은 호출열), 아니면 head_group_call."""
+        g = int(getattr(seg, "head_groups", 1) or 1)
+        if g <= 1:
+            return None
+        hit = self._stage_calls.get(id(seg))
+        if hit is None:
+            from nkidnn.spec.stage_calls import head_group_call
+            heads = next(h.heads for h in seg.spec.halves if type(h) is AttnHalf and h.kind == "self")
+            hit = (seg, head_group_call(heads, g, lnc=self.wiring.lnc))
+            self._stage_calls[id(seg)] = hit
+        return hit[1]
 
     def _descend(self, sched_key, i, code):
         """블록 i의 (명세, 형상)을 다음 칸으로 내리고 일정을 다시 만든다. 마지막 칸이면 False."""
@@ -387,12 +440,13 @@ class SpecRunner(nn.Module):
             if self.diagnostics and (self.diag_blocks is None or i in self.diag_blocks):
                 # 진단 모드: 단계 커널을 따로 부르고 어텐션은 check=True로(속도 보장 없음. 꺼져 있으면 이 길을 안 탄다)
                 recs = []
-                x_T = run_stages(x_T, seg.spec, seg.plan, diag=recs, **kw)
+                x_T = run_stages(x_T, seg.spec, seg.plan, diag=recs, call=self._stage_call(seg), **kw)
                 self._diag_collect(i, seg, recs, key_mask)
                 continue
             seen = id(seg) in self._seg_seen
             if seg.kind == "stages":
-                x_T = run_stages(x_T, seg.spec, seg.plan, **kw)
+                # head 묶음(seg.head_groups > 1)이면 셀프 어텐션을 묶음마다 부르고 잇는다(stage_calls.head_group_call)
+                x_T = run_stages(x_T, seg.spec, seg.plan, call=self._stage_call(seg), **kw)
                 if not seen:
                     self._first_sync(sched_key, seg)
                 continue
@@ -539,11 +593,13 @@ class SpecRunner(nn.Module):
                               "compiled": sum(not c["cached"] for c in bc),
                               "seconds": round(sum(c["seconds"] for c in bc), 1)}
         s["rung_events"] = list(self.rung_events)
+        s["size_events"] = list(self.size_events)
         if self.last_schedule_key is not None:
             sch = self._schedules[self.last_schedule_key]
             s["schedule_key"] = list(self.last_schedule_key)
             s["single_kernel_blocks"] = sum(x.single_kernel for x in sch)
             s["rungs"] = sorted({x.rung for x in sch})
+            s["head_groups"] = sorted({g.head_groups for x in sch for g in x.segments if g.kind == "stages"})
             s["fallbacks"] = [list(map(str, f)) for f in self.fallbacks()]
             s["notes"] = sorted({n for x in sch for n in x.notes})
         return s

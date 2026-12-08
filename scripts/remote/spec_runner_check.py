@@ -624,7 +624,9 @@ def cmd_hostgate(a):
                 ValueError. 맞는 CPU 마스크는 통과. device_mask가 돌려준 마스크는 다시 검사하지 않고, 다른 mask_tail로
                 오면 다시 검사한다.
       diag:*    diag_blocks를 준 진단 모드가 블록 28개를 다 돌리고 고른 블록만 진단 길(단계 커널)로 보낸다.
-      kwargs:*  kernelized의 attention_fm·ffn_half_fm이 키워드 인자 이름을 검사한다(틀린 이름은 TypeError)."""
+      kwargs:*  kernelized의 attention_fm·ffn_half_fm이 키워드 인자 이름을 검사한다(틀린 이름은 TypeError).
+      size:*    MOSS 꼴 N 16512: 계획기가 크기 추정으로 stages + head 묶음 2를 고르고, 생성기 컴파일을 부르지 않고, run_stages에
+                묶음 call을 넘기고, 디스크 표에 size_estimate 기록(get은 무시)을 남긴다. N 4224는 default."""
     from torch import nn
 
     from nkidnn.kernels.attention import attention_fm as raw_attention_fm
@@ -753,7 +755,87 @@ def cmd_hostgate(a):
             except TypeError as e:
                 ck(f"kwargs:{name}_rejects_unknown", "not_an_argument" in str(e), e)
 
-    for sec_name, sec in (("mask", sec_mask), ("diag", sec_diag), ("kwargs", sec_kwargs)):
+    def sec_size():
+        """큰 길이: 계획기가 크기 추정으로 stages + head 묶음을 고르고, 실행기가 그것을 디스크 표에 기록(source
+        size_estimate, get은 돌려주지 않는다)하고, stages 구간을 head 묶음 call로 run_stages에 넘기는지."""
+        import tempfile
+
+        from nkidnn.spec import AttnHalf as _AH
+        from nkidnn.spec import BlockSpec as _BS
+        from nkidnn.spec import FfnHalf as _FH
+        joint = _BS(dim=3072, residual="fp32", halves=(
+            _AH(kind="self", heads=24, kv_heads=24, head_dim=128, norm="rms", norm_eps=1e-6, qk_norm="rms",
+                qk_norm_eps=1e-6, rope="split_half", qkv_bias=False, out_bias=False, key_mask=False,
+                softmax_scale=None, fused=False),
+            _FH(norm="rms", norm_eps=1e-6, hidden=8192, kind="glu", act="situ", act_params=(4.0, 25.0), bias=False)))
+        glu_names = (names[0], ("s1p", "shift", "gate", "w1", "w2"))
+
+        class MossFake(FakeWiring):
+            num_blocks = 3
+
+            def __init__(self):
+                super().__init__()
+                self.spec = joint
+
+            def self_score_max(self, i):
+                return 41.6
+
+            def cross_score_max(self, i):
+                return None
+
+            def n_ctx(self, context_kv):
+                return 0
+
+            def half_tensors(self, i, h, half_spec, mods, context_kv):
+                return {n: self.t[n] for n in glu_names[h]}
+
+        seen_calls = []
+        orig_stages = srm.run_stages
+
+        def fake_stages(x, spec, plan, call=None, **kw):
+            seen_calls.append(call)
+            return x
+        srm.run_stages = fake_stages
+        try:
+            table = srm.RungTable(tempfile.mkdtemp(prefix="nkidnn_rungs_hostgate_"))
+            r = srm.SpecRunner(MossFake(), barrier_check=False, rung_table=table)
+            r.block_fn = fake_block
+            calls.clear()
+            r.run_blocks(torch.zeros(1, 16512), 1, None, None, None, n_ctx=0)
+            sch = r.schedules(16512, 1, 0)
+            ck("size:L16512_stages_g2", all(s.rung == "stages" and s.segments[0].head_groups == 2 for s in sch),
+               [(s.rung, s.segments[0].head_groups) for s in sch])
+            ck("size:no_generator_compile_call", not calls, f"block_gen_fm calls {len(calls)}")
+            ck("size:stage_call_has_groups", len(seen_calls) == 3
+               and all(getattr(c, "head_groups", None) == 2 for c in seen_calls),
+               [getattr(c, "head_groups", None) for c in seen_calls])
+            ck("size:events_recorded", len(r.size_events) == 3 and all(e["head_groups"] == 2 for e in r.size_events),
+               r.size_events[:1])
+            rec = table.read(sch[0].key)
+            ck("size:disk_record", rec is not None and rec.get("source") == "size_estimate"
+               and rec.get("head_groups") == 2 and rec.get("rung") == "stages"
+               and str(rec.get("reason", "")).startswith("size_estimate"), rec)
+            ck("size:disk_record_not_a_descent", table.get(sch[0].key) is None, "get() must ignore size records")
+            # 크기 한도 안(N 4224)이면 default, generator 호출, run_stages 안 탄다
+            seen_calls.clear()
+            calls.clear()
+            r2 = srm.SpecRunner(MossFake(), barrier_check=False, rung_table=table)
+            r2.block_fn = fake_block
+            r2.run_blocks(torch.zeros(1, 4224), 1, None, None, None, n_ctx=0)
+            ck("size:L4224_default", all(s.rung == "default" for s in r2.schedules(4224, 1, 0)) and len(calls) == 3
+               and not seen_calls and not r2.size_events, f"calls {len(calls)} stages {len(seen_calls)}")
+            # 묶음 1인 stages(작은 한도가 아니라 칸을 직접: 디스크 표의 descent 기록)는 call None(지금과 같은 호출열)
+            table.put(r2.schedules(4224, 1, 0)[0].key, "stages", "test descent")
+            r3 = srm.SpecRunner(MossFake(), barrier_check=False, rung_table=table)
+            r3.block_fn = fake_block
+            seen_calls.clear()
+            r3.run_blocks(torch.zeros(1, 4224), 1, None, None, None, n_ctx=0)
+            ck("size:stages_one_group_call_none", seen_calls and all(c is None for c in seen_calls)
+               and all(s.segments[0].head_groups == 1 for s in r3.schedules(4224, 1, 0)), seen_calls)
+        finally:
+            srm.run_stages = orig_stages
+
+    for sec_name, sec in (("mask", sec_mask), ("diag", sec_diag), ("kwargs", sec_kwargs), ("size", sec_size)):
         try:
             sec()
         except Exception as e:  # noqa: BLE001 (시험이 예외로 멈추면 그 절을 실패로 적고 다음 절로)

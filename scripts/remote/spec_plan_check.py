@@ -149,7 +149,8 @@ def cmd_rules(a):
        f"{s_a.rung} {s_b.rung} {s_c.rung}")
     # ---- 긴 context: 크로스 세 커널(폴백 아님), KernelDiT의 규칙과 같다
     inp = PlanInput(tokens=4096, batch=4, n_ctx=640)
-    s = plan_block(anima_block("fp32"), inp, 27.7, 16.6)
+    # 크로스 선택만 본다(배치 4는 추정 38 GB로 컴파일 크기 한도를 넘어 stages가 된다: size_rules)
+    s = plan_block(anima_block("fp32"), inp, 27.7, 16.6, size_limit_gb=float("inf"))
     ck("anima_ctx640_B4:cross_three_kernel", plan_choice(s)["cross_fused"] is False and not s.fallbacks
        and s.single_kernel, json.dumps(s.describe())[:300])
     # KernelDiT는 이때 dit_block_fm(셀프·크로스 모두 attention_fm)으로 간다. 생성기는 attention2_fm이라 이 경우는
@@ -202,17 +203,87 @@ def cmd_rules(a):
                                                        act="silu", act_params=(), bias=False)))
     for res_key, hw in MOSS_HW.items():
         for b in BUCKETS:
-            s = plan_block(probe, PlanInput(tokens=hw + b, batch=1), 41.6, None)
+            # SBUF 미리 보기만 본다(컴파일 크기 규칙은 size_rules가 따로 본다: 2048²는 크기로 stages가 된다)
+            s = plan_block(probe, PlanInput(tokens=hw + b, batch=1), 41.6, None, size_limit_gb=float("inf"))
             ck(f"moss_width_{res_key}_b{b}:kernels_fit", s.single_kernel and not s.fallbacks,
                json.dumps(s.describe())[:200])
     glu_rules(ck)
     mask_rules(ck)
     review_rules(ck)
+    size_rules(ck)
     print(json.dumps({"checks": len(ck.items), "failed": ck.failed}))
     if a.out:
         with open(os.path.expanduser(a.out), "w") as f:
             json.dump({"checks": ck.items, "plans": out}, f, indent=1)
     return 0 if not ck.failed else 1
+
+
+def size_rules(ck):
+    """컴파일 크기 규칙(planner 규칙 6, measured.COMPILE_SIZE): 추정식이 실측 점을 다시 내는지, 한도를 넘는 블록은
+    컴파일 없이 stages + head 묶음으로 가는지, 지금 돌아가는 꼴(Anima 1024²·1536², MOSS 1024²·1456²)은 그대로인지, 틀린
+    변형(한도 무한대)이 default를 고르는지."""
+    from nkidnn.spec import measured
+    from nkidnn.spec.planner import head_group_choices, point_gb
+    lim = measured.COMPILE_LIMIT_GB
+    for name, shape, gb, result, _src in measured.COMPILE_POINTS:
+        est = point_gb(shape)
+        if gb is not None:
+            ck(f"size:point {name}", abs(est - gb) <= 0.1 * gb, f"estimate {est:.2f} GB, measured {gb} GB ({result})")
+        elif result.startswith("aborted"):
+            ck(f"size:point {name}", est > lim, f"estimate {est:.1f} GB > limit {lim} ({result})")
+        else:
+            ck(f"size:point {name}", est <= lim, f"estimate {est:.1f} GB <= limit {lim} ({result})")
+    ck("size:head_group_choices", head_group_choices(24, 2) == [1, 2, 3, 4, 6, 12]
+       and head_group_choices(16, 2) == [1, 2, 4, 8] and head_group_choices(24, 1) == [1, 2, 3, 4, 6, 8, 12, 24],
+       f"{head_group_choices(24, 2)} {head_group_choices(16, 2)} {head_group_choices(24, 1)}")
+    # 지금 컴파일되는 꼴은 크기로 바뀌지 않는다
+    for res, B, L in (("bf16", 1, 4096), ("fp32", 1, 4096), ("bf16", 2, 4096), ("fp32", 2, 4096), ("bf16", 1, 9216)):
+        s = plan_block(anima_block(res), PlanInput(tokens=L, batch=B, n_ctx=512), 27.7, 16.6)
+        ck(f"size:anima_{res}_B{B}_L{L}_not_by_size", not s.size_info.get("by_size") and s.rung != "stages",
+           json.dumps(s.size_info))
+    # 배치 4·context 640(논리 코어 하나에 넷)은 추정이 한도를 넘는다: 컴파일하지 않고 stages(head 묶음 1)
+    s = plan_block(anima_block("fp32"), PlanInput(tokens=4096, batch=4, n_ctx=640), 27.7, 16.6)
+    ck("size:anima_fp32_B4_ctx640_stages", s.rung == "stages" and s.size_info.get("by_size")
+       and s.segments[0].head_groups == 1, json.dumps(s.size_info))
+    joint, _ = moss_specs()
+    for L in (4096 + 128, 4096 + 4096, 8281 + 512):
+        s = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None)
+        ck(f"size:moss_L{L}_default", s.rung == "default" and s.single_kernel and not s.size_info.get("by_size"),
+           json.dumps(s.size_info))
+    # 2048²: 크기로 stages + head 묶음(16512: 12 head씩 2묶음, 20480: 8 head씩 3묶음), 컴파일하지 않는다
+    for L, want_g in ((16384 + 128, 2), (16384 + 4096, 3)):
+        s = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None)
+        info = s.size_info
+        seg = s.segments[0]
+        ck(f"size:moss_L{L}_stages_by_size", s.rung == "stages" and info.get("by_size")
+           and [g.kind for g in s.segments] == ["stages"] and seg.head_groups == want_g
+           and info.get("attention_call_gb", 1e9) <= lim
+           and any(f[0] == "stages" and f[2].startswith("size_estimate") for f in s.fallbacks),
+           json.dumps(s.describe())[:400])
+        # 틀린 변형: 한도 무한대면 default(컴파일을 시도한다)
+        s_inf = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None, size_limit_gb=float("inf"))
+        ck(f"size:moss_L{L}_infinite_limit_is_default", s_inf.rung == "default" and s_inf.single_kernel,
+           json.dumps(s_inf.size_info))
+        # 칸을 정해 부르면 크기로 바꾸지 않는다(시험용), head 묶음을 정해 줄 수 있다
+        s_req = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None, rung="default")
+        ck(f"size:moss_L{L}_requested_rung_kept", s_req.rung == "default"
+           and any("kept (rung requested)" in n for n in s_req.notes), str(s_req.notes)[:200])
+    s = plan_block(joint, PlanInput(tokens=4224, batch=1, mask_tail=128), 41.6, None, rung="stages", head_groups=3)
+    ck("size:forced_stages_groups", s.rung == "stages" and s.segments[0].head_groups == 3, json.dumps(s.describe())[:300])
+    try:
+        plan_block(joint, PlanInput(tokens=4224, batch=1, mask_tail=128), 41.6, None, rung="stages", head_groups=5)
+        ck("size:bad_head_groups_rejected", False, "accepted 5 groups for 24 heads")
+    except ValueError as e:
+        ck("size:bad_head_groups_rejected", True, str(e)[:120])
+    try:
+        plan_block(joint, PlanInput(tokens=4224, batch=1, mask_tail=128), 41.6, None, head_groups=2)
+        ck("size:head_groups_needs_stages", False, "accepted head_groups on the default rung")
+    except ValueError as e:
+        ck("size:head_groups_needs_stages", True, str(e)[:120])
+    # FFN 절반만 있는 구간(셀프 어텐션 없음)은 묶음 1
+    ffn_only = dataclasses.replace(joint, halves=(joint.halves[1],))
+    s = plan_block(ffn_only, PlanInput(tokens=20480, batch=1), None, None, rung="stages")
+    ck("size:no_self_attention_one_group", s.segments[0].head_groups == 1, json.dumps(s.describe())[:200])
 
 
 def mask_rules(ck):
@@ -253,7 +324,8 @@ def glu_rules(ck):
     probe = dataclasses.replace(joint, halves=(dataclasses.replace(joint.halves[0], key_mask=False), joint.halves[1]))
     for res_key, hw in MOSS_HW.items():
         for b in BUCKETS:
-            s = plan_block(probe, PlanInput(tokens=hw + b, batch=1), 41.6, None)
+            # SBUF와 장벽만 본다(컴파일 크기는 size_rules)
+            s = plan_block(probe, PlanInput(tokens=hw + b, batch=1), 41.6, None, size_limit_gb=float("inf"))
             st = [x.kernel for x in s.segments[0].plan.stages] if s.segments else []
             ck(f"glu_moss_{res_key}_b{b}:single_kernel", s.single_kernel and not s.fallbacks and st[-1] == "ffn_glu_fm"
                and s.segments[0].plan.barriers == (0, 1), json.dumps(s.describe())[:240])

@@ -23,7 +23,11 @@
   compile  --rungs relaxed,split --neff-root <폴더>: (코어 없음) 칸마다 생성기 구간을 컴파일만 해 NEFF를 남긴다
   rung-time --rungs relaxed,split --neff-root <폴더>: 칸마다 구간 NEFF 시간의 합을 번갈아 잰다(nrtpy device, --perf)
   glu-chip [--configs B:res:bias,...]: 셀프 + ffn_glu_fm 블록의 gen·gen_all·seq·stages를 칩에서 바이트 대조
-sim-gate의 stages 변형은 사다리 마지막 칸(block_gen.run_stages: 단계 커널을 하나씩)이다.
+  hg-check --what gen|stages|compare [--groups G] [--reverse] --out-dir <폴더>: (칩, eager) MOSS 꼴 블록(마스크, N 4224)의
+           default 칸(block_gen_fm)과 stages 칸 + head 묶음 G(stage_calls.head_group_call)를 하나씩 돌려 남기고,
+           compare가 gen과 바이트 대조한다(--reverse는 묶음 출력을 거꾸로 잇는 틀린 변형: 달라야 한다)
+sim-gate의 stages 변형은 사다리 마지막 칸(block_gen.run_stages: 단계 커널을 하나씩)이다. sim-gate는 head 묶음(head 12개
+작은 꼴, G 2·3)이 묶음 1과 바이트 동일한지와 거꾸로 잇는 변형이 걸리는지도 본다(split.head_group_views가 있는 트리).
 sim-gate와 barrier-check --block glu는 셀프 어텐션 + gate형 FFN(ffn_glu_fm) 블록도 본다(토큰 512 = 은닉 나누기,
 1024 = 토큰 나누기, bias, 변조 없음).
 
@@ -75,6 +79,8 @@ SHAPES = {   # D, F(=heads*dh), dh, H(FFN 은닉), L(샘플당 토큰), N(크로
     "anima": (2048, 2048, 128, 8192, 4096, 512),
     # 토큰 수가 LNC 코어 사이에 고르게 나뉘지 않는 꼴(코어 0이 64토큰 더 맡는다): 장벽을 뺀 변형의 경쟁이 드러나게
     "anima_odd": (2048, 2048, 128, 8192, 4160, 512),
+    # head 묶음 시험용 작은 꼴: head 12개(dh 64)라 LNC 2에서 묶음 2·3·6이 된다
+    "heads12": (256, 768, 64, 512, 256, 512),
 }
 LN2 = math.log(2.0)
 EPS = 1e-6
@@ -658,6 +664,8 @@ def cmd_sim_gate(a):
     expect("batch_mismatch_across_halves", ValueError, h2_s1p=two["s1p"], h2_shift=two["shift"], h2_gate=two["gate"])
     expect("rope_length", ValueError, rope_T=np.ascontiguousarray(args["rope_T"][:, :, :-64]))
 
+    hg_sim_checks(rec, bytes_eq, lnc, a.seed)
+
     summary = {"lnc": lnc, "shape": a.shape, "checks": len(checks), "passed": len(checks) - len(fails),
                "failed": fails}
     print(json.dumps(summary))
@@ -667,9 +675,128 @@ def cmd_sim_gate(a):
     return 0 if not fails else 1
 
 
+# ---------------------------------------------------------------- head 묶음(stages 칸, 큰 길이)
+
+def _sim_contig(k, *p, **kw):
+    """시뮬레이터 호출: NumPy 뷰(묶음의 행·열 구간)를 연속 배열로 바꿔 넘긴다(칩은 뷰를 그대로 받는다)."""
+    p = [np.ascontiguousarray(x) if isinstance(x, np.ndarray) else x for x in p]
+    kw = {kk: (np.ascontiguousarray(v) if isinstance(v, np.ndarray) else v) for kk, v in kw.items()}
+    return nki.simulate(k)(*p, **kw)
+
+
+def hg_case(B, res, masked, seed=0, lnc=2, tail=128, pad=40):
+    """head 12개 작은 블록(셀프 어텐션 + plain FFN)의 run_stages 인자: (명세, 계획, x, rope, key_mask, 텐서 자리)."""
+    from nkidnn.kernels.block_gen import simple_plan
+    inp = make_inputs("heads12", B, res, seed)
+    spec = make_spec("heads12", res, "unfused", roles=("sa", "ff"))
+    if masked:
+        spec = dataclasses.replace(spec, halves=(dataclasses.replace(spec.halves[0], key_mask=True),) + spec.halves[1:])
+    a_ = gen_args(inp, spec, ("sa", "ff"))
+    x, rope = a_.pop("x_T"), a_.pop("rope_T")
+    L = x.shape[1] // B
+    km, mt = None, 0
+    if masked:
+        km = np.ones((B, L), np.float32)
+        km[:, L - pad:] = 0.0
+        mt = tail
+    plan = simple_plan(spec, score_max={0: inp["c_self"]}, n_tokens=x.shape[1], n_cores=lnc, mask_tail=mt)
+    return spec, plan, x, rope, km, a_
+
+
+def hg_sim_checks(rec, bytes_eq, lnc, seed):
+    """stages 칸의 head 묶음 호출(stage_calls.head_group_call): 묶음 G(2, 3)의 블록 출력이 묶음 1과 바이트 동일한지,
+    틀린 변형(묶음 출력을 거꾸로 잇기)이 걸리는지. split.head_group_views(K1-T8)가 없는 트리면 그 사실을 실패로 남긴다."""
+    try:
+        from nkidnn.kernels.split import head_group_views  # noqa: F401
+    except ImportError as e:
+        rec("head_groups:split_helpers_available", False, f"{e} (K1-T8 split.head_group_views not in this tree)")
+        return
+    from nkidnn.kernels.block_gen import run_stages
+    from nkidnn.spec.planner import head_group_choices
+    from nkidnn.spec.stage_calls import head_group_call
+    H = SHAPES["heads12"][1] // SHAPES["heads12"][2]
+    gs = [g for g in head_group_choices(H, lnc) if g in (2, 3)]
+    for B, res, masked in ((1, "fp32", True), (2, "bf16", False), (1, "bf16", True)):
+        spec, plan, x, rope, km, slots = hg_case(B, res, masked, seed, lnc)
+        tag = f"head_groups:lnc{lnc}_B{B}_{res}_mask{int(masked)}"
+        t0 = time.perf_counter()
+        y1 = np.asarray(run_stages(x, spec, plan, rope_T=rope, call=_sim_contig, key_mask=km, **slots))
+        rec(f"{tag}_G1_finite", np.isfinite(y1.astype(np.float32)).all())
+        for g in gs:
+            yg = np.asarray(run_stages(x, spec, plan, rope_T=rope, call=head_group_call(H, g, lnc, inner=_sim_contig),
+                                       key_mask=km, **slots))
+            rec(f"{tag}_G{g}==G1", bytes_eq(yg, y1), f"sha {hashlib.sha256(yg.tobytes()).hexdigest()[:12]} vs "
+                                                      f"{hashlib.sha256(y1.tobytes()).hexdigest()[:12]}")
+        g = gs[-1]
+        yr = np.asarray(run_stages(x, spec, plan, rope_T=rope,
+                                   call=head_group_call(H, g, lnc, inner=_sim_contig,
+                                                        join_order=list(reversed(range(g)))),
+                                   key_mask=km, **slots))
+        rec(f"{tag}_G{g}_reversed_join_caught", not bytes_eq(yr, y1), "wrong variant must differ")
+        print(f"  {tag}: {time.perf_counter() - t0:.1f} s", flush=True)
+    # LNC 2에서 묶음당 head가 홀수인 묶음 수는 split.head_group_bounds가 막는다
+    if lnc == 2:
+        spec, plan, x, rope, km, slots = hg_case(1, "bf16", False, seed, lnc)
+        try:
+            run_stages(x, spec, plan, rope_T=rope, call=head_group_call(H, 12, lnc, inner=_sim_contig), **slots)
+            rec("head_groups:odd_heads_per_group_rejected", False, "12 groups of 1 head ran under LNC 2")
+        except AssertionError as e:
+            rec("head_groups:odd_heads_per_group_rejected", True, str(e)[:120])
+
+
+def cmd_hg_check(a):
+    """칩(TorchNeuron eager, 코어 하나): MOSS 꼴 블록(D 3072, head 24, 마스크, N = n_img + bucket)을 한 가지로 돌려
+    <out>/<what>.npy에 남긴다. --what gen(block_gen_fm, default 칸) | stages(run_stages, --groups G, --reverse면 틀린
+    변형) | compare(남은 파일을 gen과 바이트 대조). 호출 하나에 구성 하나(컴파일이 길어 10분 안쪽으로 나눈다)."""
+    from nkidnn.kernels.block_gen import block_gen_fm, run_stages
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+    out = os.path.expanduser(a.out_dir)
+    os.makedirs(out, exist_ok=True)
+    if a.what == "compare":
+        base = np.load(os.path.join(out, "gen.npy"))
+        rows, bad = [], []
+        for f in sorted(os.listdir(out)):
+            if not f.endswith(".npy") or f == "gen.npy":
+                continue
+            y = np.load(os.path.join(out, f))
+            wrong = "reverse" in f
+            d = {"name": f[:-4], "wrong": wrong, "bytes_equal": bool(y.shape == base.shape and y.tobytes() == base.tobytes()),
+                 "rel_l2": float(np.linalg.norm(y.astype(np.float64) - base) / np.linalg.norm(base.astype(np.float64)))}
+            d["ok"] = (not d["bytes_equal"]) if wrong else d["bytes_equal"]
+            rows.append(d)
+            if not d["ok"]:
+                bad.append(d["name"])
+            print("RESULT " + json.dumps(d), flush=True)
+        print(json.dumps({"summary": {"checked": len(rows), "failed": bad}}), flush=True)
+        return 0 if rows and not bad else 1
+    import torch_neuronx  # noqa: F401
+    mi = mask_inputs(a.n_img, a.bucket, a.pad, a.seed)
+    sp = moss_like_spec(True)
+    plan = mask_plan(sp, mi, mi["L"], a.bucket, a.path, lnc)
+    args = {k_: _to_neuron(v_) for k_, v_ in mask_gen_args(mi, False).items()}
+    t0 = time.time()
+    if a.what == "gen":
+        y = _from_torch(block_gen_fm(**args, spec=sp, plan=plan))
+        name = "gen"
+    else:
+        from nkidnn.spec.stage_calls import head_group_call
+        x, rope, km = args.pop("x_T"), args.pop("rope_T"), args.pop("key_mask")
+        g = int(a.groups)
+        hg = None
+        if g > 1 or a.reverse:
+            hg = head_group_call(MOSS_HEADS, g, lnc, join_order=list(reversed(range(g))) if a.reverse else None)
+        y = _from_torch(run_stages(x, sp, plan, rope_T=rope, key_mask=km, call=hg, **args))
+        name = f"stages_G{g}" + ("_reverse" if a.reverse else "")
+    np.save(os.path.join(out, name + ".npy"), np.asarray(y))
+    print(json.dumps({"saved": name, "shape": list(np.asarray(y).shape), "dtype": str(np.asarray(y).dtype),
+                      "seconds": round(time.time() - t0, 1), "finite": bool(np.isfinite(np.asarray(y)).all())}),
+          flush=True)
+    return 0
+
+
 # ---------------------------------------------------------------- 컴파일 시점 코어 장벽 검사(인스턴스, 코어 안 씀)
 
-MUT_LINE = "        if si in barriers:\n"      # block_gen_fm이 장벽을 내는 줄(변이는 이 줄만 바꾼다)
+MUT_LINE ="        if si in barriers:\n"      # block_gen_fm이 장벽을 내는 줄(변이는 이 줄만 바꾼다)
 
 
 def mutant_src(drop, root):
@@ -1421,7 +1548,19 @@ def main():
     rt.add_argument("--iters", type=int, default=20)
     rt.add_argument("--warmup", type=int, default=5)
     rt.add_argument("--out", default=None)
+    hg = sub.add_parser("hg-check")
+    hg.add_argument("--what", choices=["gen", "stages", "compare"], required=True)
+    hg.add_argument("--groups", type=int, default=1)
+    hg.add_argument("--reverse", action="store_true", help="틀린 변형: 묶음 출력을 거꾸로 잇는다")
+    hg.add_argument("--n-img", type=int, default=4096)
+    hg.add_argument("--bucket", type=int, default=128)
+    hg.add_argument("--pad", type=int, default=50)
+    hg.add_argument("--path", choices=["fast", "general"], default="fast")
+    hg.add_argument("--seed", type=int, default=0)
+    hg.add_argument("--out-dir", required=True)
     a = p.parse_args()
+    if a.cmd == "hg-check":
+        return cmd_hg_check(a)
     if a.cmd == "run":
         if not a.out:
             p.error("run needs --out")

@@ -66,6 +66,55 @@ ATTENTION2_SBUF_SOURCE = (
     "kblock 8, chunk_q 1024는 N 20480에서 넘친다")
 
 
+# ---------------------------------------------------------------- 컴파일 크기(호스트 메모리) 추정
+#
+# 큰 길이에서는 "컴파일해 보고 실패하면 내려간다"가 통하지 않는다: 시도 자체가 호스트 메모리를 다 쓴다(head 24, N 20480의
+# attention2_fm 한 호출이 84 GB를 넘어 중단). 그래서 계획기는 프로그램마다 컴파일 최대 RSS를 추정하고(planner.program_gb),
+# 한도(COMPILE_LIMIT_GB)를 넘으면 컴파일하지 않고 stages 칸 + 어텐션 head 묶음으로 간다.
+#
+# 추정식(COMPILE_SIZE):
+#   attention2_fm 한 호출   gb_per_attn_slot × 코어당 슬롯. 코어당 슬롯 = ceil(B·H·ceil(Lq/q_block) / LNC) × ceil(Lk/k_tile)
+#                           (컴파일 RSS가 코어당 (head, query 단위) × key 타일 수에 비례한다: K2-T6)
+#   토큰 단계 한 호출        gb_per_token × 코어당 토큰 ceil(B·L / LNC) (앞단·뒷단·크로스 절반·FFN이 같다고 둔다)
+#   생성기 프로그램(블록 커널) fused_factor × (그 안 단계들의 합). 장벽 검사 컴파일(실행기가 처음 부를 때 하는 것)의 값이다
+# 상수는 아래 COMPILE_POINTS(실측)로 맞췄다. rules 게이트가 이 점들을 추정식으로 다시 계산해 본다.
+COMPILE_LIMIT_GB = 36.0
+COMPILE_SIZE = {
+    "gb_per_attn_slot": 1.3e-3,
+    "gb_per_token": 3.5e-4,
+    "fused_factor": 1.43,
+    "q_block": 512,
+    "k_tile": 128,
+}
+# (이름, 프로그램 꼴 dict, 실측 최대 RSS GB(None이면 재지 않음), 컴파일 결과, 출처)
+#   꼴: kind "attention"(B, H, Lq, Lk, lnc) | "token"(T, lnc) | "block"(B, H, L, n_token_stages, lnc: 셀프 어텐션 하나와
+#   토큰 단계 n개를 담은 생성기 프로그램)
+COMPILE_POINTS = (
+    ("attention2_fm head 4, N 20480", {"kind": "attention", "B": 1, "H": 4, "Lq": 20480, "Lk": 20480, "lnc": 2},
+     16.0, "ok, 3.5 min", "2026-12-08 K2-T6(c1/k2-attn 564f97b) 컴파일 최대 RSS"),
+    ("attention2_fm head 8, N 20480", {"kind": "attention", "B": 1, "H": 8, "Lq": 20480, "Lk": 20480, "lnc": 2},
+     33.0, "ok, 15 min", "2026-12-08 K2-T6 컴파일 최대 RSS"),
+    ("attention2_fm head 24, N 20480", {"kind": "attention", "B": 1, "H": 24, "Lq": 20480, "Lk": 20480, "lnc": 2},
+     None, "aborted above 84 GB", "2026-12-08 K2-T6(84 GB를 넘어 중단)"),
+    ("attn_front_fm MOSS (D 3072), N 16512", {"kind": "token", "T": 16512, "lnc": 2},
+     2.9, "ok, 61-76 s", "2026-12-08 K1-T8 k1_t8_compile.sh(/usr/bin/time -v)"),
+    ("MOSS joint block (block_gen_fm, barrier check), N 8192",
+     {"kind": "block", "B": 1, "H": 24, "L": 8192, "n_token_stages": 3, "lnc": 2},
+     29.0, "ok, 1347-1698 s", "2026-12-08 M-T1 moss_trn2_pass.py bcheck(장벽 검사 컴파일)"),
+    ("MOSS joint block (block_gen_fm, barrier check), N 4158",
+     {"kind": "block", "B": 1, "H": 24, "L": 4158, "n_token_stages": 3, "lnc": 2},
+     None, "ok, 251-265 s", "2026-12-08 M-T1(RSS는 재지 않음)"),
+)
+COMPILE_SIZE_SOURCE = (
+    "2026-12-08 L-T6: K2-T6의 attention2_fm 두 점(head 4·8, N 20480: 16 GB, 33 GB)으로 슬롯당 1.3e-3 GB, K1-T8의 앞단 "
+    "N 16512(2.9 GB, 코어당 8256토큰)로 토큰당 3.5e-4 GB, M의 결합 블록 N 8192 장벽 검사 컴파일(29 GB: 어텐션 16.0 + 토큰 "
+    "단계 셋 4.3 = 20.3 GB의 1.43배)로 생성기 배율 1.43. 한도 36 GB는 컴파일이 끝난 가장 큰 실측(33 GB, 15분)에 추정의 "
+    "어긋남(점마다 ±10% 안)만큼 여유를 둔 값이다(인스턴스 메모리 124 GB, 20 GB 이상 컴파일은 bigcompile 잠금으로 하나씩). "
+    "이 한도로 Anima 1024²·1536², MOSS 1024²(텍스트 4096까지)·1456²(텍스트 512까지)는 지금처럼 블록 하나 = 커널 하나이고, "
+    "MOSS 1456² + 텍스트 4096(12377토큰)과 2048²는 stages + head 묶음이다. 뒷단·ffn_glu의 토큰당 값과 2048² 결합 블록은 "
+    "재지 않았다(앞단과 같다고 둔다)")
+
+
 # ---------------------------------------------------------------- 단계 일정 인자(측정으로 고른 값)
 #
 # {(커널 이름, 조건 이름): {인자: 값}}. 지금은 비어 있다: 모든 단계가 커널의 기본값·자동 계획을 쓴다(Anima는 지금
