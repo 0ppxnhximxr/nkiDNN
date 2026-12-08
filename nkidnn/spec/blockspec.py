@@ -155,6 +155,23 @@ def _stable_hash(self):
     return int.from_bytes(d[:8], "big", signed=True)
 
 
+_REPR_SLOT = "_nkidnn_repr"
+
+
+def _cached_repr(gen_repr):
+    """dataclass가 만든 repr을 객체마다 한 번만 만든다(같은 문자열이다: 캐시 키 계약은 그대로). 명세는 frozen이라 값이
+    바뀌지 않는다. TorchNeuron eager 호출은 정적 인자를 부를 때마다 str()로 키를 만들어서, 이것이 블록 커널 호출 하나에
+    약 15 µs였다(spec_runner_check dispatchcost)."""
+    def __repr__(self):
+        r = self.__dict__.get(_REPR_SLOT)
+        if r is None:
+            r = gen_repr(self)
+            object.__setattr__(self, _REPR_SLOT, r)
+        return r
+    __repr__.__wrapped__ = gen_repr
+    return __repr__
+
+
 class _Spec:
     """명세 클래스의 공통 메서드. 하위 클래스는 _static_spec로 장식한다."""
 
@@ -196,6 +213,7 @@ def _static_spec(cls):
     for f in dataclasses.fields(cls):
         assert f.repr and f.compare, f"{cls.__name__}.{f.name}: every field must be in repr and eq"
         assert f.name not in _FORBIDDEN_FIELDS, f"{cls.__name__}.{f.name}: nki treats shape+dtype as a tensor"
+    cls.__repr__ = _cached_repr(cls.__repr__)
     cls.__hash__ = _stable_hash
     assert cls.__name__ not in _REGISTRY, f"duplicate spec class name {cls.__name__}"
     _REGISTRY[cls.__name__] = cls

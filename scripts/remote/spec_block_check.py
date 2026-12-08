@@ -795,9 +795,104 @@ def cmd_hg_check(a):
     return 0
 
 
+def cmd_dispatch_profile(a):
+    """(칩, eager) block_gen_fm과 dit_block_fused_fm 호출 a.profile번씩을 cProfile로 보고(동기화 없이 이어서 낸 발행),
+    누적 시간 상위 함수와 그 파일을 찍는다(파이썬 쪽 발행 비용이 어디서 드는지)."""
+    import cProfile
+    import io
+    import pstats
+
+    import torch
+    import torch_neuronx  # noqa: F401
+    ns = argparse.Namespace(shape="anima", B=1, res=a.res, cross="fused", seed=a.seed)
+    inp, spec = build(ns)
+    out = {}
+    for v in ("gen", "ref"):
+        k, args, kw, _ = variant_call(v, inp, spec)
+        args = {kk: _to_neuron(vv) for kk, vv in args.items()}
+        k(**args, **kw)
+        torch.neuron.synchronize()
+        pr = cProfile.Profile()
+        n = int(a.profile)
+        for r in range(max(1, n // 6)):
+            pr.enable()
+            for _ in range(min(6, n)):
+                k(**args, **kw)
+            pr.disable()
+            torch.neuron.synchronize()
+        buf = io.StringIO()
+        st = pstats.Stats(pr, stream=buf)
+        st.sort_stats("tottime").print_stats(18)
+        print(f"===== {v} ({k.__name__ if hasattr(k, '__name__') else k}) tottime top", flush=True)
+        print(buf.getvalue(), flush=True)
+        buf = io.StringIO()
+        st = pstats.Stats(pr, stream=buf)
+        st.sort_stats("cumulative").print_stats(25)
+        print(f"===== {v} cumulative top", flush=True)
+        print(buf.getvalue(), flush=True)
+        out[v] = {"calls": n}
+    return 0
+
+
+def cmd_dispatch_chip(a):
+    """(칩, eager) 블록 커널 호출 하나의 호스트 발행 시간: block_gen_fm 대 dit_block_fused_fm(Anima 꼴, 같은 입력). 동기화
+    없이 이어서 낸 호출마다 (전체 발행 시간, 그 안의 C++ 디스패치 torch_neuronx._C._nki_dispatch_eager 시간)을 재고
+    파이썬 몫 = 전체 - C++로 나눈다. 둘째 호출부터(컴파일·적재 뒤). 번갈아 rounds번."""
+    import statistics
+
+    import torch
+    import torch_neuronx  # noqa: F401
+    import torch_neuronx._C as _C
+    ns = argparse.Namespace(shape="anima", B=1, res=a.res, cross="fused", seed=a.seed)
+    inp, spec = build(ns)
+    runs = {}
+    for v in ("gen", "ref"):
+        k, args, kw, _ = variant_call(v, inp, spec)
+        runs[v] = (k, {kk: _to_neuron(vv) for kk, vv in args.items()}, kw)
+    orig = _C._nki_dispatch_eager
+    cpp = []
+
+    def timed(*p, **k):
+        t0 = time.perf_counter()
+        r = orig(*p, **k)
+        cpp.append((time.perf_counter() - t0) * 1e6)
+        return r
+    _C._nki_dispatch_eager = timed
+    res = {v: {"total": [], "cpp": []} for v in runs}
+    try:
+        for v, (k, args, kw) in runs.items():
+            k(**args, **kw)
+            torch.neuron.synchronize()
+        for _ in range(a.rounds):
+            for v, (k, args, kw) in runs.items():
+                for _i in range(a.calls):
+                    del cpp[:]
+                    t0 = time.perf_counter()
+                    k(**args, **kw)
+                    res[v]["total"].append((time.perf_counter() - t0) * 1e6)
+                    res[v]["cpp"].append(sum(cpp))
+                torch.neuron.synchronize()
+    finally:
+        _C._nki_dispatch_eager = orig
+    out = {}
+    for v, d in res.items():
+        tot, cp = d["total"], d["cpp"]
+        out[v] = {"total_us_median": round(statistics.median(tot), 1), "cpp_us_median": round(statistics.median(cp), 1),
+                  "python_us_median": round(statistics.median([t - c for t, c in zip(tot, cp)]), 1),
+                  "total_us_min": round(min(tot), 1), "n": len(tot)}
+    out["extra_total_us"] = round(out["gen"]["total_us_median"] - out["ref"]["total_us_median"], 1)
+    out["extra_cpp_us"] = round(out["gen"]["cpp_us_median"] - out["ref"]["cpp_us_median"], 1)
+    out["load_avg"] = [round(x, 2) for x in os.getloadavg()]
+    print(json.dumps(out), flush=True)
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump({**out, "raw": res}, f)
+    return 0
+
+
 # ---------------------------------------------------------------- 컴파일 시점 코어 장벽 검사(인스턴스, 코어 안 씀)
 
-MUT_LINE ="        if si in barriers:\n"      # block_gen_fm이 장벽을 내는 줄(변이는 이 줄만 바꾼다)
+MUT_LINE = "        if si in barriers:\n"      # block_gen_fm이 장벽을 내는 줄(변이는 이 줄만 바꾼다)
 
 
 def mutant_src(drop, root):
@@ -1559,9 +1654,18 @@ def main():
     hg.add_argument("--path", choices=["fast", "general"], default="fast")
     hg.add_argument("--seed", type=int, default=0)
     hg.add_argument("--out-dir", required=True)
+    dch = sub.add_parser("dispatch-chip")
+    dch.add_argument("--res", choices=["bf16", "fp32"], default="bf16")
+    dch.add_argument("--rounds", type=int, default=6)
+    dch.add_argument("--calls", type=int, default=6)
+    dch.add_argument("--seed", type=int, default=0)
+    dch.add_argument("--out", default=None)
+    dch.add_argument("--profile", type=int, default=0, help="N이면 block_gen_fm 호출 N번을 cProfile로 보고 상위 함수를 찍는다")
     a = p.parse_args()
     if a.cmd == "hg-check":
         return cmd_hg_check(a)
+    if a.cmd == "dispatch-chip":
+        return cmd_dispatch_profile(a) if a.profile else cmd_dispatch_chip(a)
     if a.cmd == "run":
         if not a.out:
             p.error("run needs --out")

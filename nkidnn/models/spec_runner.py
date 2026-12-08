@@ -213,8 +213,9 @@ class SpecRunner(nn.Module):
         self.rung_events = []               # 내려간 기록: {"block", "key", "from", "to", "code"}
         self.last_schedule_key = None
         self.last_residual_dtype = None
-        self._masks = {}                    # (마스크 바이트 해시, mask_tail, 장치) -> 장치 마스크(검사를 마친 것)
-        self._mask_ok = {}                  # id(장치 마스크) -> (마스크, mask_tail): device_mask가 검사하고 돌려준 것
+        self._masks = {}                    # (마스크 바이트 해시, 모양, dtype, mask_tail, 장치) -> 캐시의 장치 사본(검사를
+        #                                     마친 것. 호출자에게 주지 않는다)
+        self._issued = {}                   # id(device_mask가 준 사본) -> (약한 참조, 캐시 키): 사본이 사라지면 지운다
         self.force_compiler = {int(k): tuple(v) for k, v in (force_compiler or {}).items()}   # 블록 -> 절반들(시험)
         self._compiled = {}                 # 컴파일러 경로 함수 -> torch.compile 결과
         self._compiled_ran = set()          # 한 번 돌린 것(첫 호출은 잠금 안에서: 백엔드 등록이 겹치지 않게)
@@ -323,34 +324,48 @@ class SpecRunner(nn.Module):
 
     # ---- 키 마스크
 
-    def device_mask(self, mask, mask_tail):
-        """마스크를 만드는 쪽의 계약을 호스트에서 확인하고(check_key_mask: 값 0/1, 꼬리 밖 모두 1, 샘플마다 유효 키
-        1개 이상, 꼬리 128타일 이하. 어기면 ValueError) 장치로 올린다. 같은 마스크는 한 번만 확인하고 올린다.
-        mask: CPU [B, L] fp32(torch 또는 numpy), mask_tail: 샘플당 꼬리 key 수(0이면 L). -> 장치 텐서."""
+    def _private_mask(self, mask, mask_tail):
+        """CPU 마스크 -> (캐시 키, 캐시의 장치 사본). 같은 내용은 한 번만 검사하고 올린다. 캐시의 사본은 호출자에게 주지
+        않는다(호출자의 CPU 텐서와도 저장소를 나누지 않는다: 장치가 CPU여도 복사한다)."""
         import hashlib
         import numpy as np
         t = torch.as_tensor(np.asarray(mask) if not isinstance(mask, torch.Tensor) else mask)
         if t.device.type != "cpu":
             raise ValueError("device_mask takes the CPU mask (it checks the values before upload)")
         t = t.contiguous()
-        key = (hashlib.sha256(t.numpy().tobytes()).hexdigest(), tuple(t.shape), int(mask_tail),
+        key = (hashlib.sha256(t.numpy().tobytes()).hexdigest(), tuple(t.shape), str(t.dtype), int(mask_tail),
                str(self.wiring.device))
         hit = self._masks.get(key)
         if hit is None:
             check_key_mask(t, mask_tail)
-            hit = t.to(self.wiring.device)
+            hit = t.to(self.wiring.device, copy=True)
             self._masks[key] = hit
-        self._mask_ok[id(hit)] = (hit, int(mask_tail))
-        return hit
+        return key, hit
+
+    def device_mask(self, mask, mask_tail):
+        """마스크를 만드는 쪽의 계약을 호스트에서 확인하고(check_key_mask: 값 0/1, 꼬리 밖 모두 1, 샘플마다 유효 키
+        1개 이상, 꼬리 128타일 이하. 어기면 ValueError) 장치로 올린다. 같은 마스크는 한 번만 확인하고 올린다.
+        mask: CPU [B, L] fp32(torch 또는 numpy), mask_tail: 샘플당 꼬리 key 수(0이면 L). -> 장치 텐서.
+
+        돌려주는 텐서는 호출자 몫의 새 사본이다(캐시는 호출자에게 준 적 없는 자기 사본만 갖는다). 그것을 run_blocks에
+        넘기면 실행기는 캐시의 사본을 쓴다: 호출자가 받은 텐서를 제자리에서 바꿔도 검사를 건너뛰거나 캐시가 오염되지
+        않는다(리뷰 권고)."""
+        import weakref
+        key, hit = self._private_mask(mask, mask_tail)
+        out = hit.clone()
+        self._issued[id(out)] = (weakref.ref(out), key)
+        weakref.finalize(out, self._issued.pop, id(out), None)
+        return out
 
     def _checked_mask(self, key_mask, mask_tail):
-        """run_blocks가 받은 마스크: device_mask가 같은 mask_tail로 검사해 돌려준 것이면 그대로, 아니면(배선이 직접 만든
-        CPU·장치 텐서, 다른 mask_tail) CPU로 내려 device_mask로 검사하고 올린 것. 계약을 어기면 ValueError."""
-        ok = self._mask_ok.get(id(key_mask))
-        if ok is not None and ok[0] is key_mask and ok[1] == int(mask_tail):
-            return key_mask
+        """run_blocks가 받은 마스크 -> 커널에 넘길 캐시의 사본. device_mask가 같은 mask_tail로 돌려준 텐서면 그 내용의 캐시
+        사본(받은 텐서 자체는 쓰지 않는다), 아니면(배선이 직접 만든 CPU·장치 텐서, 다른 mask_tail) CPU로 내려 검사하고
+        올린 캐시 사본. 계약을 어기면 ValueError."""
+        ent = self._issued.get(id(key_mask))
+        if ent is not None and ent[0]() is key_mask and ent[1][3] == int(mask_tail):
+            return self._masks[ent[1]]
         m = key_mask.detach().cpu() if isinstance(key_mask, torch.Tensor) else key_mask
-        return self.device_mask(m, mask_tail)
+        return self._private_mask(m, mask_tail)[1]
 
     # ---- 통과
 

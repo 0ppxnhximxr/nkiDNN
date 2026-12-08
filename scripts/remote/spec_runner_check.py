@@ -618,6 +618,72 @@ def cmd_hostcost(a):
     return 0 if res["pass"] else 1
 
 
+def _eager_dispatch_py(kernel, args, kwargs, registry):
+    """TorchNeuron eager 호출(torch_neuronx/nki_hop.py NKIHOPCaller.__call__의 빠른 길)이 C++ 디스패치 앞에서 파이썬으로
+    하는 일을 그대로 한다: 인자 이름 맞추기, 기본값 채우기, 텐서와 상수 나누기, 상수 키 str(tuple(sorted(...))), 등록."""
+    import inspect
+    f = getattr(kernel, "func", kernel)
+    sig = inspect.signature(f)
+    names = list(sig.parameters)
+    defaults = {k: p.default for k, p in sig.parameters.items() if p.default is not inspect.Parameter.empty}
+    t0 = time.perf_counter()
+    combined = {**dict(zip(names, args)), **kwargs}
+    for n in names:
+        if n not in combined:
+            combined[n] = defaults[n]
+    ordered = tuple(combined[n] for n in names)
+    const = {}
+    for i, n in enumerate(names):
+        if not isinstance(ordered[i], torch.Tensor):
+            const[n] = ordered[i]
+    key = str(tuple((k, v) for k, v in sorted(const.items())))
+    registry[key] = const
+    return (time.perf_counter() - t0) * 1e6, key
+
+
+def cmd_dispatchcost(a):
+    """(코어 없음) 블록 커널 호출 하나의 eager 디스패치 앞부분(파이썬) 비용: block_gen_fm(명세·계획 정적 인자) 대
+    dit_block_fused_fm(스칼라 정적 인자). Anima 1024² 배치 1 블록 하나의 인자 꼴(텐서는 CPU 빈 텐서). 명세·계획의 문자열
+    (repr) 비용을 따로 잰다. C++ 디스패치(_C._nki_dispatch_eager)는 장치가 있어야 해서 재지 않는다."""
+    from nkidnn.kernels.block import dit_block_fused_fm
+    from nkidnn.kernels.block_gen import block_gen_fm
+    from nkidnn.models.specs.anima import anima_block
+    from nkidnn.spec.planner import PlanInput, plan_block
+    spec = anima_block(a.residual)
+    sched = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 27.725887222397812, 16.6)
+    seg = sched.segments[0]
+    z = torch.zeros(1)
+    names = (("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo"),
+             ("s1p", "shift", "gate", "wq", "qn", "wo", "kT", "v", "cb"), ("s1p", "shift", "gate", "w1", "w2"))
+    gen_kw = {f"h{j}_{n}": z for j in range(3) for n in names[j]}
+    gen_kw["rope_T"] = z
+    ref_args = (z,) * 25 + (16,)
+    ref_kw = {"head_dim": 128, "self_score_max": 27.725887222397812, "eps": 1e-6, "attn": "a2"}
+    reg = {}
+    out = {}
+    for name, kern, args, kw in (("block_gen_fm", block_gen_fm, (z, seg.spec, seg.plan), gen_kw),
+                                 ("dit_block_fused_fm", dit_block_fused_fm, ref_args, ref_kw)):
+        ts = sorted(_eager_dispatch_py(kern, args, kw, reg)[0] for _ in range(a.iters))
+        _, key = _eager_dispatch_py(kern, args, kw, reg)
+        out[name] = {"us_min": round(ts[0], 2), "us_median": round(ts[len(ts) // 2], 2), "key_chars": len(key)}
+    ts = []
+    for _ in range(a.iters):
+        t0 = time.perf_counter()
+        str(seg.spec)
+        str(seg.plan)
+        ts.append((time.perf_counter() - t0) * 1e6)
+    ts.sort()
+    out["repr_spec_plan"] = {"us_min": round(ts[0], 2), "us_median": round(ts[len(ts) // 2], 2),
+                             "spec_chars": len(repr(seg.spec)), "plan_chars": len(repr(seg.plan))}
+    out["extra_us_median"] = round(out["block_gen_fm"]["us_median"] - out["dit_block_fused_fm"]["us_median"], 2)
+    out["load_avg"] = [round(v, 2) for v in os.getloadavg()]
+    print(json.dumps(out))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(out, f, indent=1)
+    return 0
+
+
 def cmd_hostgate(a):
     """(코어 없음) 실행기 계약의 호스트 시험. 가짜 배선(CPU 장치, Anima 명세 블록 28개, 블록 커널은 x_T를 돌려주는 가짜).
       mask:*    run_blocks가 받은 key_mask를 검사한다: 0.5 값(리뷰 재현), 꼬리 밖 0, 유효 키 없는 샘플, 꼬리 128타일 초과는
@@ -718,6 +784,54 @@ def cmd_hostgate(a):
             ck("mask:other_tail_rechecked", n_check[0] == n0 + 1, f"checks {n_check[0] - n0}")
         finally:
             srm.check_key_mask = orig_check
+
+    def sec_mask_private():
+        """device_mask의 캐시와 호출자가 같은 텐서를 나눠 갖지 않는다(리뷰 권고): 받은 텐서를 제자리에서 0.5로 바꿔
+        run_blocks에 넘겨도 커널에는 검사를 마친 캐시의 사본(0/1)이 가고, 다시 부른 device_mask도 깨끗하다. 넘긴 CPU
+        마스크를 나중에 바꿔도 캐시는 그대로다. 통과당 비용(사본 하나)도 잰다."""
+        import dataclasses as _dc
+
+        class MaskedFake(FakeWiring):
+            def __init__(self):
+                super().__init__()
+                h0 = self.spec.halves[0]
+                self.spec = _dc.replace(self.spec, halves=(_dc.replace(h0, key_mask=True),) + self.spec.halves[1:])
+        masked = MaskedFake()
+        got = []
+
+        def capture_block(x_T_, spec, plan, **kw):
+            got.append(kw.get("key_mask"))
+            return x_T_
+        r = srm.SpecRunner(masked, barrier_check=False)
+        r.block_fn = capture_block
+        src = good.clone()
+        dm = r.device_mask(src, tail)
+        ck("mask_private:issued_is_a_copy", all(dm is not v and dm.data_ptr() != v.data_ptr()
+                                                for v in r._masks.values()) and dm.data_ptr() != src.data_ptr())
+        dm.fill_(0.5)                                    # 호출자가 받은 텐서를 제자리에서 바꾼다
+        got.clear()
+        r.run_blocks(x_T, 1, None, None, None, n_ctx=512, key_mask=dm, mask_tail=tail)
+        ok_vals = all(g is not None and g is not dm and bool(torch.equal(g, good)) for g in got)
+        ck("mask_private:mutated_issue_not_used", got and ok_vals, f"{len(got)} calls")
+        again = r.device_mask(good.clone(), tail)
+        ck("mask_private:cache_not_polluted", bool(torch.equal(again, good)), "")
+        src.fill_(0.25)                                  # 넘긴 CPU 마스크를 나중에 바꾼다
+        ck("mask_private:cpu_source_not_shared", all(bool(torch.equal(v, good)) for v in r._masks.values()), "")
+        # 사본이 사라지면 발급 기록도 사라진다(통과마다 하나씩 쌓이지 않는다)
+        n_before = len(r._issued)
+        for _ in range(50):
+            r.device_mask(good, tail)
+        import gc
+        gc.collect()
+        ck("mask_private:issued_records_freed", len(r._issued) <= n_before + 1, f"{n_before} -> {len(r._issued)}")
+        ts = []
+        for _ in range(500):
+            t0 = time.perf_counter()
+            r.device_mask(good, tail)
+            ts.append((time.perf_counter() - t0) * 1e6)
+        ts.sort()
+        ck("mask_private:cost_us", True, f"device_mask cached call median {ts[len(ts) // 2]:.1f} us, "
+                                         f"min {ts[0]:.1f} us (CPU device, mask [1, {L}])")
 
     def sec_diag():
         seen = []
@@ -836,7 +950,8 @@ def cmd_hostgate(a):
         finally:
             srm.run_stages = orig_stages
 
-    for sec_name, sec in (("mask", sec_mask), ("diag", sec_diag), ("kwargs", sec_kwargs), ("size", sec_size)):
+    for sec_name, sec in (("mask", sec_mask), ("mask_private", sec_mask_private), ("diag", sec_diag),
+                          ("kwargs", sec_kwargs), ("size", sec_size)):
         try:
             sec()
         except Exception as e:  # noqa: BLE001 (시험이 예외로 멈추면 그 절을 실패로 적고 다음 절로)
@@ -948,10 +1063,14 @@ def main():
     hc.add_argument("--out", default=None)
     hg = sub.add_parser("hostgate")
     hg.add_argument("--out", default=None)
+    dc = sub.add_parser("dispatchcost")
+    dc.add_argument("--residual", choices=["bf16", "fp32"], default="bf16")
+    dc.add_argument("--iters", type=int, default=2000)
+    dc.add_argument("--out", default=None)
     a = p.parse_args()
     return {"plans": cmd_plans, "warm": cmd_warm, "pass": cmd_pass, "multi": cmd_multi, "bcheck": cmd_bcheck,
             "compiler": cmd_compiler, "descend": cmd_descend, "diag": cmd_diag, "hostcost": cmd_hostcost,
-            "hostgate": cmd_hostgate}[a.cmd](a)
+            "hostgate": cmd_hostgate, "dispatchcost": cmd_dispatchcost}[a.cmd](a)
 
 
 if __name__ == "__main__":
