@@ -1,0 +1,41 @@
+# ffn_glu_sim: 시뮬레이터: 작은 폭(같은 코드 경로), 경계(부분 블록, 64 단위 아닌 토큰, B 2), 틀린 변형.
+# 원본: scripts/remote/ffn_glu_check.py의 SUITES["sim"](K3 소유, 그대로 둔다). 원본의 pass 줄은 보통 줄, fail 줄은
+# 틀린 변형 줄(게이트가 base를 자동으로 더 돌리고 base가 PASS여야 한다), record 줄은 `record` 표시(판정과 무관하게
+# 기록만)로 옮겼다. 문제 문자열은 원본과 같다.
+#   OMP_NUM_THREADS=1 bash scripts/sim.sh -m nkidnn.bench gate ffn_glu_sim --mode sim -j 6
+
+ffn_glu:D=256,H=512,L=600,act=situ,ga=6.0,ua=15.0
+ffn_glu:D=256,H=512,L=600,act=situ,bg=3.0,ga=6.0,ua=15.0
+ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,res=bf16,out=bf16
+ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,res=fp32
+ffn_glu:D=384,H=640,L=333,B=2,act=situ,bias=1,ga=6.0,ua=15.0
+ffn_glu:D=384,H=640,L=333,B=2,act=swiglu,bias=1,norm=layer,res=bf16,out=bf16
+ffn_glu:D=256,H=512,L=600,act=situ,norm=layer,res=bf16,out=fp32,ga=6.0,ua=15.0
+ffn_glu:D=256,H=512,L=1100,act=situ,ga=6.0,ua=15.0,tok_block=256,ln_chunk=128
+ffn_glu:D=256,H=512,L=1100,act=swiglu,mod=0,tok_block=384,ln_chunk=256
+ffn_glu:D=256,H=512,L=300,act=swiglu,mod=0,res=fp32
+ffn_glu:D=256,H=512,L=300,act=swiglu,mod=0,res=fp32,split=tokens
+ffn_glu:D=384,H=768,L=200,B=2,act=situ,bias=1,ga=6.0,ua=15.0
+ffn_glu:D=256,H=512,L=64,act=swiglu,mod=0,res=bf16,out=bf16
+ffn_glu:D=256,H=512,L=300,act=swiglu,mod=0,res=fp32,wrong=gate
+ffn_glu:D=256,H=512,L=300,act=swiglu,mod=0,res=fp32,wrong=nobarrier
+ffn_glu:D=256,H=512,L=600,act=situ,ga=6.0,ua=15.0,wrong=swap
+ffn_glu:D=256,H=512,L=600,act=situ,ga=6.0,ua=15.0,wrong=beta
+ffn_glu:D=256,H=512,L=600,act=situ,ga=6.0,ua=15.0,wrong=gate
+ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=swap
+ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=gate
+ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,wrong=s1p16  record 판정과 무관하게 기록만(원본의 record)
+# MOSS 텍스트 블록 꼴(SiTU, bias, 변조·gate 없음): 토큰 나누기, 은닉 나누기 + bf16 잔차
+ffn_glu:D=384,H=640,L=333,act=situ,mod=0,bias=1,ga=6.0,ua=15.0
+ffn_glu:D=256,H=512,L=300,act=situ,mod=0,bias=1,res=bf16,out=bf16,ga=6.0,ua=15.0
+ffn_glu:D=384,H=640,L=333,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,wrong=bdroll
+# 일반 SiTU + bias, gate 없음 + b_d(SwiGLU), shift 없음 + 배치 2(토큰 나누기, 은닉 나누기)
+ffn_glu:D=384,H=640,L=333,act=situ,bg=3.0,bias=1,ga=6.0,ua=15.0
+ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,bias=1
+ffn_glu:D=384,H=640,L=333,B=2,act=swiglu,mod=0
+ffn_glu:D=256,H=512,L=200,B=2,act=swiglu,mod=0
+# fp32 잔차 보존: 잔차가 갱신항보다 훨씬 큰 입력(inp=big)
+ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,inp=big
+ffn_glu:D=256,H=512,L=600,act=situ,inp=big
+ffn_glu:D=256,H=512,L=600,act=swiglu,mod=0,inp=big,wrong=x16
+ffn_glu:D=256,H=512,L=600,act=situ,inp=big,wrong=x16

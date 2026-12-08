@@ -1,0 +1,15 @@
+# ffn_glu_text_chip: K3-T3 텍스트 블록 꼴, 칩 폭(D 3072, H 8192), 버킷 128·512·4096.
+# 원본: scripts/remote/ffn_glu_check.py의 SUITES["text_chip"](K3 소유, 그대로 둔다). 원본의 pass 줄은 보통 줄, fail 줄은
+# 틀린 변형 줄(게이트가 base를 자동으로 더 돌리고 base가 PASS여야 한다), record 줄은 `record` 표시(판정과 무관하게
+# 기록만)로 옮겼다. 문제 문자열은 원본과 같다.
+# 칩에서는 걸음을 나눠 부른다: NKIDNN_SRC=... bash ~/nkidnn/bench/remote/bench_staged.sh ffn_glu_text_chip 0
+
+ffn_glu:D=3072,H=8192,L=128,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=66
+ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=212
+ffn_glu:D=3072,H=8192,L=4096,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=2047
+ffn_glu:D=3072,H=8192,L=128,act=situ,mod=0,bias=1,ga=6.0,ua=15.0
+ffn_glu:D=3072,H=8192,L=4096,act=situ,mod=0,bias=1,ga=6.0,ua=15.0
+ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,res=bf16,out=bf16,ga=6.0,ua=15.0,pad=212
+ffn_glu:D=3072,H=8192,L=128,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=66,wrong=swap
+ffn_glu:D=3072,H=8192,L=512,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=212,wrong=beta
+ffn_glu:D=3072,H=8192,L=4096,act=situ,mod=0,bias=1,ga=6.0,ua=15.0,pad=2047,wrong=bdroll

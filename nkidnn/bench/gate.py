@@ -10,6 +10,8 @@
                                         종료 코드 4(시간 미확정)로 끝난다
     <문제>  todo <태스크>               아직 없는 기능(커널 인자가 없음 등). PASS가 아니면 TODO(게이트 실패 아님),
                                         PASS면 TODO_PASS로 게이트 실패(기능이 들어왔으니 todo를 지우라는 뜻)
+    <문제>  record [<메모>]             판정과 무관하게 기록만 한다(RECORD, 게이트 실패 아님. 틀린 변형이어도 base를
+                                        돌리지 않는다). 오차가 얼마나 느는지 남기는 용도(ffn_glu의 s1p16)
     <문제 + wrong=이름[:인자]>          틀린 변형. 기대: 변형은 판정 FAIL, 같은 문제의 변형 없는 판(base)은 PASS.
                                         base는 게이트가 자동으로 더 돌린다. 변형이 PASS면 MISSED, base가 PASS가
                                         아니면 BASEFAIL로 게이트 실패(base가 원래 틀려서 걸린 것을 변형이 걸렀다고
@@ -80,8 +82,8 @@ DENOM_MIN_ELEMENTS = 10 ** 6
 @dataclass
 class Entry:
     problem: object
-    expect: str             # pass / fail / assert / todo
-    kind: str               # normal / xfail / assert / todo / wrong / base(자동)
+    expect: str             # pass / fail / assert / todo / record
+    kind: str               # normal / xfail / assert / todo / record / wrong / base(자동)
     note: str = ""
     lineno: int = 0
     expect_ms: float = None
@@ -125,6 +127,8 @@ def load_suite(name):
             if not note:
                 raise ValueError(f"{path}:{i}: todo needs a task name")
             e = Entry(p, "todo", "todo", note, i)
+        elif marker == "record":
+            e = Entry(p, "record", "record", note, i)
         elif marker == "golden_only":
             if p.get("wrong") is None or note:
                 raise ValueError(f"{path}:{i}: golden_only is for a wrong variant and takes no argument")
@@ -141,7 +145,7 @@ def load_suite(name):
             e = Entry(p, "pass", "normal", "", i, ms, tol)
         elif rest:
             raise ValueError(f"{path}:{i}: unknown marker {rest!r} (xfail <reason> | expect_assert [<text>] | "
-                             f"expect_ms <ms> [<tol>] | todo <task> | golden_only)")
+                             f"expect_ms <ms> [<tol>] | todo <task> | record [<note>] | golden_only)")
         elif p.get("wrong") is not None:
             e = Entry(p, "fail", "wrong", "", i)
         else:
@@ -248,6 +252,8 @@ def label(e, rec, base_rec=None, mode="sim", prepare=False, gold=None):
         return "SKIP"
     if e.kind == "todo":
         return "TODO_PASS" if oc == "pass" else "TODO"
+    if e.kind == "record":
+        return "RECORD"
     if e.kind == "xfail":
         return {"fail": "XFAIL", "pass": "XPASS"}.get(oc, "BADXFAIL")
     if e.kind == "assert":
@@ -427,7 +433,7 @@ def gate(name, mode="sim", jobs=1, timeout=3600, out_path=None, filt=None, log=p
         if e.kind != "normal":
             tags.setdefault(e.problem.canon(), []).append(
                 {"xfail": "[xfail]", "assert": "[expect_assert]", "wrong": "[wrong: expect FAIL]",
-                 "base": "[base of wrong]", "todo": f"[todo {e.note}]"}[e.kind])
+                 "base": "[base of wrong]", "todo": f"[todo {e.note}]", "record": "[record]"}[e.kind])
         if e.expect_ms is not None:
             tags.setdefault(e.problem.canon(), []).append(f"[expect {e.expect_ms} ms +-{100 * e.ms_tol:g}%]")
     stage = opts.get("stage") or ("all" if mode == "neff" else None)

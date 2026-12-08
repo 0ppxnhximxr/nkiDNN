@@ -175,7 +175,7 @@ def cmd_list(a):
     for e in entries:
         tag = {"normal": "", "base": f"  (auto: {e.note})", "xfail": f"  xfail {e.note}",
                "assert": f"  expect_assert {e.note}", "wrong": "  (expect FAIL, base must PASS)",
-               "todo": f"  todo {e.note}"}[e.kind]
+               "todo": f"  todo {e.note}", "record": f"  record {e.note}"}[e.kind]
         if e.golden_only:
             tag += "  golden_only"
         if e.expect_ms is not None:
