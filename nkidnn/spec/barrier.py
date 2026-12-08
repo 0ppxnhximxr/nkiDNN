@@ -14,11 +14,16 @@ neuronx-cc의 코어 장벽 검사기(kernel.enable_core_barrier_checker)를 켜
               옵션만 뺀 전부), 환경 변수(NEURON_CC_FLAGS와 NKI_*. 캐시·로그·산출물 위치를 정하는 NKI_* 몇 개만 뺀다:
               _ENV_IGNORED).
               IR과 조건이 같으면 컴파일러가 받는 것이 같으므로 검사 결과도 같다.
-    별칭 키 = sha256(형식 판, 커널 이름, 추적 소스 해시, 정적 인자 repr(명세·계획 등), 텐서 모양·dtype, LNC, 추적
-              프런트엔드, 파이썬·nki·neuronx-cc 버전, target과 위의 환경 변수) -> IR 키
-              추적 소스 해시: nkidnn/kernels/*.py와 커널을 정의한 파일, 그리고 그 파일들이 (함수 안에서라도) import하는
-              nkidnn 모듈(blockspec.py, callcheck.py, 패키지 __init__)의 내용. 추적이 읽는 코드가 하나라도 바뀌면
-              별칭이 맞지 않는다.
+    별칭 키 = sha256(형식 판, 커널 이름, 추적 소스 해시, 정적 인자 repr(명세·계획 등), 텐서 모양·dtype, LNC, 커널
+              객체의 컴파일 옵션(compile_conditions(kernel._compile_opts()): .disable_dead_code_elim() 같은 옵션이 다르면
+              다르다), 추적 프런트엔드, 파이썬·nki·neuronx-cc 버전, target과 위의 환경 변수) -> IR 키
+              추적 소스 해시: nkidnn/kernels/*.py, 커널을 정의한 파일, 이 파일(barrier.py. 추적 중에 _zeros 등이 돈다),
+              그리고 그 파일들이 (함수 안에서라도) import하는 nkidnn 모듈(blockspec.py, callcheck.py, 패키지 __init__)의
+              내용. 추적이 읽는 코드가 하나라도 바뀌면 별칭이 맞지 않는다(추적으로 IR 기록을 찾으므로 안전한 쪽이다).
+              파일 내용은 디스크를 그때 읽지 않고, 패키지를 처음 import할 때 찍은 값(nkidnn.SOURCE_SNAPSHOT. 그 밖의
+              파일은 처음 쓸 때 읽은 값)을 쓴다. 별칭을 읽고 쓰기 직전에 디스크를 다시 재서 다르면 SourceChangedError를
+              낸다(바뀐 파일 이름과 함께). 프로세스가 import한 뒤 디스크의 커널 소스가 바뀌면(공유 소스 트리를 갱신하는 등)
+              별칭이 "디스크의 소스"를 "메모리의 프로그램"의 통과에 잘못 잇기 때문이다. 그 프로세스는 다시 띄운다.
 
 ensure_barrier_checked의 순서: 별칭이 있고 그 IR 키의 기록이 있으면 추적 없이 통과. 아니면 추적만 해서 IR 키를 구하고,
 그 기록이 있으면 별칭을 쓰고 통과(커널 파일에 주석만 더한 경우 등). 없으면 그 추적 결과를 그대로 컴파일해 검사하고,
@@ -29,6 +34,10 @@ ensure_barrier_checked의 순서: 별칭이 있고 그 IR 키의 기록이 있�
 저장: <기록 폴더>/v2/ir/<IR 키>.json, <기록 폴더>/v2/alias/<별칭 키>.json. 기록 폴더는 record_dir 인자,
 $NKIDNN_BARRIER_CHECK_DIR, ~/.cache/nkidnn/barrier_check 순. 파일마다 "format"(판 번호)이 있고 판이 다른 파일은 읽지
 않는다. 예전 형식(<기록 폴더>/<폴더 해시 키>.json)은 그 IR을 모르므로 읽지 않는다.
+
+실행 중에 커널이나 모듈 속성(커널 함수, 그 커널이 부르는 하위 커널 등)을 바꿔 끼우는 검증 스크립트는 반드시 임시 기록
+폴더(record_dir 인자나 $NKIDNN_BARRIER_CHECK_DIR)를 쓴다. 바꿔 끼운 프로세스는 디스크 소스가 그대로라 소스 해시가 같아
+별칭에 적중하고, 기본 기록 폴더의 기록을 오염시키거나 잘못 건너뛴다.
 
 커널 프로그램이 아니라 호스트 코드라 nkidnn/kernels 밖에 둔다(kernels 폴더 파일이 바뀌면 별칭과 NKI 추적 캐시가 모두
 무효가 된다). 커널은 이 모듈을 import하지 않는다. nki 0.8.0의 내부 함수를 쓴다(공개 API에 "검사기를 켜고 컴파일만"과
@@ -326,6 +335,42 @@ def _closure_files(roots):
 
 
 _TRACE_SOURCES = {}
+_FIRST_SEEN = {}                    # 스냅숏에 없는 파일(정의 파일 등)을 처음 읽었을 때의 sha256
+
+
+class SourceChangedError(RuntimeError):
+    """이 프로세스가 import한 뒤 디스크의 소스가 바뀌었다(별칭을 쓰면 메모리의 프로그램과 다른 소스를 가리킨다)."""
+
+
+def _file_sha(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _src_hash(path):
+    """이 프로세스가 실행한 소스의 sha256: 패키지 import 때의 스냅숏(nkidnn.SOURCE_SNAPSHOT), 없으면 처음 읽은 값."""
+    import nkidnn
+    snap = getattr(nkidnn, "SOURCE_SNAPSHOT", None) or {}
+    if path in snap:
+        return snap[path]
+    if path not in _FIRST_SEEN:
+        _FIRST_SEEN[path] = _file_sha(path)
+    return _FIRST_SEEN[path]
+
+
+def check_sources_unchanged(kernel=None):
+    """추적 소스(trace_sources_hash의 파일들)의 디스크 내용이 이 프로세스가 실행한 것(_src_hash)과 같은지 본다.
+    다르면 SourceChangedError(바뀐 파일 이름). 별칭을 읽고 쓰기 직전에 부른다."""
+    _, rel, files = _trace_sources(kernel)
+    changed = [r for r, p in zip(rel, files) if _file_sha(p) != _src_hash(p)]
+    if changed:
+        raise SourceChangedError(
+            "nkidnn sources changed on disk after this process imported them: " + ", ".join(changed)
+            + ". The barrier-check alias would tie the new sources to the program loaded in memory; "
+            "restart the process (or restore the files).")
 
 
 def _defining_file(kernel):
@@ -337,35 +382,41 @@ def _defining_file(kernel):
         return None
 
 
-def trace_sources_hash(kernel=None):
-    """추적이 읽는 소스의 sha256: nkidnn/kernels/*.py, kernel을 정의한 파일, 그리고 그 파일들이 import하는 nkidnn
-    모듈(상위 패키지 __init__ 포함)의 내용과 nkidnn 안 상대 경로. 프로세스에서 정의 파일마다 한 번 읽는다.
-    -> (해시, 파일 목록)"""
+def _trace_sources(kernel=None):
+    """-> (해시, nkidnn 기준 상대 경로 목록, 절대 경로 목록). 프로세스에서 정의 파일마다 한 번 만든다."""
     df = _defining_file(kernel) if kernel is not None else None
     if df in _TRACE_SOURCES:
         return _TRACE_SOURCES[df]
     roots = [os.path.join(_KERNELS_DIR, n) for n in sorted(os.listdir(_KERNELS_DIR)) if n.endswith(".py")]
+    roots.append(os.path.abspath(__file__))
     if df is not None:
         roots.append(df)
     files = _closure_files(roots)
     h = hashlib.sha256()
     top = os.path.dirname(_PKG_DIR)
-    for p in files:
-        rel = os.path.relpath(p, top)
-        h.update(rel.replace(os.sep, "/").encode() + b"\0")
-        with open(p, "rb") as f:
-            h.update(hashlib.sha256(f.read()).digest())
-    out = (h.hexdigest(), [os.path.relpath(p, top).replace(os.sep, "/") for p in files])
+    rel = [os.path.relpath(p, top).replace(os.sep, "/") for p in files]
+    for r, p in zip(rel, files):
+        h.update(r.encode() + b"\0")
+        h.update(str(_src_hash(p)).encode())
+    out = (h.hexdigest(), rel, files)
     _TRACE_SOURCES[df] = out
     return out
+
+
+def trace_sources_hash(kernel=None):
+    """추적이 읽는 소스의 sha256: nkidnn/kernels/*.py, kernel을 정의한 파일, 이 파일(barrier.py), 그리고 그 파일들이
+    import하는 nkidnn 모듈(상위 패키지 __init__ 포함)의 내용(이 프로세스가 실행한 것: _src_hash)과 nkidnn 안 상대
+    경로. -> (해시, 파일 목록)"""
+    h, rel, _ = _trace_sources(kernel)
+    return h, rel
 
 
 # ---------------------------------------------------------------- 기록
 
 def alias_key(kernel, kwargs, lnc):
-    """별칭 키(추적 없이 구하는 키): 같은 별칭 키면 추적 결과(IR 글)가 같다. 추적이 읽는 것을 모두 넣는다: 커널
-    이름, 추적 소스 해시, 텐서 자리의 모양·dtype과 나머지 인자의 repr(명세·계획), LNC, 추적 프런트엔드, 버전,
-    target과 컴파일러 환경."""
+    """별칭 키(추적 없이 구하는 키): 같은 별칭 키면 추적 결과(IR 글)와 컴파일 조건이 같다. 추적이 읽는 것을 모두
+    넣는다: 커널 이름, 추적 소스 해시, 텐서 자리의 모양·dtype과 나머지 인자의 repr(명세·계획), LNC, 커널 객체의 컴파일
+    옵션(검사기를 켠 _compile_opts: IR 키와 같은 compile_conditions), 추적 프런트엔드, 버전, target과 환경 변수."""
     sig = []
     for k in sorted(kwargs):
         v = kwargs[k]
@@ -376,15 +427,20 @@ def alias_key(kernel, kwargs, lnc):
     f = getattr(kernel, "func", kernel)
     name = (getattr(f, "__module__", None), getattr(f, "__qualname__", None) or getattr(kernel, "__name__", None),
             type(kernel).__name__)
-    try:
-        from nki.compiler.frontend import resolve_frontend_cls
-        fe = resolve_frontend_cls().__name__
-    except Exception:  # noqa: BLE001
-        fe = None
+    fe, cond = _kernel_conditions(kernel, kwargs)
     env = {**_key_env(), "NEURON_PLATFORM_TARGET_OVERRIDE": os.environ.get("NEURON_PLATFORM_TARGET_OVERRIDE")}
-    text = repr((ALIAS_FORMAT, name, trace_sources_hash(kernel)[0], tuple(sig), int(lnc), fe, _versions(),
-                 sorted(env.items())))
+    text = repr((ALIAS_FORMAT, name, trace_sources_hash(kernel)[0], tuple(sig), int(lnc), fe,
+                 json.dumps(cond, sort_keys=True), _versions(), sorted(env.items())))
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _kernel_conditions(kernel, kwargs):
+    """검사 컴파일(_check)과 같은 길로 커널 객체를 풀어(추적은 하지 않는다) (프런트엔드 이름, 컴파일 조건)."""
+    from nki._standalone.execute import _resolve_framework_and_get_kernel_frontend
+    allkw = {k: _zeros(v) for k, v in kwargs.items()}
+    kern, frontend = _resolve_framework_and_get_kernel_frontend(kernel, sys._getframe(0), **allkw)
+    kern = kern.enable_core_barrier_checker()
+    return type(frontend).__name__, compile_conditions(kern._compile_opts())
 
 
 def records_root(path=None):
@@ -424,6 +480,9 @@ def ensure_barrier_checked(kernel, kwargs, lnc=None, record_dir=None):
     """barrier_check를 커널 프로그램(IR 키)마다 한 번만 한다(모듈 설명의 순서). 통과 기록과 별칭은 기록 폴더에 남아
     다음 프로세스도 건너뛴다. 실패는 기록하지 않고 KernelCompileError를 그대로 낸다(그 커널을 돌리지 않는다).
     LNC 1이면 장벽이 없으므로 하지 않는다. lnc는 추적에 쓰는 LNC(NEURON_LOGICAL_NC_CONFIG)와 같아야 한다.
+    별칭을 읽고 쓰기 직전에 디스크의 추적 소스가 이 프로세스가 실행한 것과 같은지 보고, 다르면 SourceChangedError.
+    실행 중에 커널이나 모듈 속성을 바꿔 끼우는 검증 스크립트는 record_dir(또는 $NKIDNN_BARRIER_CHECK_DIR)로 반드시 임시
+    기록 폴더를 준다(소스 해시가 같아 별칭에 적중하므로 기본 기록 폴더를 오염시키거나 잘못 건너뛴다).
     -> {"key"(IR 키), "alias", "cached"(검사 컴파일을 하지 않았으면 True), "via"("memory"|"alias"|"ir"|"compiled"),
         "seconds"(이번에 쓴 시간), "trace_seconds", "compile_seconds"}"""
     path = record_dir
@@ -436,6 +495,7 @@ def ensure_barrier_checked(kernel, kwargs, lnc=None, record_dir=None):
         if akey in _CHECKED:
             return {"key": _CHECKED[akey], "alias": akey, "cached": True, "via": "memory", "seconds": 0.0}
         rd = records_root(path)
+        check_sources_unchanged(kernel)
         al = _read(os.path.join(rd, "alias", akey + ".json"), ALIAS_FORMAT)
         if al is not None and al.get("alias") == akey and has_record(al.get("ir_key", ""), path):
             _CHECKED[akey] = al["ir_key"]
@@ -458,6 +518,7 @@ def ensure_barrier_checked(kernel, kwargs, lnc=None, record_dir=None):
                 "spec_key": spec.key() if hasattr(spec, "key") else None, "plan": repr(plan),
                 "tensors": {k: [list(v.shape), _dtype_name(v)] for k, v in kwargs.items()
                             if hasattr(v, "shape") and hasattr(v, "dtype")}})
+        check_sources_unchanged(kernel)
         _write(os.path.join(rd, "alias", akey + ".json"), {
             "format": ALIAS_FORMAT, "alias": akey, "ir_key": key, "when": now, "kernel": kname,
             "sources": trace_sources_hash(kernel)[0]})

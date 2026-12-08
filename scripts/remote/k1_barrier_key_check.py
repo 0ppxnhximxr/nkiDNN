@@ -5,12 +5,22 @@
                     nkidnn/spec/barrier.py가 없어도(main) 돈다. 두 트리의 블록 커널 IR이 같은지 볼 때 쓴다.
   key <구성>        barrier.trace_ir(추적만) -> IR 키, IR sha, 별칭 키, 추적 소스 파일 목록.
   ensure <구성>     barrier.ensure_barrier_checked -> via(compiled | ir | alias), IR 키, 시간. 실패면 오류 코드.
-  keys              (나) 구성을 하나씩 바꾸면(attention 상수, 길이, 마스크 꼬리, LNC, 명세 상수, 잔차 dtype) IR 키가
-                    모두 달라야 하고, 같은 구성을 두 프로세스에서 추적하면 같아야 한다. 컴파일러 없이 돈다.
+  keys              (나) 구성을 하나씩 바꾸면(attention 상수, 길이 640·1024, 배치, 마스크 꼬리, LNC, 명세 상수, 잔차
+                    dtype) IR 키가 모두 달라야 하고, IR이 다른 모든 쌍은 별칭도 달라야 한다. 같은 구성을 두 프로세스에서
+                    추적하면 같아야 한다. 추적 없는 별칭 검사(aliascheck)도 부른다. 컴파일러 없이 돈다.
+  aliascheck        별칭만 바꿔 본다(추적 없음): 텐서 하나의 dtype만, 모양만, 계획(정적 인자)만, 커널 객체의 컴파일
+                    옵션만(.disable_dead_code_elim()) 다르면 별칭이 달라야 하고, 같은 인자면 같아야 한다.
   scenario          (가)(다)(라): 새 기록 폴더 하나로 트리 A(지금), C1(kernels 파일에 주석·빈 줄만 더함),
                     C2(kernels 밖 blockspec.py에 주석만), M(block_gen.py의 장벽 하나를 뺀 변이)에서 ensure를 차례로
                     부르고 via와 키를 기대와 대조한다. 검사 컴파일을 하므로 neuronx-cc가 있는 인스턴스에서 돈다(코어는
                     쓰지 않는다).
+  stale [--expect new|old]  (3) 디스크·메모리 어긋남: 올바른 코드를 import한 프로세스가 첫 검사 전에 디스크의
+                    block_gen.py가 장벽 하나를 뺀 판으로 바뀐 뒤 ensure -> 다음 프로세스(바뀐 코드)가 같은 기록 폴더로
+                    ensure. new(고친 판)는 첫 단계가 SourceChangedError, 둘째가 NCC_IXLB034여야 하고, old(21973bd)는 첫
+                    단계가 통과, 둘째가 별칭으로 거짓 통과한다(고치기 전의 구멍).
+  mutants           barrier.py에 리뷰 변이(X1 정적 인자, X2 텐서 꼴, X3 IR 키의 컴파일 조건, X5 별칭 길의 기록 확인,
+                    X8 실패 뒤 기록, X9 소스 대조 뺌)를 하나씩 심은 사본으로 keys·scenario·stale을 돌려 걸리는지 보고,
+                    패치를 역적용해 원본과 sha256이 같은지 확인한다.
   real <구성>       실제 크기의 확인(Anima 배치 1, MOSS 4224): 새 기록 폴더에서 A ensure(검사 컴파일) -> A 다시(별칭)
                     -> C1(IR 적중, 추적만).
 
@@ -190,6 +200,28 @@ def cmd_ensure(a):
     return 0
 
 
+def cmd_aliascheck(a):
+    """별칭만 바꿔 본다(추적 없음). 텐서 dtype만, 모양만, 계획만, 커널 옵션만 다르면 별칭이 달라야 한다."""
+    import numpy as np
+    k, kw = build("small:B=1:res=bf16")
+    _, kw_dc = build("small:B=1:res=bf16:dc=1")
+    from nkidnn.spec import barrier
+    lnc = int(os.environ["NEURON_LOGICAL_NC_CONFIG"])
+    base = barrier.alias_key(k, kw, lnc)
+    s1p = kw["h0_s1p"]
+    rows = {
+        "same": barrier.alias_key(k, dict(kw), lnc) == base,
+        "dtype_only": barrier.alias_key(k, {**kw, "h0_s1p": np.zeros(s1p.shape, np.float64)}, lnc) != base,
+        "shape_only": barrier.alias_key(k, {**kw, "h0_s1p": np.zeros((s1p.shape[0] + 1,) + s1p.shape[1:], s1p.dtype)},
+                                        lnc) != base,
+        "static_only": barrier.alias_key(k, {**kw, "plan": kw_dc["plan"]}, lnc) != base,
+        "options_only": barrier.alias_key(k.disable_dead_code_elim(), kw, lnc) != base,
+        "lnc_only": barrier.alias_key(k, kw, lnc + 1) != base,
+    }
+    _emit({"cmd": "aliascheck", "src": SRC, "checks": rows, "ok": all(rows.values())})
+    return 0 if all(rows.values()) else 1
+
+
 # ---------------------------------------------------------------- 하위 프로세스
 
 def child(cmd, args, src=None, rec=None, env=None, timeout=None):
@@ -214,6 +246,8 @@ def cmd_keys(a):
         "base_again": (base, {"PYTHONHASHSEED": "7"}),
         "const": ("small:B=1:res=bf16:dc=1", {}),             # 셀프 어텐션 상수(계획)
         "length": ("small:B=1:res=bf16:L=640", {}),           # 길이
+        "length1024": ("small:B=1:res=bf16:L=1024", {}),      # 길이만(계획 repr이 base와 같다)
+        "batch2": ("small:B=2:res=bf16", {}),                 # 배치만
         "eps": ("small:B=1:res=bf16:eps=1e-5", {}),           # 명세 상수(FFN norm_eps)
         "residual": ("small:B=1:res=fp32", {}),               # 잔차 dtype
         "lnc1": (base, {"NEURON_LOGICAL_NC_CONFIG": "1"}),    # LNC
@@ -233,10 +267,17 @@ def cmd_keys(a):
     distinct_keys = len({rows[n].get("ir_key") for n in keyed}) == len(keyed)
     distinct_ir = len({rows[n].get("ir_sha") for n in keyed}) == len(keyed)
     local_same = all(r.get("local_irsha") == r.get("ir_sha") for r in rows.values())
+    # IR이 다른 모든 쌍은 별칭도 달라야 한다(별칭이 같으면 한쪽의 기록으로 다른 쪽을 건너뛴다)
+    alias_collide = [(x, y) for i, x in enumerate(keyed) for y in keyed[i + 1:]
+                     if rows[x].get("ir_sha") != rows[y].get("ir_sha") and rows[x].get("alias") == rows[y].get("alias")]
+    ac = child("aliascheck", [])[0]
+    print(json.dumps({"aliascheck": ac.get("checks"), "error": ac.get("error")}), flush=True)
     summ = {"deterministic": same, "distinct_ir_keys": distinct_keys, "distinct_ir_text": distinct_ir,
-            "barrier_trace_equals_local_trace": local_same, "errors": not ok}
+            "barrier_trace_equals_local_trace": local_same, "alias_collisions": alias_collide,
+            "aliascheck_ok": ac.get("ok") is True, "errors": not ok}
     print(json.dumps({"summary": summ}), flush=True)
-    return 0 if ok and same and distinct_keys and distinct_ir and local_same else 1
+    good = ok and same and distinct_keys and distinct_ir and local_same and not alias_collide and ac.get("ok") is True
+    return 0 if good else 1
 
 
 def make_tree(dst, edits):
@@ -323,6 +364,11 @@ def cmd_scenario(a):
     # (라) 낡은 별칭이 잘못 적중하지 않는가
     step("A_other_length_compiles", "ensure", "small:B=1:res=bf16:L=640", expect={"result": "OK", "via": "compiled"},
          new_key=lambda r: r.get("key") != K)
+    # 정적 인자만(어텐션 상수), 텐서 꼴만(길이 1024, 계획 repr은 같다) 다른 호출: 별칭에 적중하지 않고 새로 검사한다
+    step("A_const_only_compiles", "ensure", "small:B=1:res=bf16:dc=1", expect={"result": "OK", "via": "compiled"},
+         new_key=lambda r: r.get("key") != K)
+    step("A_shape_only_compiles", "ensure", "small:B=1:res=bf16:L=1024", expect={"result": "OK", "via": "compiled"},
+         new_key=lambda r: r.get("key") != K)
     # 키에 들어가는 환경 변수(NKI_*)가 다르면 같은 IR이어도 다른 기록이다. 캐시 스위치는 키에 들어가지 않는다
     step("A_nki_env_changes_key", "ensure", base, env={"NKI_K1T9_PROBE": "1"},
          expect={"result": "OK", "via": "compiled"}, new_key=lambda r: r.get("key") != K)
@@ -355,6 +401,133 @@ def cmd_scenario(a):
                 f.write(json.dumps({"cmd": "scenario", **r}) + "\n")
     if not a.keep:
         shutil.rmtree(work, ignore_errors=True)
+    return 0 if not bad else 1
+
+
+def cmd_stalechild(a):
+    """stale의 한 단계(하위 프로세스). first: 올바른 코드를 import한 뒤 디스크의 block_gen.py를 장벽 하나를 뺀 판으로
+    바꾸고 ensure. second: 지금 디스크의 코드로 ensure."""
+    import spec_block_check as sbc
+    k, kw = build("small:B=1:res=bf16")
+    if a.step == "first":
+        p = os.path.join(SRC, "nkidnn", "kernels", "block_gen.py")
+        with open(p) as f:
+            t = f.read()
+        assert t.count(sbc.MUT_LINE) == 1
+        with open(p, "w") as f:
+            f.write(t.replace(sbc.MUT_LINE, "        if si in barriers and si not in (0,):  # MUT\n"))
+    from nkidnn.spec import barrier
+    try:
+        r = barrier.ensure_barrier_checked(k, kw)
+        rec = {"result": "OK", "via": r.get("via"), "key": r.get("key")}
+    except barrier.KernelCompileError as e:
+        rec = {"result": "FAILED", "code": e.code}
+    except Exception as e:  # noqa: BLE001
+        rec = {"result": "ERROR", "exc": type(e).__name__, "msg": str(e)[:300]}
+    _emit({"step": a.step, "src": SRC, **rec})
+    return 0
+
+
+def cmd_stale(a):
+    """(3) 디스크·메모리 어긋남 재현. new: first SourceChangedError, second NCC_IXLB034. old: first OK, second via alias."""
+    work = os.path.abspath(os.path.expanduser(a.work))
+    if os.path.exists(work):
+        shutil.rmtree(work)
+    os.makedirs(work)
+    tree = os.path.join(work, "tree")
+    shutil.copytree(os.path.join(SRC, "nkidnn"), os.path.join(tree, "nkidnn"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    rec = os.path.join(work, "rec")
+    r1 = child("stalechild", ["first"], src=tree, rec=rec)[0]
+    r2 = child("stalechild", ["second"], src=tree, rec=rec)[0]
+    r3 = child("stalechild", ["second"], src=tree, rec=os.path.join(work, "rec_fresh"))[0]   # 대조: 새 기록 폴더
+    if a.expect == "new":
+        ok = (r1.get("exc") == "SourceChangedError" and r2.get("result") == "FAILED" and r2.get("code") == "NCC_IXLB034")
+    else:
+        ok = r1.get("result") == "OK" and r2.get("result") == "OK" and r2.get("via") == "alias"
+    ok = ok and r3.get("result") == "FAILED" and r3.get("code") == "NCC_IXLB034"
+    for name, r in (("first", r1), ("second", r2), ("control_fresh", r3)):
+        print(json.dumps({"stale": name, **{x: r.get(x) for x in ("result", "via", "code", "exc", "msg", "error")
+                                            if x in r}}), flush=True)
+    print(json.dumps({"summary": {"stale": a.expect, "as_expected": ok}}), flush=True)
+    if not a.keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return 0 if ok else 1
+
+
+# 리뷰 변이(리뷰어의 r9_mkmut.py와 같은 바꾸기) + X9(소스 대조를 뺀다)
+MUTANTS = {
+    "X1_alias_no_static": [("            sig.append((k, repr(v)))", "            sig.append((k, \"static\"))")],
+    "X2_alias_no_shape": [("            sig.append((k, tuple(int(n) for n in v.shape), _dtype_name(v)))",
+                           "            sig.append((k, _dtype_name(v)))")],
+    "X3_irkey_no_cond": [("                key = ir_key(sha, cond)", "                key = ir_key(sha, {})")],
+    "X5_alias_no_record_check": [
+        ("        if al is not None and al.get(\"alias\") == akey and has_record(al.get(\"ir_key\", \"\"), path):",
+         "        if al is not None and al.get(\"alias\") == akey:")],
+    "X8_record_on_failure": [
+        ("        except Exception as e:  # noqa: BLE001\n            msg = str(e)",
+         "        except Exception as e:  # noqa: BLE001\n            if info.get(\"ir_key\"):\n"
+         "                _write(os.path.join(records_root(), \"ir\", info[\"ir_key\"] + \".json\"), "
+         "{\"format\": RECORD_FORMAT, \"ok\": True, \"ir_key\": info[\"ir_key\"]})\n            msg = str(e)")],
+    "X9_no_source_check": [("        check_sources_unchanged(kernel)\n        al = _read(",
+                            "        al = _read("),
+                           ("        check_sources_unchanged(kernel)\n        _write(os.path.join(rd, \"alias\"",
+                            "        _write(os.path.join(rd, \"alias\"")],
+}
+
+
+def cmd_mutants(a):
+    """변이마다 사본 트리를 만들어 keys·scenario·stale을 돌리고(하나라도 실패하면 걸린 것), 패치를 역적용해 원본과
+    sha256이 같은지 본다."""
+    work = os.path.abspath(os.path.expanduser(a.work))
+    os.makedirs(work, exist_ok=True)
+    rel = os.path.join("nkidnn", "spec", "barrier.py")
+    with open(os.path.join(SRC, rel)) as f:
+        orig = f.read()
+    sha0 = hashlib.sha256(orig.encode()).hexdigest()
+    table, bad = [], []
+    names = [n for n in MUTANTS if not a.only or n in a.only.split(",")]
+    for name in names:
+        d = os.path.join(work, name)
+        if os.path.exists(d):
+            shutil.rmtree(d)
+        shutil.copytree(os.path.join(SRC, "nkidnn"), os.path.join(d, "nkidnn"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        t = orig
+        for x, y in MUTANTS[name]:
+            assert t.count(x) == 1, (name, x)
+            t = t.replace(x, y)
+        with open(os.path.join(d, rel), "w") as f:
+            f.write(t)
+        row = {"mutant": name, "sha": hashlib.sha256(t.encode()).hexdigest()[:12]}
+        e = dict(os.environ, NKIDNN_SRC=d)
+        for cmd, extra in (("keys", []), ("scenario", ["--work", os.path.join(work, name + "_scn")]),
+                           ("stale", ["--work", os.path.join(work, name + "_stale")])):
+            p = subprocess.run([sys.executable, os.path.abspath(__file__), cmd] + extra, env=e, capture_output=True,
+                               text=True)
+            summ = [json.loads(ln) for ln in p.stdout.splitlines() if ln.startswith('{"summary"')]
+            s_ = summ[-1]["summary"] if summ else {"error": (p.stderr or p.stdout)[-300:]}
+            row[cmd] = {"rc": p.returncode, "detail": {k: v for k, v in s_.items()
+                                                      if k in ("not_as_expected", "alias_collisions", "aliascheck_ok",
+                                                               "distinct_ir_keys", "as_expected", "error")}}
+        row["caught"] = any(row[c]["rc"] != 0 for c in ("keys", "scenario", "stale"))
+        # 패치 역적용: 변이 사본을 되돌리면 원본과 같아야 한다
+        with open(os.path.join(d, rel)) as f:
+            back = f.read()
+        for x, y in MUTANTS[name]:
+            back = back.replace(y, x)
+        row["reverted_sha_equal"] = hashlib.sha256(back.encode()).hexdigest() == sha0
+        if not (row["caught"] and row["reverted_sha_equal"]):
+            bad.append(name)
+        table.append(row)
+        print(json.dumps(row), flush=True)
+        shutil.rmtree(d, ignore_errors=True)
+    print(json.dumps({"summary": {"mutants": len(table), "not_caught_or_not_reverted": bad, "orig_sha": sha0[:12]}}),
+          flush=True)
+    if a.out:
+        with open(os.path.expanduser(a.out), "a") as f:
+            for r in table:
+                f.write(json.dumps(r) + "\n")
     return 0 if not bad else 1
 
 
@@ -401,6 +574,17 @@ def main():
     p = sub.add_parser("ensure")
     p.add_argument("case")
     sub.add_parser("keys")
+    sub.add_parser("aliascheck")
+    p = sub.add_parser("stalechild")
+    p.add_argument("step", choices=["first", "second"])
+    p = sub.add_parser("stale")
+    p.add_argument("--expect", choices=["new", "old"], default="new")
+    p.add_argument("--work", default="/mnt/scratch/k1-common/t9_stale")
+    p.add_argument("--keep", action="store_true")
+    p = sub.add_parser("mutants")
+    p.add_argument("--work", default="/mnt/scratch/k1-common/t9_mutants")
+    p.add_argument("--only", default="")
+    p.add_argument("--out")
     p = sub.add_parser("scenario")
     p.add_argument("--case", default="small:B=1:res=bf16")
     p.add_argument("--work", default="/mnt/scratch/k1-common/t9_scenario")
@@ -411,7 +595,8 @@ def main():
     p.add_argument("--work", default="/mnt/scratch/k1-common/t9_real")
     p.add_argument("--out")
     a = ap.parse_args()
-    return {"irsha": cmd_irsha, "key": cmd_key, "ensure": cmd_ensure, "keys": cmd_keys, "scenario": cmd_scenario,
+    return {"irsha": cmd_irsha, "key": cmd_key, "ensure": cmd_ensure, "keys": cmd_keys, "aliascheck": cmd_aliascheck,
+            "scenario": cmd_scenario, "stalechild": cmd_stalechild, "stale": cmd_stale, "mutants": cmd_mutants,
             "real": cmd_real}[a.cmd](a)
 
 
