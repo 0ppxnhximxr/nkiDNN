@@ -28,9 +28,9 @@ def head_group_call(n_heads, groups, lnc=2, inner=None, join_order=None):
     n_heads: 셀프 어텐션의 head 수 H(샘플당). groups: 묶음 수 G(H의 약수, LNC 2면 묶음당 head 짝수:
     head_groups.head_group_bounds). inner: 실제로 부르는 방법 inner(커널, *인자, **키워드)(None이면 커널을 바로 부른다.
     시뮬레이터는 lambda k, *a, **kw: nki.simulate(k)(*a, **kw)). join_order: 틀린 변형 시험용(묶음 출력을 이 순서로 잇는다.
-    바르면 None). 묶음 호출마다 block_gen.check_kernel_args로 키워드 이름을 커널 서명과 대조한다. 출력이 튜플이면
+    바르면 None). 묶음 호출마다 callcheck.check_kernel_args로 키워드 이름을 커널 서명과 대조한다. 출력이 튜플이면
     (check=True 진단의 (o_T, den, ...)) 자리마다 잇는다."""
-    from nkidnn.kernels.block_gen import check_kernel_args
+    from nkidnn.spec.callcheck import check_kernel_args
     n_heads, groups = int(n_heads), int(groups)
     att = _attention2()
 

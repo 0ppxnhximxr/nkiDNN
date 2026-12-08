@@ -3,7 +3,7 @@
     NKIDNN_SRC=~/nkidnn/te/src bash ~/nkidnn/remote/run.sh ~/nkidnn/te/remote/te_argcheck.py
 
 TorchNeuron eager 호출은 커널에 없는 키워드 인자를 조용히 버린다. 실행기는 모든 eager 커널 호출을
-block_gen.checked_kernel로 감싸 부른다(te_runner.eager_kernel, te_runner.checked). 커널마다:
+callcheck.checked_kernel로 감싸 부른다(te_runner.eager_kernel, te_runner.checked). 커널마다:
 - 맞는 인자(필수 위치 인자 자리만, 값은 None)로는 검사가 통과하는지(커널은 부르지 않는다),
 - 없는 키워드 인자(no_such_arg)를 더하면 커널을 부르기 전에 TypeError가 나는지.
 결과: TE_OUT/te_argcheck.json
@@ -21,7 +21,7 @@ SRC = Path(os.path.expanduser(os.environ.get("NKIDNN_SRC", "~/nkidnn/te/src")))
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from nkidnn.kernels.block_gen import check_kernel_args  # noqa: E402
+from nkidnn.spec.callcheck import check_kernel_args  # noqa: E402
 from nkidnn.kernels.gdn import gdn_fused_fm  # noqa: E402
 from nkidnn.models import te_runner as tr  # noqa: E402
 

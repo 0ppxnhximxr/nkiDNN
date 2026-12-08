@@ -11,9 +11,9 @@ import torch
 from torch import nn
 
 from nkidnn.kernels.attention import attention_fm, choose_score_max, qk_norm_score_bound
-from nkidnn.kernels.block_gen import checked_kernel
 from nkidnn.kernels.ffn import ffn_half_fm
 from nkidnn.models.cosmos_predict2 import apply_rope_split_half
+from nkidnn.spec.callcheck import checked_kernel
 
 # eager 호출의 키워드 인자 이름을 커널 서명과 대조한다(TorchNeuron eager는 커널에 없는 키워드 인자를 조용히 버린다).
 # 호출과 출력은 그대로다(KernelDiT와 같은 방식).

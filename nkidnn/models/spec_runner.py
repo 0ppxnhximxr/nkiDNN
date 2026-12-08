@@ -25,8 +25,8 @@ summary()에 남는다. 통과는 CPU 텐서를 받아 CPU 텐서를 돌려준�
 NaN·Inf가 있으면 RuntimeError(check_finite).
 
 장벽 검사(기본 켜짐): LNC가 2 이상이면 블록 구간을 처음 부를 때 그 커널 구성(명세, 계획, 텐서 모양·dtype)을 컴파일
-시점 코어 장벽 검사기에 한 번 통과시킨다(block_gen.ensure_barrier_checked. 코어를 쓰지 않는 컴파일 한 번이고, 통과
-기록이 디스크에 남아 다음 프로세스는 건너뛴다). 경쟁(NCC_IXLB034)이면 KernelCompileError로 그 커널을 돌리지 않는다.
+시점 코어 장벽 검사기에 한 번 통과시킨다(nkidnn/spec/barrier.py의 ensure_barrier_checked. 코어를 쓰지 않는 컴파일 한 번이고,
+통과 기록이 커널 프로그램(추적한 IR)별로 디스크에 남아 다음 프로세스는 건너뛴다). 경쟁(NCC_IXLB034)이면 KernelCompileError로 그 커널을 돌리지 않는다.
 끄려면 barrier_check=False 또는 NKIDNN_BARRIER_CHECK=0.
 
 계획 사다리(planner.RUNGS: default -> relaxed -> split -> stages): 블록 구간의 컴파일이 SBUF 할당 실패(NCC_EGCA111,
@@ -53,9 +53,10 @@ import time
 import torch
 from torch import nn
 
-from nkidnn.kernels.block_gen import (SBUF_FAILURE_CODES, KernelCompileError, block_gen_fm, check_key_mask,
-                                      compile_code, ensure_barrier_checked, kcall, kernel_sources_hash, run_stages,
-                                      spec_needs_mask)
+from nkidnn.kernels.block_gen import block_gen_fm, check_key_mask, run_stages, spec_needs_mask
+from nkidnn.spec.barrier import (SBUF_FAILURE_CODES, KernelCompileError, compile_code, ensure_barrier_checked,
+                                 kernel_sources_hash)
+from nkidnn.spec.callcheck import kcall
 from nkidnn.spec.blockspec import AttnHalf
 from nkidnn.spec.planner import PlanInput, next_rung, plan_block
 

@@ -30,7 +30,7 @@
    기록한다(nkidnn/models/spec_runner.py). default가 아닌 칸은 폴백으로 기록한다(종류 = 칸 이름, 이유).
 5. 장벽: 기본은 분할이 바뀌거나 모르는 경계에만("split", block_gen.split_changes, 이 형상의 T와 LNC로 정한다:
    ffn_glu_fm은 토큰을 나누면 토큰 커널과 같은 경계라 앞뒤 장벽이 없고, 은닉을 나누면 앞뒤에 둔다). "all"이면 모든 단계 경계(block.py와
-   같다). 컴파일 시점 코어 장벽 검사기(block_gen.barrier_check)가 최종 안전망이다(실행기가 처음 만드는 커널마다).
+   같다). 컴파일 시점 코어 장벽 검사기(nkidnn/spec/barrier.py의 barrier_check)가 최종 안전망이다(실행기가 처음 만드는 커널마다).
 6. 컴파일 크기: 고른 칸의 생성기 프로그램마다 컴파일 최대 RSS를 추정하고(program_gb, measured.COMPILE_SIZE), 하나라도
    한도(measured.COMPILE_LIMIT_GB)를 넘으면 컴파일을 시도하지 않고 stages 칸으로 간다(이유 "size_estimate: ..."). 큰
    길이에서는 실패하는 컴파일 시도 자체가 호스트 메모리를 다 쓰기 때문이다. stages 칸에서는 셀프 어텐션을 head 묶음

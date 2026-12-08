@@ -19,12 +19,12 @@ from torch import nn
 
 from nkidnn.kernels.attn_proj import attn_front_fm, attn_qk_row_order, attn_v_group
 from nkidnn.kernels.block import embed_fp32_fm
-from nkidnn.kernels.block_gen import kcall
 from nkidnn.kernels.cross_half import cross_round_score_max
 from nkidnn.kernels.gemm import gemm_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
 from nkidnn.models.spec_runner import _COMPILE_LOCK, Pass
 from nkidnn.models.specs.anima import block_spec_from_config
+from nkidnn.spec.callcheck import kcall
 
 P = 128
 

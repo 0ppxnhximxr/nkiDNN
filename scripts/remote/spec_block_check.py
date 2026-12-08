@@ -16,7 +16,7 @@
   time     --neff-root <폴더> [--configs 1:bf16,...] [--variants ref,gen]: <폴더>/<변형>_b<B>_<res>/kernel.neff를 같은
            입력으로 번갈아 잰다(nrtpy device). 성능 확정은 corerun.sh --perf 한 번 안에서
   barrier-check --shape --B --res --cross [--variants gen,gen_all,ref,plan,bar0,bar1,bar01]: 컴파일 시점 코어 장벽
-           검사기(block_gen.barrier_check, 컴파일만 하고 코어를 쓰지 않는다. neuronx-cc가 있는 인스턴스). gen·gen_all·
+           검사기(nkidnn/spec/barrier.py의 barrier_check, 컴파일만 하고 코어를 쓰지 않는다. neuronx-cc가 있는 인스턴스). gen·gen_all·
            ref와 계획기 일정의 구간(plan)은 통과해야 하고, 장벽을 뺀 변이(bar<경계>)는 축이 바뀌는 경계를 뺐으면
            NCC_IXLB034로 걸려야 한다. 변이는 block_gen.py의 장벽 내기 줄만 바꾼 소스 사본으로 하위 프로세스에서 돈다.
            plan:<칸>은 사다리의 그 칸(예: plan:default --expect-fail default는 알려진 SBUF 할당 실패를 다시 확인한다)
@@ -1042,7 +1042,7 @@ def cross_core_dependency(B, L, lnc):
 
 
 def _check_one(kern, kwargs):
-    from nkidnn.kernels.block_gen import barrier_check
+    from nkidnn.spec.barrier import barrier_check
     t0 = time.time()
     try:
         barrier_check(kern, kwargs)
@@ -1074,7 +1074,7 @@ def plan_segments(inp, spec, lnc, rung=None):
 
 
 def cmd_barrier_check(a):
-    """변형마다 block_gen.barrier_check(컴파일만, 코어 장벽 검사기)를 돌린다. 기대: gen·gen_all·ref·plan(계획기 일정의
+    """변형마다 barrier.barrier_check(컴파일만, 코어 장벽 검사기)를 돌린다. 기대: gen·gen_all·ref·plan(계획기 일정의
     구간마다)은 통과, 장벽을 뺀 변이(barN...)는 축이 바뀌는 경계를 하나라도 뺐으면 NCC_IXLB034로 실패(아니면 통과).
     결과는 한 줄에 하나의 JSON(RESULT). 기대와 모두 맞으면 종료 코드 0."""
     import subprocess
@@ -1293,7 +1293,8 @@ def _valid_diff(y_pad, y_valid, valid):
 def mask_neff(a, mi, sp_m, sp_p, lnc):
     """칩 확인을 컴파일(코어 없음, --mode compile)과 실행(코어, --mode neff)으로 나눈다. 구성마다 NEFF 둘(채움 + 마스크,
     유효 토큰만)을 <neff-root>/<path>_{masked,valid}/kernel.neff에 두고, 실행은 nrtpy로 한 번씩 돌려 대조한다."""
-    from nkidnn.kernels.block_gen import barrier_check, block_gen_fm
+    from nkidnn.kernels.block_gen import block_gen_fm
+    from nkidnn.spec.barrier import barrier_check
     root = os.path.expanduser(a.neff_root)
     rows, bad = [], []
     for path in a.paths.split(","):
@@ -1377,7 +1378,7 @@ def cmd_mask_stages(a):
     import ml_dtypes
     from nkidnn.kernels.attention2 import attention2_fm
     from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
-    from nkidnn.kernels.block_gen import barrier_check
+    from nkidnn.spec.barrier import barrier_check
     from nkidnn.kernels.ffn_glu import ffn_glu_fm
     bf16 = ml_dtypes.bfloat16
     mi = mask_inputs(a.n_img, a.bucket, a.pad, a.seed)
@@ -1597,7 +1598,7 @@ def _rung_segments(a, lnc, rung):
 def cmd_compile(a):
     """(코어 없음) 칸마다 계획기 일정의 생성기 구간을 검사기 없이 컴파일만 해 <neff-root>/<칸>_b<B>_<res>/seg<n>/
     kernel.neff로 남긴다(rung-time이 nrtpy로 잰다)."""
-    from nkidnn.kernels.block_gen import barrier_check
+    from nkidnn.spec.barrier import barrier_check
     lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
     ok = True
     for rung in a.rungs.split(","):

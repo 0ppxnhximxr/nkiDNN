@@ -469,7 +469,7 @@ def cmd_descend(a):
     if a.no_first_sync:
         # 틀린 변형: 첫 호출 동기화를 뺀 실행기(L-T5c 이전). 실패가 사다리 밖에서 터지거나 내려가지 않아야 한다
         r._first_sync = lambda *args, **kw: None
-    from nkidnn.kernels.block_gen import compile_code
+    from nkidnn.spec.barrier import compile_code
     escaped = None
     y = None
     with torch.inference_mode():

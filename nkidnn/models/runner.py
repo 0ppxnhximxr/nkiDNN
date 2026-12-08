@@ -29,7 +29,7 @@ from nkidnn.kernels.ffn_fp8 import (FP8_MAX, ffn_fp8_unpack_sums, ffn_half_fp8_f
                                     vec_columns)
 from nkidnn.kernels.gemm import gemm_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
-from nkidnn.kernels.block_gen import checked_kernel
+from nkidnn.spec.callcheck import checked_kernel
 
 # 커널 호출의 인자 이름을 서명과 대조한다(TorchNeuron eager는 커널에 없는 키워드 인자를 조용히 버린다). 호출과 출력은
 # 그대로이고, 같은 (커널, 인자 꼴)은 한 번만 본다.

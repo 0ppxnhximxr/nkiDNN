@@ -30,10 +30,11 @@ T와 코어 수로 한 번 더. 아니면 ValueError). 분할이 같다고 확�
 
 장벽이 빠지면 생기는 것은 경쟁이라 칩 출력으로는 드러나기도 숨기도 한다(앞 호출이 HBM에 남긴 값이 가린다. 칩에서 장벽을
 모두 뺀 변형이 L=4096 bf16에서는 원소의 46%가 달랐지만 리뷰의 L=320 fp32에서는 세 번 모두 같은 바이트였다). 그래서 출력
-대조에 기대지 않는다: check_plan이 분할 규칙으로 장벽을 강제하고, 컴파일 시점 코어 장벽 검사기(barrier_check,
-kernel.enable_core_barrier_checker)가 최종 안전망이다. 명세 기반 실행기는 처음 만드는 블록 커널마다 검사기를 한 번 통과시킨다
-(ensure_barrier_checked: 커널 구성마다 한 번, 통과 기록은 디스크에 남는다). 장벽을 뺀 변이가 검사기에서 NCC_IXLB034로 걸리는
-것을 scripts/remote/spec_block_check.py barrier-check가 확인한다.
+대조에 기대지 않는다: check_plan이 분할 규칙으로 장벽을 강제하고, 컴파일 시점 코어 장벽 검사기(nkidnn/spec/barrier.py의
+barrier_check, kernel.enable_core_barrier_checker)가 최종 안전망이다. 명세 기반 실행기는 처음 만드는 블록 커널마다 검사기를 한
+번 통과시킨다(barrier.ensure_barrier_checked: 커널 프로그램(추적한 IR)마다 한 번, 통과 기록은 디스크에 남는다). 장벽을 뺀
+변이가 검사기에서 NCC_IXLB034로 걸리는 것을 scripts/remote/spec_block_check.py barrier-check가 확인한다.
+커널 호출 인자 검사(check_kernel_args, kcall, checked_kernel)는 nkidnn/spec/callcheck.py에 있다(호스트 코드).
 
 텐서 자리(절반 번호 i = 0, 1, 2. 그 절반 종류가 쓰는 것만 준다. 나머지는 None. 빠졌거나 남는 자리는 ValueError:
 check_slots):
@@ -75,6 +76,7 @@ from nkidnn.kernels.ffn import ffn_half_fm
 from nkidnn.kernels.ffn_glu import ffn_glu_fm, glu_split
 from nkidnn.kernels.split import core_token_ranges
 from nkidnn.spec.blockspec import AttnHalf, BlockPlan, BlockSpec, FfnHalf, StagePlan
+from nkidnn.spec.callcheck import check_kernel_args
 
 MAX_HALVES = 3
 SLOT_NAMES = ("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo", "kT", "v", "cb", "w1", "w2", "bu", "bg",
@@ -435,58 +437,6 @@ def check_key_mask(mask, mask_tail):
         raise ValueError(f"key_mask needs at least one valid key per sample (samples {bad} have none)")
 
 
-# ---------------------------------------------------------------- 커널 호출 인자 검사
-
-_SIG_OK = {}
-
-
-def check_kernel_args(kernel, args, kwargs):
-    """커널 서명에 인자가 맞는지 본다(맞지 않으면 TypeError). TorchNeuron eager 호출은 커널에 없는 키워드 인자를 오류
-    없이 버린다(V 리뷰어 칩 재현). 같은 (커널, 위치 인자 수, 키워드 이름들)은 한 번만 본다."""
-    key = (id(kernel), len(args), tuple(sorted(kwargs)))
-    if key in _SIG_OK:
-        return
-    import inspect
-    f = getattr(kernel, "func", kernel)
-    try:
-        sig = inspect.signature(f)
-    except (TypeError, ValueError):
-        _SIG_OK[key] = True
-        return
-    try:
-        sig.bind(*args, **kwargs)
-    except TypeError as e:
-        raise TypeError(f"{getattr(f, '__name__', f)}(): {e}") from None
-    _SIG_OK[key] = True
-
-
-def kcall(kernel, *args, **kwargs):
-    """check_kernel_args 뒤에 커널을 부른다(실행기·배선이 eager로 부를 때)."""
-    check_kernel_args(kernel, args, kwargs)
-    return kernel(*args, **kwargs)
-
-
-def checked_kernel(kernel):
-    """kernel을 부르기 전에 check_kernel_args를 하는 함수(모듈의 커널 이름을 이것으로 바꿔 두면 그 모듈의 모든 호출이
-    검사를 받는다: KernelDiT). torch.compile이 추적하는 동안에는 검사하지 않는다(그래프에 파이썬 검사가 들어가지
-    않게). 출력은 그대로다."""
-    try:
-        import torch
-        is_compiling = torch.compiler.is_compiling
-    except Exception:  # noqa: BLE001 (torch 없는 환경)
-        def is_compiling():
-            return False
-
-    def call(*args, **kwargs):
-        if not is_compiling():
-            check_kernel_args(kernel, args, kwargs)
-        return kernel(*args, **kwargs)
-    call.kernel = kernel
-    call.__name__ = getattr(kernel, "__name__", "kernel")
-    call.__doc__ = getattr(kernel, "__doc__", None)
-    return call
-
-
 # ---------------------------------------------------------------- 생성기
 
 @nki.jit
@@ -641,184 +591,3 @@ def run_stages(x_T, spec, plan, rope_T=None, call=None, key_mask=None, diag=None
     if not str(x.dtype).endswith(want):
         raise RuntimeError(f"block output dtype {x.dtype} does not match spec.residual={spec.residual!r}")
     return x
-
-
-# ---------------------------------------------------------------- 컴파일 시점 코어 장벽 검사(neuronx-cc가 있는 곳)
-
-class KernelCompileError(RuntimeError):
-    """커널 컴파일 실패. code: 컴파일러 오류 코드(NCC_...) 또는 None."""
-
-    def __init__(self, msg, code=None):
-        super().__init__(msg)
-        self.code = code
-
-
-BARRIER_RACE_CODE = "NCC_IXLB034"                  # 코어 장벽 검사기가 찾은 경쟁
-SBUF_FAILURE_CODES = ("NCC_EGCA111", "NCC_IBIR229")   # SBUF 할당 실패(계획 사다리가 다음 칸으로 내려가는 실패)
-
-
-def compile_code(msg):
-    """컴파일러 메시지에서 오류 코드(NCC_xxxx000)를 찾는다. 없으면 None."""
-    import re
-    m = re.search(r"NCC_[A-Z]{4}\d{3}", str(msg))
-    return m.group(0) if m else None
-
-
-def barrier_check(kernel, kwargs, artifacts_dir=None, checker=True):
-    """kernel(**kwargs)를 LNC 코어 장벽 검사기(kernel.enable_core_barrier_checker())를 켜고 컴파일만 한다. 코어를
-    쓰지 않는다(neuronx-cc가 있어야 한다: 인스턴스). 검사기는 두 물리 코어의 메모리 접근 쌍을 모두 비교해, 한 코어가
-    쓴 곳을 다른 코어가 장벽 없이 읽거나 쓰면 NCC_IXLB034로 컴파일을 멈춘다. 컴파일이 실패하면(검사기든 SBUF 할당
-    NCC_EGCA111 등이든) KernelCompileError(code, 컴파일러 메시지 포함). 이 컴파일은 실제 컴파일과 같은 단계를 거치므로
-    SBUF가 넘치는 구성도 여기서 드러난다(계획 사다리가 코어 없이 다음 칸을 고르는 데 쓴다).
-
-    kwargs의 텐서(torch 또는 numpy)는 모양과 dtype만 쓴다(0으로 채운 numpy 배열로 바꾼다). 출력 대조와 달리 경쟁이
-    실제로 일어났는지와 무관하게 잡는다(칩 출력으로는 앞 호출이 HBM에 남긴 값이 경쟁을 가렸다).
-    checker=False면 검사기 없이 컴파일만 한다(artifacts_dir에 kernel.neff를 남겨 시간을 잴 때).
-    nki 0.8.0의 내부 함수를 쓴다(공개 API에 "검사기를 켜고 컴파일만"이 없다). 버전을 올리면 다시 확인한다.
-    """
-    import dataclasses
-    import os
-    import shutil
-    import sys
-    import tempfile
-
-    import numpy as np
-    from nki._standalone.execute import _resolve_framework_and_get_kernel_frontend
-    from nki.compiler.driver import _compile_bir_to_neff, _tensor_inputs
-    from nki.framework.compiled import compile_kernel_to_nir
-
-    def zeros(t):
-        if not hasattr(t, "shape") or not hasattr(t, "dtype"):
-            return t
-        dt = str(t.dtype).replace("torch.", "")
-        if dt == "bfloat16":
-            import ml_dtypes
-            return np.zeros(tuple(t.shape), ml_dtypes.bfloat16)
-        return np.zeros(tuple(t.shape), np.dtype(dt))
-
-    allkw = {k: zeros(v) for k, v in kwargs.items()}
-    kern, frontend = _resolve_framework_and_get_kernel_frontend(kernel, sys._getframe(0), **allkw)
-    if checker:
-        kern = kern.enable_core_barrier_checker()
-    inputs = kern._bind_args((), allkw)
-    if artifacts_dir:
-        os.makedirs(artifacts_dir, exist_ok=True)
-    tmp = artifacts_dir or tempfile.mkdtemp(prefix="nkidnn_barrier_check_")
-    try:
-        opts = kern._compile_opts()
-        opts = dataclasses.replace(opts, artifacts_dir=tmp, output_path=f"{tmp}/kernel.neff")
-        try:
-            nir = compile_kernel_to_nir(kern, inputs=inputs, compile_opts=opts, frontend=frontend, enable_cache=False)
-            _compile_bir_to_neff(nir, opts, _tensor_inputs(inputs))
-        except Exception as e:  # noqa: BLE001
-            msg = str(e)
-            code = compile_code(msg)
-            i = msg.find(code) if code else -1
-            what = "core barrier check failed" if code == BARRIER_RACE_CODE else "kernel compile failed"
-            raise KernelCompileError(f"{what} ({code}): " + (msg[max(0, i - 20):i + 600] if i >= 0 else msg[-800:]),
-                                     code) from e
-    finally:
-        if artifacts_dir is None:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-
-def _dtype_name(t):
-    return str(t.dtype).replace("torch.", "")
-
-
-_SOURCES_HASH = []
-
-
-def kernel_sources_hash():
-    """nkidnn/kernels/*.py 내용의 sha256(생성기가 인라인하는 커널이 모두 여기 있다). 프로세스에서 한 번 읽는다."""
-    if _SOURCES_HASH:
-        return _SOURCES_HASH[0]
-    import hashlib
-    import os
-    d = os.path.dirname(os.path.abspath(__file__))
-    h = hashlib.sha256()
-    for name in sorted(os.listdir(d)):
-        if name.endswith(".py"):
-            h.update(name.encode())
-            with open(os.path.join(d, name), "rb") as f:
-                h.update(f.read())
-    _SOURCES_HASH.append(h.hexdigest())
-    return _SOURCES_HASH[0]
-
-
-def _defining_file_hash(kernel):
-    """커널 함수를 정의한 파일의 sha256(nkidnn/kernels 밖에서 정의한 같은 이름의 함수가 기록에 적중하지 않게)."""
-    import hashlib
-    import inspect
-    f = getattr(kernel, "func", kernel)
-    try:
-        path = inspect.getsourcefile(f)
-        with open(path, "rb") as fh:
-            return path, hashlib.sha256(fh.read()).hexdigest()
-    except (TypeError, OSError):
-        return None, None
-
-
-def barrier_check_key(kernel, kwargs, lnc):
-    """검사 기록의 키: 커널의 모듈·이름과 정의한 파일의 해시, 명세·계획(repr), 텐서 모양·dtype, LNC, 커널 소스 해시,
-    nki 버전."""
-    import hashlib
-    sig = []
-    for k in sorted(kwargs):
-        v = kwargs[k]
-        if hasattr(v, "shape") and hasattr(v, "dtype"):
-            sig.append((k, tuple(int(n) for n in v.shape), _dtype_name(v)))
-        else:
-            sig.append((k, repr(v)))
-    f = getattr(kernel, "func", kernel)
-    name = (getattr(f, "__module__", None), getattr(f, "__qualname__", None) or getattr(kernel, "__name__", None))
-    path, fhash = _defining_file_hash(kernel)
-    text = repr((name, fhash, tuple(sig), int(lnc), kernel_sources_hash(), getattr(nki, "__version__", "?")))
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-_CHECK_LOCK = None
-_CHECKED = set()
-
-
-def ensure_barrier_checked(kernel, kwargs, lnc=None, record_dir=None):
-    """barrier_check를 커널 구성(barrier_check_key)마다 한 번만 한다. 통과 기록은 record_dir(기본
-    $NKIDNN_BARRIER_CHECK_DIR 또는 ~/.cache/nkidnn/barrier_check)에 남아 다음 프로세스도 건너뛴다. 실패는 기록하지
-    않고 RuntimeError를 그대로 낸다(그 커널을 돌리지 않는다). LNC 1이면 장벽이 없으므로 하지 않는다.
-    -> {"key", "cached", "seconds"}"""
-    import json
-    import os
-    import threading
-    import time
-    global _CHECK_LOCK
-    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1")) if lnc is None else int(lnc)
-    if lnc <= 1:
-        return {"key": None, "cached": True, "seconds": 0.0, "skipped": "lnc 1"}
-    if _CHECK_LOCK is None:
-        _CHECK_LOCK = threading.Lock()
-    key = barrier_check_key(kernel, kwargs, lnc)
-    if key in _CHECKED:
-        return {"key": key, "cached": True, "seconds": 0.0}
-    rd = os.path.expanduser(record_dir or os.environ.get("NKIDNN_BARRIER_CHECK_DIR", "~/.cache/nkidnn/barrier_check"))
-    path = os.path.join(rd, key + ".json")
-    with _CHECK_LOCK:
-        if key in _CHECKED:
-            return {"key": key, "cached": True, "seconds": 0.0}
-        if os.path.exists(path):
-            _CHECKED.add(key)
-            return {"key": key, "cached": True, "seconds": 0.0}
-        t0 = time.time()
-        barrier_check(kernel, kwargs)
-        sec = round(time.time() - t0, 1)
-        os.makedirs(rd, exist_ok=True)
-        spec, plan = kwargs.get("spec"), kwargs.get("plan")
-        rec = {"ok": True, "seconds": sec, "lnc": lnc, "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-               "spec_key": spec.key() if hasattr(spec, "key") else None, "plan": repr(plan),
-               "tensors": {k: [list(v.shape), _dtype_name(v)] for k, v in kwargs.items()
-                           if hasattr(v, "shape") and hasattr(v, "dtype")}}
-        tmp = path + f".tmp{os.getpid()}"
-        with open(tmp, "w") as f:
-            json.dump(rec, f, indent=1)
-        os.replace(tmp, path)
-        _CHECKED.add(key)
-        return {"key": key, "cached": False, "seconds": sec}

@@ -59,7 +59,7 @@ P = 128
 LNC = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 
 # eager로 부르는 커널: 이름 -> (모듈, 속성, nkilib 격자 여부). TorchNeuron eager 호출은 커널에 없는 키워드 인자를
-# 조용히 버리므로(V 리뷰어 칩 재현) 모두 block_gen.checked_kernel(인자 이름 검사)로 감싸 부른다. 부를 때마다 모듈
+# 조용히 버리므로(V 리뷰어 칩 재현) 모두 callcheck.checked_kernel(인자 이름 검사)로 감싸 부른다. 부를 때마다 모듈
 # 속성을 읽는다(검사 스크립트가 바꿔 끼운 변형을 따르게).
 EAGER_KERNELS = {
     "gemm_fm": ("nkidnn.kernels.gemm", "gemm_fm", False),
@@ -76,7 +76,7 @@ _CHECKED = {}
 def checked(kernel, grid: bool = False):
     """kernel(grid면 nkilib 격자 kernel[LNC])을 checked_kernel로 감싼 것. 커널 객체마다 한 번 만들어 둔다(격자 색인은
     부를 때마다 새 객체를 만들므로 감싼 것이 그 객체를 쥐어 인자 검사 기록의 id가 다시 쓰이지 않게 한다)."""
-    from nkidnn.kernels.block_gen import checked_kernel
+    from nkidnn.spec.callcheck import checked_kernel
     key = (id(kernel), grid)
     ent = _CHECKED.get(key)
     if ent is None or ent[0] is not kernel:
