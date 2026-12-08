@@ -35,8 +35,9 @@
    한도(measured.COMPILE_LIMIT_GB)를 넘으면 컴파일을 시도하지 않고 stages 칸으로 간다(이유 "size_estimate: ..."). 큰
    길이에서는 실패하는 컴파일 시도 자체가 호스트 메모리를 다 쓰기 때문이다. stages 칸에서는 셀프 어텐션을 head 묶음
    G개로 나눠 부른다(Segment.head_groups, 실행기가 run_stages의 call로 넘기는 stage_calls.head_group_call): G는 H의
-   약수이고 LNC 2면 묶음당 head가 짝수인 것 가운데, attention2_fm 한 호출의 추정이 한도 안인 가장 작은 값이다(한도 안이면
-   1. 묶음 1이면 지금과 호출열이 같다). rung 인자로 칸을 정해 부르면 크기로 바꾸지 않는다(시험용).
+   약수이고 LNC 2면 묶음당 head가 짝수인 것 가운데, attention2_fm 한 호출의 추정이 measured.HEAD_GROUP_TARGET_GB(17 GB,
+   칩에서 확인된 head 4 @ N 20480의 크기) 이하인 가장 작은 값이다(묶음 1이면 지금과 호출열이 같다). 묶음을 잘게 해도 실행
+   비용은 작고 컴파일 시간·메모리는 묶음 크기에 비례하기 때문이다. rung 인자로 칸을 정해 부르면 크기로 바꾸지 않는다(시험용).
 
 Anima·MOSS 1024²에서 폴백(규칙 3, 4)이 생기면 실패다(판정 12). 호출 쪽이 schedule.fallbacks를 보고 판정한다.
 """
@@ -199,13 +200,13 @@ def head_group_choices(n_heads, lnc):
     return out
 
 
-def choose_head_groups(h, inp, limit_gb, size=None):
-    """셀프 어텐션 절반 h를 stages로 부를 때의 head 묶음 수: 한 호출의 추정이 한도 안인 가장 작은 G. 없으면 가장 큰
-    G(그래도 한도를 넘는다). -> (G, 묶음당 한 호출의 추정 GB)."""
+def choose_head_groups(h, inp, target_gb, size=None):
+    """셀프 어텐션 절반 h를 stages로 부를 때의 head 묶음 수: 한 호출의 추정이 target_gb(measured.HEAD_GROUP_TARGET_GB) 이하인
+    가장 작은 G. 없으면 가장 큰 G(그래도 넘는다). -> (G, 묶음당 한 호출의 추정 GB)."""
     choices = head_group_choices(h.heads, inp.lnc)
     for g in choices:
         gb = stage_gb("attention2_fm", h, inp, heads=h.heads // g, size=size)
-        if gb <= limit_gb:
+        if gb <= target_gb:
             return g, gb
     g = choices[-1]
     return g, stage_gb("attention2_fm", h, inp, heads=h.heads // g, size=size)
@@ -426,11 +427,13 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
                                  f"(heads {selfs[0].heads}, lnc {inp.lnc})")
             size["head_groups_requested"] = n_groups
         elif selfs:
-            n_groups, gb = choose_head_groups(selfs[0], inp, limit, table.COMPILE_SIZE)
+            target = float(table.HEAD_GROUP_TARGET_GB)
+            n_groups, gb = choose_head_groups(selfs[0], inp, target, table.COMPILE_SIZE)
             size["attention_call_gb"] = round(gb, 2)
-            if gb > limit:
+            size["head_group_target_gb"] = target
+            if gb > target:
                 notes.append(f"size_estimate: attention2_fm with {selfs[0].heads // n_groups} heads per group is still "
-                             f"{gb:.1f} GB > limit {limit:g} GB")
+                             f"{gb:.1f} GB > target {target:g} GB")
         stage_max = max((stage_gb(k, h, inp, heads=(h.heads // n_groups if k == "attention2_fm" and h.kind == "self"
                                                     else None), size=table.COMPILE_SIZE)
                          for i in kernel_halves for h in (halves[i],) for k in half_stages(h)), default=0.0)

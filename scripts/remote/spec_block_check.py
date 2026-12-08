@@ -27,7 +27,7 @@
            default 칸(block_gen_fm)과 stages 칸 + head 묶음 G(stage_calls.head_group_call)를 하나씩 돌려 남기고,
            compare가 gen과 바이트 대조한다(--reverse는 묶음 출력을 거꾸로 잇는 틀린 변형: 달라야 한다)
 sim-gate의 stages 변형은 사다리 마지막 칸(block_gen.run_stages: 단계 커널을 하나씩)이다. sim-gate는 head 묶음(head 12개
-작은 꼴, G 2·3)이 묶음 1과 바이트 동일한지와 거꾸로 잇는 변형이 걸리는지도 본다(split.head_group_views가 있는 트리).
+작은 꼴, G 2·3)이 묶음 1과 바이트 동일한지와 거꾸로 잇는 변형이 걸리는지도 본다(nkidnn/spec/head_groups.py가 있는 트리).
 sim-gate와 barrier-check --block glu는 셀프 어텐션 + gate형 FFN(ffn_glu_fm) 블록도 본다(토큰 512 = 은닉 나누기,
 1024 = 토큰 나누기, bias, 변조 없음).
 
@@ -705,11 +705,12 @@ def hg_case(B, res, masked, seed=0, lnc=2, tail=128, pad=40):
 
 def hg_sim_checks(rec, bytes_eq, lnc, seed):
     """stages 칸의 head 묶음 호출(stage_calls.head_group_call): 묶음 G(2, 3)의 블록 출력이 묶음 1과 바이트 동일한지,
-    틀린 변형(묶음 출력을 거꾸로 잇기)이 걸리는지. split.head_group_views(K1-T8)가 없는 트리면 그 사실을 실패로 남긴다."""
+    틀린 변형(묶음 출력을 거꾸로 잇기)이 걸리는지. 뷰 도우미 nkidnn.spec.head_groups(K1-T8)가 없는 트리면 그 사실을 실패로
+    남긴다."""
     try:
-        from nkidnn.kernels.split import head_group_views  # noqa: F401
+        from nkidnn.spec.head_groups import head_group_views  # noqa: F401
     except ImportError as e:
-        rec("head_groups:split_helpers_available", False, f"{e} (K1-T8 split.head_group_views not in this tree)")
+        rec("head_groups:helpers_available", False, f"{e} (K1-T8 nkidnn/spec/head_groups.py not in this tree)")
         return
     from nkidnn.kernels.block_gen import run_stages
     from nkidnn.spec.planner import head_group_choices

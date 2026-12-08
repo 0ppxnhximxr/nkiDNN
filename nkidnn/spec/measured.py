@@ -79,6 +79,13 @@ ATTENTION2_SBUF_SOURCE = (
 #   생성기 프로그램(블록 커널) fused_factor × (그 안 단계들의 합). 장벽 검사 컴파일(실행기가 처음 부를 때 하는 것)의 값이다
 # 상수는 아래 COMPILE_POINTS(실측)로 맞췄다. rules 게이트가 이 점들을 추정식으로 다시 계산해 본다.
 COMPILE_LIMIT_GB = 36.0
+# stages 칸의 head 묶음은 위 한도가 아니라 어텐션 호출 하나의 추정이 HEAD_GROUP_TARGET_GB 이하인 가장 작은 묶음 수로
+# 고른다(HEAD_GROUP_TARGET_SOURCE). 묶음을 잘게 해도 실행 비용은 작고 컴파일 시간·메모리는 묶음 크기에 비례한다.
+HEAD_GROUP_TARGET_GB = 17.0
+HEAD_GROUP_TARGET_SOURCE = (
+    "2026-12-08 주 세션 판정: 칩에서 확인된 점 attention2_fm head 4 @ N 20480(16 GB, 3.5분)에 맞춘다(head 8은 33 GB, 15분). "
+    "묶음을 잘게 해도 실행 비용은 호출당 약 0.03 ms + v 열 뷰 0.08~0.1 ms뿐이다(K2·K1 측정). 이 목표로 MOSS 16512는 "
+    "head 6씩 4묶음, 20480은 head 4씩 6묶음, 1456² + 텍스트 4096(12377)은 head 8씩 3묶음이다(rules 게이트가 확인)")
 COMPILE_SIZE = {
     "gb_per_attn_slot": 1.3e-3,
     "gb_per_token": 3.5e-4,

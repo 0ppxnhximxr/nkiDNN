@@ -803,17 +803,18 @@ def cmd_hostgate(a):
             calls.clear()
             r.run_blocks(torch.zeros(1, 16512), 1, None, None, None, n_ctx=0)
             sch = r.schedules(16512, 1, 0)
-            ck("size:L16512_stages_g2", all(s.rung == "stages" and s.segments[0].head_groups == 2 for s in sch),
+            # head 6씩 4묶음(어텐션 호출 하나 16.6 GB <= 목표 17 GB)
+            ck("size:L16512_stages_g4", all(s.rung == "stages" and s.segments[0].head_groups == 4 for s in sch),
                [(s.rung, s.segments[0].head_groups) for s in sch])
             ck("size:no_generator_compile_call", not calls, f"block_gen_fm calls {len(calls)}")
             ck("size:stage_call_has_groups", len(seen_calls) == 3
-               and all(getattr(c, "head_groups", None) == 2 for c in seen_calls),
+               and all(getattr(c, "head_groups", None) == 4 for c in seen_calls),
                [getattr(c, "head_groups", None) for c in seen_calls])
-            ck("size:events_recorded", len(r.size_events) == 3 and all(e["head_groups"] == 2 for e in r.size_events),
+            ck("size:events_recorded", len(r.size_events) == 3 and all(e["head_groups"] == 4 for e in r.size_events),
                r.size_events[:1])
             rec = table.read(sch[0].key)
             ck("size:disk_record", rec is not None and rec.get("source") == "size_estimate"
-               and rec.get("head_groups") == 2 and rec.get("rung") == "stages"
+               and rec.get("head_groups") == 4 and rec.get("rung") == "stages"
                and str(rec.get("reason", "")).startswith("size_estimate"), rec)
             ck("size:disk_record_not_a_descent", table.get(sch[0].key) is None, "get() must ignore size records")
             # 크기 한도 안(N 4224)이면 default, generator 호출, run_stages 안 탄다

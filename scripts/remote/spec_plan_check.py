@@ -250,16 +250,25 @@ def size_rules(ck):
         s = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None)
         ck(f"size:moss_L{L}_default", s.rung == "default" and s.single_kernel and not s.size_info.get("by_size"),
            json.dumps(s.size_info))
-    # 2048²: 크기로 stages + head 묶음(16512: 12 head씩 2묶음, 20480: 8 head씩 3묶음), 컴파일하지 않는다
-    for L, want_g in ((16384 + 128, 2), (16384 + 4096, 3)):
+    # 2048²와 1456² + 텍스트 4096: 크기로 stages + head 묶음. 묶음은 어텐션 호출 하나의 추정이 목표(17 GB) 이하인 가장 작은
+    # 수(16512: head 6씩 4묶음, 20480: head 4씩 6묶음, 12377: head 8씩 3묶음), 컴파일하지 않는다
+    tgt = measured.HEAD_GROUP_TARGET_GB
+    for L, want_g in ((16384 + 128, 4), (16384 + 4096, 6), (8281 + 4096, 3)):
         s = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None)
         info = s.size_info
         seg = s.segments[0]
         ck(f"size:moss_L{L}_stages_by_size", s.rung == "stages" and info.get("by_size")
            and [g.kind for g in s.segments] == ["stages"] and seg.head_groups == want_g
-           and info.get("attention_call_gb", 1e9) <= lim
+           and info.get("attention_call_gb", 1e9) <= tgt
            and any(f[0] == "stages" and f[2].startswith("size_estimate") for f in s.fallbacks),
            json.dumps(s.describe())[:400])
+        # 묶음 수가 가장 작은지: 하나 덜 나누면(다음으로 작은 G) 목표를 넘는다
+        from nkidnn.spec.planner import head_group_choices as _hgc, stage_gb as _sgb
+        ch = _hgc(24, 2)
+        prev = ch[ch.index(want_g) - 1]
+        ck(f"size:moss_L{L}_smallest_groups", _sgb("attention2_fm", joint.halves[0],
+                                                   PlanInput(tokens=L, batch=1, mask_tail=128), heads=24 // prev) > tgt,
+           f"G {prev} would be {_sgb('attention2_fm', joint.halves[0], PlanInput(tokens=L, batch=1), heads=24 // prev):.1f} GB")
         # 틀린 변형: 한도 무한대면 default(컴파일을 시도한다)
         s_inf = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None, size_limit_gb=float("inf"))
         ck(f"size:moss_L{L}_infinite_limit_is_default", s_inf.rung == "default" and s_inf.single_kernel,
