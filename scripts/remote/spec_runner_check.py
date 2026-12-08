@@ -340,16 +340,25 @@ def cmd_pass(a):
 def cmd_bcheck(a):
     """(코어 없음) 실행기가 처음 부를 때 할 코어 장벽 검사를 미리 한다: 배선을 CPU에 두고 SpecRunner.check_barriers를
     부른다(텐서는 모양·dtype만 쓰므로 장치에서 부를 때와 같은 기록 키). 검사기 컴파일은 코어를 쓰지 않는다.
-    실행기는 같은 키의 통과 기록을 보고 건너뛴다(warm/pass의 summary()에서 compiled 0으로 확인)."""
-    from nkidnn.models.spec_runner import SpecRunner
+    실행기는 같은 키의 통과 기록을 보고 건너뛴다(warm/pass의 summary()에서 compiled 0으로 확인).
+
+    --ignore-known: 계획기의 이미 아는 칸 표(measured.known_rungs)를 비운다. 그러면 실행기가 default부터 시작해 SBUF
+    할당 실패를 만나 스스로 내려가는지 본다(사다리 내려가기의 확인. --rung-dir로 따로 둔 칸 표에 기록된다).
+    --blocks: 검사할 블록 번호들(없으면 전부)."""
+    from nkidnn.models.spec_runner import RungTable, SpecRunner
     from nkidnn.models.specs.anima_wiring import AnimaWiring
     from nkidnn.models import cosmos_predict2 as cp2
+    if a.ignore_known:
+        from nkidnn.spec import measured
+        measured.known_rungs = lambda: {}
+    blocks = [int(b) for b in a.blocks.split(",")] if a.blocks else None
     sd = load_sd()
     x, t, ctx, _ = ref_input()
     res = {"batches": a.batches, "residual": a.residual}
     ok = True
     for residual in a.residual.split(","):
-        r = SpecRunner(AnimaWiring(cp2.build_model(sd, dtype=BF), residual=residual, compile_edges=False))
+        r = SpecRunner(AnimaWiring(cp2.build_model(sd, dtype=BF), residual=residual, compile_edges=False),
+                       rung_table=RungTable(a.rung_dir) if a.rung_dir else None)
         w = r.wiring
         for B in (int(b) for b in a.batches.split(",")):
             xb, tb = torch.cat([x] * B), torch.cat([t] * B)
@@ -360,11 +369,11 @@ def cmd_bcheck(a):
                 x_T = torch.zeros((w.spec.dim, patches_T.shape[1]), dtype=w.residual_dtype())
                 t0 = time.time()
                 try:
-                    done = r.check_barriers(x_T, B, mods, kv, grid)
+                    done = r.check_barriers(x_T, B, mods, kv, grid, blocks)
                     skey = (x_T.shape[1] // B, B, w.n_ctx(kv))
                     info = {"segments": len(done), "compiled": sum(not c["cached"] for c in done),
                             "keys": len({c["key"] for c in done}), "seconds": round(time.time() - t0, 1),
-                            "rungs": sorted({s.rung for s in r.schedules(*skey)}),
+                            "rungs": sorted({r.schedules(*skey)[i].rung for i in (blocks or range(w.num_blocks))}),
                             "rung_events": r.rung_events, "fallbacks": len(r.fallbacks(skey))}
                 except RuntimeError as e:
                     info = {"failed": str(e)[:600]}
@@ -451,6 +460,9 @@ def main():
     c = sub.add_parser("bcheck")
     c.add_argument("--residual", default="bf16,fp32")
     c.add_argument("--batches", default="1,2")
+    c.add_argument("--blocks", default="", help="검사할 블록 번호들(쉼표). 비우면 전부")
+    c.add_argument("--ignore-known", action="store_true", help="이미 아는 칸 표를 비우고 실행기가 스스로 내려가게")
+    c.add_argument("--rung-dir", default="", help="실행기 칸 표 폴더(기본 $NKIDNN_RUNG_DIR 또는 ~/.cache/nkidnn/rungs)")
     c.add_argument("--out", default=None)
     a = p.parse_args()
     return {"plans": cmd_plans, "warm": cmd_warm, "pass": cmd_pass, "multi": cmd_multi, "bcheck": cmd_bcheck}[a.cmd](a)
