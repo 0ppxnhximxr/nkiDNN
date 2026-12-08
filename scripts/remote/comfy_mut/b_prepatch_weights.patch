@@ -1,0 +1,16 @@
+--- a/comfyui/nkidnn_trn2/runtime.py
++++ b/comfyui/nkidnn_trn2/runtime.py
+@@ -209,7 +209,12 @@
+     if weight_fns:
+         _fail(f"nkiDNN Trn2: modules {weight_fns[:4]} apply weight functions at forward time; not supported.")
+     out = {}
+-    for k, v in base.diffusion_model.state_dict().items():
++    sd = base.diffusion_model.state_dict()
++    # MUTATION (b): take the pre-patch weights (ComfyUI's backup), i.e. ignore LoRA. Validation must catch it.
++    for key, bk in patcher.backup.items():
++        if key.startswith("diffusion_model."):
++            sd[key[len("diffusion_model."):]] = bk.weight
++    for k, v in sd.items():
+         if type(v) is not torch.Tensor and not isinstance(v, torch.nn.Parameter):
+             _fail(f"nkiDNN Trn2: weight '{k}' is a {type(v).__name__} (quantized checkpoint); load the bf16/fp32 "
+                   "checkpoint instead.")

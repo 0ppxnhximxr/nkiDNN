@@ -25,7 +25,8 @@ _spec = importlib.util.spec_from_file_location("capture_reference", os.path.join
 ref04 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ref04)
 
-sys.path.insert(0, os.path.expanduser("~/nkidnn/src"))
+# NKIDNN_SRC로 다른 사본을 쓸 수 있다(ComfyUI 노드 검증이 같은 트리의 실행기와 대조한다).
+sys.path.insert(0, os.path.expanduser(os.environ.get("NKIDNN_SRC", "~/nkidnn/src")))
 from nkidnn.models import cosmos_predict2 as cp2  # noqa: E402
 
 MODEL = os.path.join(ref04.MODELS, "diffusion_models", ref04.UNET_NAME)
@@ -85,6 +86,8 @@ def main():
     p.add_argument("--scheduler", default="simple")
     p.add_argument("--out-root", default=os.path.expanduser("~/nkidnn/out"))
     p.add_argument("--kernel-edges", action="store_true", help="--runner: 블록 앞뒤 단계도 커널로 한다(forward_cpu)")
+    p.add_argument("--residual", choices=["bf16", "fp32"], default="bf16",
+                   help="--runner: 잔차 스트림의 HBM dtype. fp32는 --kernel-edges와 같이 쓴다(KernelDiT(residual=...))")
     p.add_argument("--fp8-ffn", action="store_true", help="--runner: FFN 절반을 FP8 행렬곱 커널로 한다")
     p.add_argument("--fp8-importance", default="",
                    help="FP8Sim.save_importance 파일. 주면 그 중요도 순으로 모델의 특징 순서를 바꾼다(보호 특징이 앞에 온다)")
@@ -140,7 +143,7 @@ def main():
                 ref_model = apply_orders(cp2.build_model(sd, dtype=torch.bfloat16), *orders)
                 return KernelDiT(ref_model, constants=args.constants, window=args.window, chain=args.chain,
                                  compile_edges=not args.no_compile_edges, fused_cross=not args.no_fused_cross,
-                                 kernel_edges=args.kernel_edges, fp8_ffn=fp8_ffn)
+                                 kernel_edges=args.kernel_edges, fp8_ffn=fp8_ffn, residual=args.residual)
 
             multi = MultiCoreDiT(make_runner, devices)
             contexts = ContextCache(multi)
@@ -148,6 +151,7 @@ def main():
             kernels = {"runner": True, "devices": devices, "chain": args.chain,
                        "fused_cross": not args.no_fused_cross,
                        "compile_edges": not args.no_compile_edges, "kernel_edges": args.kernel_edges,
+                       "residual": args.residual,
                        "fp8_ffn": fp8_ffn, "fp8_permuted": bool(args.fp8_importance), **multi.runners[0].summary()}
         else:
             ours = cp2.build_model(sd, dtype=torch.bfloat16).to("neuron")
