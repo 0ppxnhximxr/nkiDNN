@@ -29,30 +29,20 @@ RELAX_SOURCE = {
 }
 
 
-def _anima_key(residual):
-    from nkidnn.models.specs.anima import anima_block   # torch 없이 import된다
-    return anima_block(residual).key()
+# 이미 아는 구성의 칸: {shape_key: (칸, 이유)}. 모델 명세 모듈(예: nkidnn/models/specs/anima.py)이 import될 때
+# register_known_rung으로 올린다(명세 층이 모델 층을 import하지 않게: 리뷰 권고). 그 명세를 만들려면 그 모듈을
+# import해야 하므로, 계획기가 그 명세를 볼 때는 늘 올라 있다.
+_KNOWN_RUNGS = {}
+
+
+def register_known_rung(key, rung, reason):
+    """key: planner.shape_key(명세, PlanInput)와 같은 꼴 (명세 키, 샘플당 토큰, 배치, lnc, context 길이)."""
+    _KNOWN_RUNGS[tuple(key)] = (rung, reason)
 
 
 def known_rungs():
-    """이미 아는 구성의 칸: {(명세 키, 샘플당 토큰, 배치, lnc, context 길이): (칸, 이유)}. 명세 키는 계획기가 실제로
-    쓰는 명세(크로스 융합 여부를 정한 뒤)의 BlockSpec.key()다."""
-    a16 = _anima_key("bf16")
-    fail = ("default fails: NCC_EGCA111 (2026-12-07 L-T2 nki.execute; 2026-12-08 K2 원인 규명: cross_half_fm이 "
-            "SBUF 97~99%를 계획해 이웃 절반 버퍼와 겹친다)")
-    return {
-        (a16, 4096, 2, 2, 512): (KNOWN_B2_RUNG, fail + "; " + KNOWN_B2_WHY),
-        (a16, 4160, 1, 2, 512): ("relaxed", fail + "; relaxed(n_hn 1) compiles (K2). split 대비 시간은 재지 않았다"),
-    }
-
-
-# 배치 2 bf16 Anima a2 블록의 칸: relaxed(n_hn 1, 커널 하나)와 split(호출 둘)의 블록 시간을 --perf 한 번에 번갈아 재서
-# 빠른 쪽(scripts/remote/spec_block_check.py compile + rung-time).
-KNOWN_B2_RUNG = "split"
-KNOWN_B2_WHY = (
-    "2026-12-08 L, Trn2 논리 코어 2, nrtpy device, --perf, 8라운드 x 20회 번갈아: relaxed 8.802 ms(커널 하나), "
-    "split 8.725 ms(셀프 절반 3.900 + 크로스·FFN 4.825). split이 0.87% 빠르다. split의 값은 두 NEFF 시간의 합이라 "
-    "호출 전환 비용(호출당 약 0.03 ms, 블록의 0.3%)이 빠져 있다. 그것을 더해도 split이 빠르다")
+    """이미 아는 구성의 칸 {shape_key: (칸, 이유)}(등록된 것 전부)."""
+    return dict(_KNOWN_RUNGS)
 
 
 # ---------------------------------------------------------------- attention2_fm의 SBUF(호스트 미리 보기가 없다)

@@ -17,6 +17,9 @@ t=0.7 기준 입력(~/nkidnn/out/ref_128_b1.pt). 이미 만든 기준 출력: ~/
     bcheck   (코어 없음) [--residual bf16,fp32 --batches 1,2]: 실행기가 처음 부를 때 할 컴파일 시점 코어 장벽 검사를
              배선을 CPU에 둔 채 미리 한다(SpecRunner.check_barriers). 통과 기록이 남아 warm/pass는 검사를 건너뛴다.
     compiler --force 블록:절반: 그 절반을 컴파일러 경로(배선의 half_function)로 보낸 통과. FP32 대비 오차와 커널 경로 대조
+    descend  장벽 검사를 끄고 이미 아는 칸 표를 비운 채 default가 SBUF 할당 실패로 멈추는 블록(배치 1, 토큰 4160)을
+             불러 사다리가 내려가는지(첫 호출 동기화가 try 안에서 실패를 잡는지)
+    diag     --level kernel|full --blocks: 진단 모드의 블록별 어텐션 통계(log 분모, lse, 최대 점수)
 
     NKIDNN_SRC=~/nkidnn/link/src bash ~/nkidnn/remote/corerun.sh 2 bash ~/nkidnn/remote/run.sh \\
         ~/nkidnn/link/remote/spec_runner_check.py pass --residual bf16
@@ -389,7 +392,7 @@ def cmd_bcheck(a):
     return 0 if ok else 1
 
 
-# ---------------------------------------------------------------- 컴파일러 경로
+# ---------------------------------------------------------------- 컴파일러 경로, 사다리(검사 끔), 진단
 
 def _parse_force(text):
     """"0:2,1:0" -> {0: (2,), 1: (0,)}."""
@@ -431,6 +434,76 @@ def cmd_compiler(a):
         with open(os.path.expanduser(a.out), "w") as f:
             json.dump(res, f, indent=1)
     return 0 if res["pass"] else 1
+
+
+def cmd_descend(a):
+    """사다리 내려가기를 장벽 검사를 끈 채 칩에서 본다(리뷰 재현: 검사를 끄면 컴파일 실패가 _block의 try 밖에서 터져
+    내려가지 않았다). 이미 아는 칸 표를 비우고 default 칸이 SBUF 할당 실패로 멈추는 형상(Anima bf16 배치 1, 샘플당
+    토큰 4160 = latent 128 x 130)의 블록 하나를 run_blocks로 부른다. 기대: rung_events에 default -> relaxed, 출력 유한."""
+    import tempfile
+
+    import torch_neuronx  # noqa: F401
+
+    from nkidnn.models.spec_runner import RungTable
+    from nkidnn.spec import measured
+    measured.known_rungs = lambda: {}
+    sd = load_sd()
+    _, t, ctx, _ = ref_input()
+    x = torch.randn(1, 16, 1, a.height, a.width, generator=torch.Generator().manual_seed(0))
+    r = build("spec", sd, "bf16", "neuron", barrier_check=False,
+              rung_table=RungTable(tempfile.mkdtemp(prefix="nkidnn_rungs_")))
+    if a.no_first_sync:
+        # 틀린 변형: 첫 호출 동기화를 뺀 실행기(L-T5c 이전). 실패가 사다리 밖에서 터지거나 내려가지 않아야 한다
+        r._first_sync = lambda *args, **kw: None
+    from nkidnn.kernels.block_gen import compile_code
+    escaped = None
+    y = None
+    with torch.inference_mode():
+        kv = r.prepare_context(ctx.to("neuron", BF).contiguous())
+        with torch.neuron.device(0):
+            p = r.begin_pass(x, t, kv)
+            t0 = time.time()
+            try:
+                y = r.run_blocks(p.x_T, p.batch, p.mods, kv, p.grid, blocks=[int(b) for b in a.blocks.split(",")],
+                                 n_ctx=p.n_ctx)
+                torch.neuron.synchronize()
+            except Exception as e:                      # noqa: BLE001  사다리 밖으로 나온 실패를 기록한다
+                escaped = {"type": type(e).__name__, "code": compile_code(str(e)), "message": str(e)[:300]}
+            sec = time.time() - t0
+    key = (int(p.x_T.shape[1]), 1, int(p.n_ctx), 0)
+    res = {"tokens": int(p.x_T.shape[1]), "seconds": round(sec, 1), "no_first_sync": bool(a.no_first_sync),
+           "escaped": escaped, "rung_events": r.rung_events, "rungs": sorted({s.rung for s in r.schedules(*key)}),
+           "finite": None if y is None else bool(torch.isfinite(y.float().cpu()).all())}
+    res["pass"] = bool(escaped is None and res["finite"]
+                       and any(e["from"] == "default" and e["code"] in ("NCC_EGCA111", "NCC_IBIR229")
+                               for e in r.rung_events))
+    print(json.dumps(res, indent=1))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(res, f, indent=1)
+    return 0 if res["pass"] else 1
+
+
+def cmd_diag(a):
+    """진단 모드: 블록 안 어텐션의 check=True 출력(log 분모 최소·최대, 빠른 경로의 lse 최소)과 --level full이면 q·k로
+    계산한 정확한 최대 점수·lse 최소를 블록별로 모은다(속도 보장 없음, 단계 커널을 따로 부른다)."""
+    import torch_neuronx  # noqa: F401
+    sd = load_sd()
+    x, t, ctx, _ = ref_input()
+    r = build("spec", sd, a.residual, "neuron", diagnostics=a.level)
+    with torch.inference_mode():
+        kv = r.prepare_context(ctx.to("neuron", BF).contiguous())
+        with torch.neuron.device(0):
+            p = r.begin_pass(x, t, kv)
+            r.run_blocks(p.x_T, p.batch, p.mods, kv, p.grid, blocks=[int(b) for b in a.blocks.split(",")],
+                         n_ctx=p.n_ctx)
+    rows = r.diag_summary()
+    for row in rows:
+        print(json.dumps(row), flush=True)
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(rows, f, indent=1)
+    return 0
 
 
 # ---------------------------------------------------------------- multi
@@ -514,9 +587,20 @@ def main():
     cp.add_argument("--force", default="0:2", help="블록:절반(쉼표). 그 절반을 컴파일러 경로로")
     cp.add_argument("--no-barrier-check", action="store_true")
     cp.add_argument("--out", default=None)
+    d = sub.add_parser("descend")
+    d.add_argument("--height", type=int, default=128)
+    d.add_argument("--width", type=int, default=130)
+    d.add_argument("--blocks", default="0")
+    d.add_argument("--no-first-sync", action="store_true", help="틀린 변형: 첫 호출 동기화를 뺀다(실패해야 한다)")
+    d.add_argument("--out", default=None)
+    g = sub.add_parser("diag")
+    g.add_argument("--residual", choices=["bf16", "fp32"], default="bf16")
+    g.add_argument("--level", choices=["kernel", "full"], default="full")
+    g.add_argument("--blocks", default="0,23,25")
+    g.add_argument("--out", default=None)
     a = p.parse_args()
     return {"plans": cmd_plans, "warm": cmd_warm, "pass": cmd_pass, "multi": cmd_multi, "bcheck": cmd_bcheck,
-            "compiler": cmd_compiler}[a.cmd](a)
+            "compiler": cmd_compiler, "descend": cmd_descend, "diag": cmd_diag}[a.cmd](a)
 
 
 if __name__ == "__main__":

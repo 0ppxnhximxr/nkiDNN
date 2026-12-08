@@ -972,15 +972,24 @@ def mask_neff(a, mi, sp_m, sp_p, lnc):
                 print(json.dumps({"compiled": f"{path}_{name}", "checker": a.checker,
                                   "seconds": round(time.time() - t0, 1)}), flush=True)
             continue
-        from nrtpy import NrtpyModel, NrtpyTensor
         outs = {}
         for name, (args, spec, plan) in runs.items():
-            m = NrtpyModel.load_from_neff(os.path.join(root, f"{path}_{name}", "kernel.neff"))
-            feed = {t: NrtpyTensor.from_numpy(np.ascontiguousarray(args[t]), name=t) for t in m.input_tensors_info}
-            out = m.allocate_output_tensors()
-            m.benchmark(inputs=feed, outputs=out, warmup_iter=0, benchmark_iter=1, mode="device")
-            outs[name] = next(iter(out.values())).numpy()
+            outs[name] = _nrt_run(os.path.join(root, f"{path}_{name}", "kernel.neff"), args)[0]
+        # 같은 NEFF(채운 실행)에 채운 토큰의 값만 바꾼 입력: 유효 토큰 출력이 비트까지 같아야 한다
+        g_out = _nrt_run(os.path.join(root, f"{path}_masked", "kernel.neff"),
+                         mask_gen_args(mask_regarbage(mi), False))[0]
+        g = _valid_diff(g_out, np.asarray(outs["masked"])[:, :mi["valid"]], mi["valid"])
+        print("RESULT " + json.dumps({"mode": "chip", "path": path, "variant": "pad_garbage", "ok": g["bytes_equal"],
+                                      **g}), flush=True)
+        if not g["bytes_equal"]:
+            bad.append(f"{path}/pad_garbage")
         d = _valid_diff(outs["masked"], outs["valid"], mi["valid"])
+        np.savez(os.path.join(root, f"{path}_outputs.npz"), masked=outs["masked"], valid=outs["valid"])
+        neq = np.ascontiguousarray(outs["masked"][:, :mi["valid"]]).view(np.uint32) !=             np.ascontiguousarray(outs["valid"]).view(np.uint32)
+        cols = np.nonzero(neq.any(0))[0]
+        d["diff_cols"] = {"count": int(cols.size), "min": int(cols.min()) if cols.size else None,
+                          "max": int(cols.max()) if cols.size else None,
+                          "per_512": np.bincount(cols // 512, minlength=-(-mi["valid"] // 512)).tolist()}
         row = {"mode": "chip", "lnc": lnc, "path": path, "variant": "gen", "wrong": False, "n_img": a.n_img,
                "bucket": a.bucket, "pad": a.pad, "tail": a.bucket,
                "ok": d["finite"] and (d["bytes_equal"] if a.strict else d["rel_l2"] < 1e-4), **d}
@@ -996,6 +1005,130 @@ def mask_neff(a, mi, sp_m, sp_p, lnc):
                 for r in rows:
                     f.write(json.dumps(r) + "\n")
     return 0 if not bad else 1
+
+
+def _nrt_decode(info, tensor):
+    """nrtpy 출력 텐서 -> numpy(정보의 dtype과 모양으로 바이트를 다시 읽는다. .numpy()는 바이트 배열을 줄 수 있다)."""
+    import ml_dtypes
+    raw = np.ascontiguousarray(tensor.numpy()).view(np.uint8).reshape(-1)
+    dt = str(getattr(info, "dtype", ""))
+    if dt == "bfloat16":
+        arr = raw.view(np.uint16).view(ml_dtypes.bfloat16)
+    elif dt == "float32":
+        arr = raw.view(np.float32)
+    else:
+        raise ValueError(f"unhandled output dtype {dt}")
+    return arr.reshape(tuple(info.shape))
+
+
+def _nrt_run(path, args):
+    """NEFF 하나를 nrtpy로 한 번 돌린다 -> 출력 numpy 목록(output_0, output_1, ... 순서). 출력 정보의 사전 순서는
+    거꾸로일 수 있어(output_2, output_1, output_0) 이름의 번호로 정렬한다."""
+    from nrtpy import NrtpyModel, NrtpyTensor
+    m = NrtpyModel.load_from_neff(path)
+    feed = {t: NrtpyTensor.from_numpy(np.ascontiguousarray(args[t]), name=t) for t in m.input_tensors_info}
+    names = list(m.output_tensors_info.keys())
+    out = dict(zip(names, m.allocate_output_tensors()))
+    m.benchmark(inputs=feed, outputs=out, warmup_iter=0, benchmark_iter=1, mode="device")
+    order = sorted(names, key=lambda n: int(n.rsplit("_", 1)[-1]) if n.rsplit("_", 1)[-1].isdigit() else 0)
+    return [_nrt_decode(m.output_tensors_info[n], out[n]) for n in order]
+
+
+def cmd_mask_stages(a):
+    """칩에서 채운 실행과 유효 토큰만 넣은 실행이 어느 단계에서 갈리는지 본다(--mode compile: 단계 NEFF만, 코어 없음 /
+    neff: nrtpy로 돌려 대조). 단계마다 두 가지를 본다:
+      chain  각 실행을 처음부터 이어 돌린 출력의 유효 열 대조
+      local  같은 입력(채운 실행의 그 단계 입력, 유효 토큰만 잘라)으로 그 단계 하나만 돌린 대조(그 단계의 민감도)."""
+    import ml_dtypes
+    from nkidnn.kernels.attention2 import attention2_fm
+    from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+    from nkidnn.kernels.block_gen import barrier_check
+    from nkidnn.kernels.ffn_glu import ffn_glu_fm
+    bf16 = ml_dtypes.bfloat16
+    mi = mask_inputs(a.n_img, a.bucket, a.pad, a.seed)
+    sa, ff = mi["sa"], mi["ff"]
+    L, V = mi["L"], mi["valid"]
+    F = MOSS_HEADS * MOSS_DH
+    root = os.path.expanduser(a.neff_root)
+    c = mi["c_self"] if a.paths.split(",")[0] == "fast" else None
+
+    def specs(n, masked):
+        mk = {"key_mask": mi["mask"], "mask_tail": a.bucket} if masked else {}
+        z = lambda *sh, dt=bf16: np.zeros(sh, dt)       # noqa: E731
+        return {
+            "front": (attn_front_fm, dict(x_T=np.ascontiguousarray(mi["x"][:, :n]), scale1p=sa["s1p"], shift=sa["shift"],
+                                          wq_t=sa["wq"], wk_t=sa["wk"], wv_t=sa["wv"], q_norm_w=sa["qn"],
+                                          k_norm_w=sa["kn"], rope_T=np.ascontiguousarray(mi["rope"][:, :, :n]), **mk),
+                      dict(head_dim=MOSS_DH, eps=EPS, norm_eps=EPS, x_norm="rms")),
+            "attn": (attention2_fm, dict(q_T=z(F, n), k_T=z(F, n), v=z(n, F), **mk),
+                     dict(heads=MOSS_HEADS, score_max=c)),
+            "back": (attn_back_fm, dict(x_T=z(MOSS_D, n, dt=np.float32), o_T=z(F, n), gate=sa["gate"], wo_t=sa["wo"]), {}),
+            "glu": (ffn_glu_fm, dict(x_T=z(MOSS_D, n, dt=np.float32), scale1p=ff["s1p"], shift=ff["shift"],
+                                     gate=ff["gate"], w_ug_t=ff["w1"], w_d_t=ff["w2"]),
+                    dict(act="situ", act_params=(4.0, 25.0), norm="rms", eps=EPS)),
+            # 원인 확인용: 첫 토큰 블록도 나머지 블록과 같은 방법(VectorE로 먼저 더하기)으로 제곱합을 구한다
+            "glu_fold": (ffn_glu_fm, dict(x_T=z(MOSS_D, n, dt=np.float32), scale1p=ff["s1p"], shift=ff["shift"],
+                                          gate=ff["gate"], w_ug_t=ff["w1"], w_d_t=ff["w2"]),
+                         dict(act="situ", act_params=(4.0, 25.0), norm="rms", eps=EPS, ln_first_fold=True)),
+        }
+    runs = {"masked": specs(L, True), "valid": specs(V, False)}
+    tag = "fast" if c is not None else "general"
+    if a.mode == "compile":
+        for run, st in runs.items():
+            for name, (k, args, kw) in st.items():
+                if os.path.exists(os.path.join(root, f"{tag}_{run}_{name}", "kernel.neff")):
+                    continue
+                t0 = time.time()
+                barrier_check(k, {**args, **kw}, artifacts_dir=os.path.join(root, f"{tag}_{run}_{name}"), checker=False)
+                print(json.dumps({"compiled": f"{tag}_{run}_{name}", "seconds": round(time.time() - t0, 1)}), flush=True)
+        return 0
+
+    def run_stage(run, name, inputs):
+        k, args, kw = runs[run][name]
+        return _nrt_run(os.path.join(root, f"{tag}_{run}_{name}", "kernel.neff"), {**args, **inputs})
+
+    def cmp(xm, xv, axis_tokens=1):
+        xm = np.asarray(xm)
+        xv = np.asarray(xv)
+        sl = xm[:, :V] if axis_tokens == 1 else xm[:V]
+        a_, b_ = np.ascontiguousarray(sl), np.ascontiguousarray(xv)
+        eq = a_.view(np.uint8) == b_.view(np.uint8)
+        ne = (a_.astype(np.float64) != b_.astype(np.float64))
+        toks = np.nonzero(ne.any(0 if axis_tokens == 1 else 1))[0]
+        return {"bytes_equal": bool(eq.all()), "n_diff": int(ne.sum()), "tokens": toks[:20].tolist(),
+                "n_tokens": int(toks.size)}
+    rows = {}
+    # chain
+    qm, km, vm = run_stage("masked", "front", {})
+    qv, kv, vv = run_stage("valid", "front", {})
+    rows["front_q"], rows["front_k"], rows["front_v"] = cmp(qm, qv), cmp(km, kv), cmp(vm, vv, 0)
+    om, = run_stage("masked", "attn", {"q_T": qm, "k_T": km, "v": vm})
+    ov, = run_stage("valid", "attn", {"q_T": qv, "k_T": kv, "v": vv})
+    rows["attn_chain"] = cmp(om, ov)
+    ol, = run_stage("valid", "attn", {"q_T": np.ascontiguousarray(qm[:, :V]), "k_T": np.ascontiguousarray(km[:, :V]),
+                                      "v": np.ascontiguousarray(vm[:V])})
+    rows["attn_local"] = cmp(om, ol)
+    xm, = run_stage("masked", "back", {"x_T": mi["x"], "o_T": om})
+    xv, = run_stage("valid", "back", {"x_T": np.ascontiguousarray(mi["x"][:, :V]), "o_T": ov})
+    rows["back_chain"] = cmp(xm, xv)
+    xl, = run_stage("valid", "back", {"x_T": np.ascontiguousarray(mi["x"][:, :V]), "o_T": np.ascontiguousarray(om[:, :V])})
+    rows["back_local"] = cmp(xm, xl)
+    ym, = run_stage("masked", "glu", {"x_T": xm})
+    yv, = run_stage("valid", "glu", {"x_T": xv})
+    rows["glu_chain"] = cmp(ym, yv)
+    yl, = run_stage("valid", "glu", {"x_T": np.ascontiguousarray(xm[:, :V])})
+    rows["glu_local"] = cmp(ym, yl)
+    if os.path.exists(os.path.join(root, f"{tag}_valid_glu_fold", "kernel.neff")):
+        fm, = run_stage("masked", "glu_fold", {"x_T": xm})
+        fl, = run_stage("valid", "glu_fold", {"x_T": np.ascontiguousarray(xm[:, :V])})
+        rows["glu_fold_local"] = cmp(fm, fl)
+    for k_, v_ in rows.items():
+        print(json.dumps({"path": tag, "stage": k_, **v_}), flush=True)
+    if a.out:
+        os.makedirs(os.path.dirname(os.path.abspath(os.path.expanduser(a.out))), exist_ok=True)
+        with open(os.path.expanduser(a.out), "a") as f:
+            f.write(json.dumps({"path": tag, "stages": rows}) + "\n")
+    return 0
 
 
 def cmd_mask_check(a):
@@ -1270,6 +1403,7 @@ def main():
     mk.add_argument("--paths", default="fast,general")
     mk.add_argument("--variants", default="gen,stages,pad_garbage,front_only,attn_only")
     mk.add_argument("--strict", action="store_true", help="chip: 유효 토큰만 넣은 실행과 비트 동일을 요구")
+    mk.add_argument("--stages", action="store_true", help="단계별로 어디서 갈리는지(compile/neff 모드)")
     mk.add_argument("--seed", type=int, default=0)
     mk.add_argument("--out", default=None)
     gc = sub.add_parser("glu-chip")
@@ -1305,7 +1439,7 @@ def main():
     if a.cmd == "glu-chip":
         return cmd_glu_chip(a)
     if a.cmd == "mask-check":
-        return cmd_mask_check(a)
+        return cmd_mask_stages(a) if a.stages else cmd_mask_check(a)
     return cmd_time(a)
 
 

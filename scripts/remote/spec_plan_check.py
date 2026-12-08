@@ -107,8 +107,9 @@ def cmd_rules(a):
         ck(f"anima_{res}:barriers_all", s_all.segments[0].plan.barriers == (0, 1, 2, 3))
     # ---- 사다리: 이미 아는 구성은 표의 칸으로 바로(폴백 기록), 모르는 구성은 default
     from nkidnn.spec import measured
-    from nkidnn.spec.planner import RUNGS, next_rung, shape_key
-    for res, B, L, want in (("bf16", 2, 4096, measured.KNOWN_B2_RUNG), ("bf16", 1, 4160, "relaxed"),
+    from nkidnn.models.specs.anima import KNOWN_B2_RUNG
+    from nkidnn.spec.planner import RUNGS, kernel_key, next_rung, shape_key
+    for res, B, L, want in (("bf16", 2, 4096, KNOWN_B2_RUNG), ("bf16", 1, 4160, "relaxed"),
                             ("bf16", 1, 3952, "default"), ("fp32", 2, 4096, "default"), ("fp32", 1, 4160, "default"),
                             ("bf16", 1, 9216, "default"), ("bf16", 1, 4096, "default")):
         s = plan_block(anima_block(res), PlanInput(tokens=L, batch=B, n_ctx=512), 27.7, 16.6)
@@ -134,9 +135,18 @@ def cmd_rules(a):
     ck("ladder:relaxed_without_registration_is_split", s.rung == "split" and len(s.segments) == 2, str(s.notes))
     # rung_of(실행기가 내려간 칸)가 표보다 먼저다
     s = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 27.7, 16.6,
-                   rung_of=lambda sp, ip: ("split", "test") if shape_key(sp, ip) else None)
+                   rung_of=lambda sp, ip, sc, cc: ("split", "test") if shape_key(sp, ip) else None)
     ck("ladder:rung_of_first", s.rung == "split" and s.fallbacks[0][2] == "test")
-    ck("ladder:table_key_is_spec_and_shape", by["default"].key == (spec.key(), 4096, 2, 2, 512))
+    ck("ladder:kernel_key_has_constants", by["default"].key == (spec.key(), 4096, 2, 2, 512, 0, 27.7, 16.6)
+       and by["default"].key == kernel_key(spec, inp, 27.7, 16.6), str(by["default"].key))
+    # 실행 중에 내려간 칸은 커널 키 단위: 상수가 다른 블록은 따라 내려가지 않는다(리뷰 권고 2)
+    down = {kernel_key(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 27.7, 16.6): ("relaxed", "test")}
+    r_of = lambda sp, ip, sc, cc: down.get(kernel_key(sp, ip, sc, cc))      # noqa: E731
+    s_a = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 27.7, 16.6, rung_of=r_of)
+    s_b = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), 33.27, 16.6, rung_of=r_of)
+    s_c = plan_block(spec, PlanInput(tokens=4096, batch=1, n_ctx=512), None, 16.6, rung_of=r_of)
+    ck("ladder:descent_per_kernel_key", s_a.rung == "relaxed" and s_b.rung == "default" and s_c.rung == "default",
+       f"{s_a.rung} {s_b.rung} {s_c.rung}")
     # ---- 긴 context: 크로스 세 커널(폴백 아님), KernelDiT의 규칙과 같다
     inp = PlanInput(tokens=4096, batch=4, n_ctx=640)
     s = plan_block(anima_block("fp32"), inp, 27.7, 16.6)

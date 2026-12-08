@@ -29,6 +29,15 @@ from nkidnn.kernels.ffn_fp8 import (FP8_MAX, ffn_fp8_unpack_sums, ffn_half_fp8_f
                                     vec_columns)
 from nkidnn.kernels.gemm import gemm_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
+from nkidnn.kernels.block_gen import checked_kernel
+
+# 커널 호출의 인자 이름을 서명과 대조한다(TorchNeuron eager는 커널에 없는 키워드 인자를 조용히 버린다). 호출과 출력은
+# 그대로이고, 같은 (커널, 인자 꼴)은 한 번만 본다.
+(attention_fm, attn_back_fm, attn_front_fm, cross_half_chain_fm, dit_block_fm, dit_block_fused_fm,
+ dit_block_fused_fp8_fm, embed_fp32_fm, self_half_fm, cross_half_fm, ffn_half_fm, ffn_half_fp8_fm, gemm_fm) = (
+    checked_kernel(k) for k in (attention_fm, attn_back_fm, attn_front_fm, cross_half_chain_fm, dit_block_fm,
+                                dit_block_fused_fm, dit_block_fused_fp8_fm, embed_fp32_fm, self_half_fm,
+                                cross_half_fm, ffn_half_fm, ffn_half_fp8_fm, gemm_fm))
 
 P = 128
 

@@ -19,6 +19,7 @@ from torch import nn
 
 from nkidnn.kernels.attn_proj import attn_front_fm, attn_qk_row_order, attn_v_group
 from nkidnn.kernels.block import embed_fp32_fm
+from nkidnn.kernels.block_gen import kcall
 from nkidnn.kernels.cross_half import cross_round_score_max
 from nkidnn.kernels.gemm import gemm_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
@@ -330,7 +331,7 @@ class AnimaWiring(nn.Module):
     def embed(self, patches_T):
         """패치 [특징, B*L] (CPU) -> 잔차 x_T [D, B*L] (장치, 잔차 dtype)."""
         embed = embed_fp32_fm if self.residual == "fp32" else gemm_fm
-        x_T = embed(patches_T.to(self.device, self.ref.dtype).contiguous(), self.edge_embed_w)
+        x_T = kcall(embed, patches_T.to(self.device, self.ref.dtype).contiguous(), self.edge_embed_w)
         return x_T[0] if isinstance(x_T, (tuple, list)) else x_T
 
     def residual_dtype(self):
@@ -406,8 +407,8 @@ class AnimaWiring(nn.Module):
     def final(self, x_T, mods):
         """마지막 층(LayerNorm·변조·선형층) -> CPU 텐서 [패딩한 특징, B*L] bf16."""
         f_s1p, f_shift = mods[3], mods[4]
-        y_T = attn_front_fm(x_T, f_s1p, f_shift, wv_t=self.edge_final_w, layout="global", v_layout="feature",
-                            eps=self.ref.final_layer.eps)
+        y_T = kcall(attn_front_fm, x_T, f_s1p, f_shift, wv_t=self.edge_final_w, layout="global", v_layout="feature",
+                    eps=self.ref.final_layer.eps)
         if isinstance(y_T, (tuple, list)):
             y_T = y_T[0]
         return y_T.cpu()                      # bf16 그대로 내려받는다(장치에서 float로 바꾸면 전송량이 두 배)

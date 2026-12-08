@@ -47,7 +47,7 @@ import torch
 from torch import nn
 
 from nkidnn.kernels.block_gen import (SBUF_FAILURE_CODES, KernelCompileError, block_gen_fm, check_key_mask,
-                                      compile_code, ensure_barrier_checked, kernel_sources_hash, run_stages,
+                                      compile_code, ensure_barrier_checked, kcall, kernel_sources_hash, run_stages,
                                       spec_needs_mask)
 from nkidnn.spec.blockspec import AttnHalf
 from nkidnn.spec.planner import PlanInput, next_rung, plan_block
@@ -117,6 +117,24 @@ class _Schedules(dict):
         return super().get(self._k(key), default)
 
 
+def _exact_scores(r, mask):
+    """q_T·k_T(샘플 배치 [B*F, L], head마다 dh행)로 정확한 점수 통계(fp32, CPU): 최대 점수(유효 key·query)와 lse 최소."""
+    q, k = r["q"].float().cpu(), r["k"].float().cpu()
+    dh = r["head_dim"]
+    G = q.shape[0] // dh
+    scale = r["scale"]
+    smax, lmin = -float("inf"), float("inf")
+    for g in range(G):
+        b = g // r["heads"]
+        qg, kg = q[g * dh:(g + 1) * dh], k[g * dh:(g + 1) * dh]          # [dh, Tq], [dh, Tk]
+        s = scale * (qg.t() @ kg)                                         # [Tq, Tk]
+        if mask is not None:
+            s = s[mask[b] > 0][:, mask[b] > 0]
+        smax = max(smax, float(s.max()))
+        lmin = min(lmin, float(torch.logsumexp(s.double(), 1).min()))
+    return {"max_score": smax, "lse_min_exact": lmin}
+
+
 class RungTable:
     """실행 중에 내려간 칸의 디스크 기록. 키: (칸 표 키, 커널 소스 해시). 값: {"rung", "reason", ...}."""
 
@@ -159,7 +177,7 @@ class SpecRunner(nn.Module):
     kernel_edges = True          # MultiCoreDiT: forward_cpu 경로를 쓴다
 
     def __init__(self, wiring, barriers="split", check_finite=True, barrier_check=None, rung_table=None,
-                 force_compiler=None):
+                 force_compiler=None, diagnostics=None):
         super().__init__()
         self.wiring = wiring
         self.barriers = barriers
@@ -179,6 +197,11 @@ class SpecRunner(nn.Module):
         self.force_compiler = {int(k): tuple(v) for k, v in (force_compiler or {}).items()}   # 블록 -> 절반들(시험)
         self._compiled = {}                 # 컴파일러 경로 함수 -> torch.compile 결과
         self._compiled_ran = set()          # 한 번 돌린 것(첫 호출은 잠금 안에서: 백엔드 등록이 겹치지 않게)
+        self._ran = set()                   # 한 번 돈 구간(첫 호출은 동기화해 컴파일 실패를 사다리가 잡게)
+        if diagnostics not in (None, False, "kernel", "full"):
+            raise ValueError("diagnostics must be None, 'kernel' or 'full'")
+        self.diagnostics = diagnostics or None
+        self.diag_records = []              # 진단 모드: 블록 안 어텐션의 분모·점수 통계(diag_summary)
         self.block_fn = block_gen_fm        # 검증용으로 바꿔 끼울 수 있다(장벽 변이 등은 패치한 소스 사본으로 한다)
 
     # ---- 프롬프트·타임스텝(배선에 맡긴다)
@@ -195,10 +218,11 @@ class SpecRunner(nn.Module):
 
     # ---- 일정
 
-    def _rung_of(self, spec, inp):
-        """계획기가 칸을 찾을 때: 이 프로세스에서 내려간 것, 디스크 칸 표, (없으면 계획기가 measured 표)."""
-        from nkidnn.spec.planner import shape_key
-        k = shape_key(spec, inp)
+    def _rung_of(self, spec, inp, self_c=None, cross_c=None):
+        """계획기가 칸을 찾을 때: 이 프로세스에서 내려간 것, 디스크 칸 표(둘 다 kernel_key 단위: 명세, 형상, 마스크 꼬리,
+        셀프·크로스 상수와 경로), (없으면 계획기가 measured 표)."""
+        from nkidnn.spec.planner import kernel_key
+        k = kernel_key(spec, inp, self_c, cross_c)
         if k in self._rungs:
             return self._rungs[k]
         return self.rung_table.get(k) if self.rung_table else None
@@ -344,13 +368,66 @@ class SpecRunner(nn.Module):
                 x_T = self._compiler_half(i, seg, x_T, mods, context_kv, grid)
                 continue
             kw = self._segment_kw(i, seg, mods, context_kv, grid, key_mask)
+            if self.diagnostics:
+                # 진단 모드: 단계 커널을 따로 부르고 어텐션은 check=True로(속도 보장 없음. 꺼져 있으면 이 길을 안 탄다)
+                recs = []
+                x_T = run_stages(x_T, seg.spec, seg.plan, diag=recs, **kw)
+                self._diag_collect(i, seg, recs, key_mask)
+                continue
             if seg.kind == "stages":
                 x_T = run_stages(x_T, seg.spec, seg.plan, **kw)
+                self._first_sync(sched_key, i, si, seg)
                 continue
             if self.barrier_check and w.lnc > 1:
                 self._check_segment(sched_key, i, si, seg, x_T, kw)
-            x_T = self.block_fn(x_T, seg.spec, seg.plan, **kw)
+            x_T = kcall(self.block_fn, x_T, seg.spec, seg.plan, **kw)
+            self._first_sync(sched_key, i, si, seg)
         return x_T
+
+    def _first_sync(self, sched_key, i, si, seg):
+        """구간을 처음 부르면 장치를 기다린다. TorchNeuron은 컴파일 실패를 나중의 동기화에서 낼 수 있어, 첫 호출을
+        _block의 try 안에서 끝내야 사다리가 SBUF 할당 실패를 잡는다(장벽 검사를 껐을 때: 리뷰 재현)."""
+        ck = (sched_key, i, si, seg.plan)
+        if ck in self._ran:
+            return
+        neuron = getattr(torch, "neuron", None)
+        if neuron is not None and getattr(self.wiring.device, "type", None) == "neuron":
+            neuron.synchronize()
+        self._ran.add(ck)
+
+    def _diag_collect(self, i, seg, recs, key_mask):
+        """진단 모드 기록: 어텐션 단계마다 log 분모(최소, 최대, 유효 query만), 빠른 경로면 C'와 lse 최소(= log 분모 최소 +
+        C'), diagnostics="full"이면 q·k로 CPU에서 계산한 정확한 최대 점수와 lse 최소(유효 key·query만)."""
+        import math
+        mask = None if key_mask is None else key_mask.float().cpu()
+        for r in recs:
+            half = seg.halves[r["half"]]
+            den = r["den"].float().cpu()                                     # [G, Tq]
+            G, Tq = den.shape
+            B = G // r["heads"]
+            valid_q = torch.ones(B, Tq, dtype=torch.bool) if mask is None or r["kind"] != "self" else mask > 0
+            vq = valid_q.repeat_interleave(r["heads"], 0)                   # [G, Tq]
+            ld = torch.log(den[vq].double())
+            c = r["score_max"]
+            cp = None if c is None else math.ceil(float(c) / math.log(2.0)) * math.log(2.0)
+            row = {"block": i, "half": half, "kind": r["kind"], "path": "general" if c is None else "fast",
+                   "C": c, "C_prime": cp, "log_den_min": float(ld.min()), "log_den_max": float(ld.max()),
+                   "lse_min": None if cp is None else float(ld.min()) + cp}
+            if self.diagnostics == "full":
+                row.update(_exact_scores(r, mask if r["kind"] == "self" else None))
+            self.diag_records.append(row)
+
+    def diag_summary(self):
+        """진단 기록을 블록·절반별 표로(블록마다 가장 나쁜 값)."""
+        out = {}
+        for r in self.diag_records:
+            k = (r["block"], r["half"])
+            o = out.setdefault(k, dict(r))
+            for f, pick in (("log_den_min", min), ("lse_min", min), ("max_score", max), ("lse_min_exact", min)):
+                if r.get(f) is not None and o.get(f) is not None:
+                    o[f] = pick(o[f], r[f])
+            o["log_den_max"] = max(o["log_den_max"], r["log_den_max"])
+        return [out[k] for k in sorted(out)]
 
     def _block(self, i, x_T, sched, mods, context_kv, grid, sched_key=None, key_mask=None):
         """블록 i. 컴파일이 SBUF 할당 실패로 멈추면 다음 칸으로 내려가 블록을 처음부터 다시 한다(입력 x_T는 그대로)."""

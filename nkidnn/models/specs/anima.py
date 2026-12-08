@@ -47,3 +47,30 @@ def block_spec_from_config(cfg, residual="bf16", fused_cross=True):
         FfnHalf(norm="layer", norm_eps=eps, hidden=cfg.mlp_hidden, kind="plain", act="gelu",
                 act_params=(), bias=False),
     ))
+
+
+# ---------------------------------------------------------------- 이미 아는 구성의 계획 칸(계획기 표에 등록)
+#
+# 명세 층(nkidnn/spec/measured.py)이 이 모듈을 import하지 않도록, 여기서 measured.register_known_rung으로 올린다.
+# 키는 planner.shape_key: (명세 키, 샘플당 토큰, 배치, lnc, context 길이).
+
+# 배치 2 bf16 Anima a2 블록의 칸: relaxed(n_hn 1, 커널 하나)와 split(호출 둘)의 블록 시간을 --perf 한 번에 번갈아 재서
+# 빠른 쪽(scripts/remote/spec_block_check.py compile + rung-time).
+KNOWN_B2_RUNG = "split"
+KNOWN_B2_WHY = (
+    "2026-12-08 L, Trn2 논리 코어 2, nrtpy device, --perf, 8라운드 x 20회 번갈아: relaxed 8.802 ms(커널 하나), "
+    "split 8.725 ms(셀프 절반 3.900 + 크로스·FFN 4.825). split이 0.87% 빠르다. split의 값은 두 NEFF 시간의 합이라 "
+    "호출 전환 비용(호출당 약 0.03 ms, 블록의 0.3%)이 빠져 있다. 그것을 더해도 split이 빠르다")
+_FAIL = ("default fails: NCC_EGCA111 (2026-12-07 L-T2 nki.execute; 2026-12-08 K2 원인 규명: cross_half_fm이 "
+         "SBUF 97~99%를 계획해 이웃 절반 버퍼와 겹친다)")
+
+
+def _register_known_rungs():
+    from nkidnn.spec import measured
+    a16 = anima_block("bf16").key()
+    measured.register_known_rung((a16, 4096, 2, 2, 512), KNOWN_B2_RUNG, _FAIL + "; " + KNOWN_B2_WHY)
+    measured.register_known_rung((a16, 4160, 1, 2, 512), "relaxed",
+                                 _FAIL + "; relaxed(n_hn 1) compiles (K2). split 대비 시간은 재지 않았다")
+
+
+_register_known_rungs()

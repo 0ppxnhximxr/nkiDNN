@@ -24,7 +24,8 @@
               블록에 등록된 커널이 없으면 split과 같다(그 칸을 건너뛴다)
      split    블록을 생성기 호출 둘로(첫 절반, 나머지)
      stages   단계 커널을 하나씩 따로 부른다(block_gen.run_stages)
-   칸은 rung 인자로 고르고, 없으면 rung_of(명세, PlanInput) 또는 이미 아는 구성의 표(measured.known_rungs: 명세 키와
+   칸은 rung 인자로 고르고, 없으면 rung_of(명세, PlanInput, 셀프 상수, 크로스 상수: 실행기가 내려간 칸, kernel_key
+   단위) 또는 이미 아는 구성의 표(measured.known_rungs: 모델 명세 모듈이 등록한다. 명세 키와
    형상으로 찾는다)를 본다. 표에 없으면 default. 컴파일이 SBUF 할당 실패로 멈추면 실행기가 next_rung으로 내려가고
    기록한다(nkidnn/models/spec_runner.py). default가 아닌 칸은 폴백으로 기록한다(종류 = 칸 이름, 이유).
 5. 장벽: 기본은 분할이 바뀌거나 모르는 경계에만("split", block_gen.split_changes, 이 형상의 T와 LNC로 정한다:
@@ -62,8 +63,19 @@ def next_rung(rung):
 
 
 def shape_key(spec, inp):
-    """칸 표를 찾는 키: (명세 키, 샘플당 토큰, 배치, lnc, context 길이)."""
+    """이미 아는 구성 표(measured.known_rungs)의 키: (명세 키, 샘플당 토큰, 배치, lnc, context 길이). 셀프 상수와 무관하게
+    그 형상 전체에 적용한다(표에 올리는 구성은 상수와 무관하게 실패를 확인한 것)."""
     return (spec.key(), int(inp.tokens), int(inp.batch), int(inp.lnc), int(inp.n_ctx))
+
+
+def _canon_c(c):
+    return None if c is None else round(float(c), 9)
+
+
+def kernel_key(spec, inp, self_c=None, cross_c=None):
+    """실행 중에 내려간 칸의 키: 커널 캐시 키와 같은 단위(명세, 형상, 마스크 꼬리, 셀프·크로스 상수와 경로).
+    블록 하나가 SBUF 실패로 내려가도 상수나 경로가 다른 블록은 따라 내려가지 않는다(리뷰 권고)."""
+    return shape_key(spec, inp) + (int(inp.mask_tail), _canon_c(self_c), _canon_c(cross_c))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,7 +105,7 @@ class BlockSchedule:
     fallbacks: tuple             # ((종류, 절반 번호들, 이유), ...). 종류: "compiler" | 칸 이름("relaxed", "split", "stages")
     notes: tuple                 # 폴백이 아닌 기록(크로스 세 커널 등)
     rung: str = "default"        # 고른 칸(RUNGS)
-    key: tuple = ()              # shape_key(실제로 쓴 명세, 형상): 칸 표의 키
+    key: tuple = ()              # kernel_key(실제로 쓴 명세, 형상, 상수): 실행 중 칸 표의 키
 
     @property
     def single_kernel(self):
@@ -191,7 +203,8 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
                table=_measured, rung=None, rung_of=None, compiler_halves=()):
     """블록 하나의 일정. self_score_max / cross_score_max: 이 블록의 셀프 / 비융합 크로스 어텐션 상수(None이면 일반
     경로). 같은 블록 안에 셀프 절반이 여럿이면 같은 상수를 쓴다. rung: 사다리 칸(None이면 rung_of(명세, inp) ->
-    (칸, 이유) 또는 None, 그다음 table.known_rungs()의 표, 없으면 default). compiler_halves: 일부러 컴파일러 경로로
+    (칸, 이유) 또는 None(rung_of(명세, inp, 셀프 상수, 크로스 상수)), 그다음 table.known_rungs()의 표(shape_key),
+    없으면 default). compiler_halves: 일부러 컴파일러 경로로
     보낼 절반 번호들(시험용, 폴백으로 기록한다)."""
     if rung is not None and rung not in RUNGS:
         raise ValueError(f"rung must be one of {RUNGS}, got {rung!r}")
@@ -263,16 +276,16 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
     if cur:
         groups.append(tuple(cur))
     eff = dataclasses.replace(spec, halves=tuple(halves))
-    key = shape_key(eff, inp)
+    key = kernel_key(eff, inp, s_max, c_max)
     for i, why in sorted(compiler.items()):
         fallbacks.append(("compiler", (i,), why))
 
     # 사다리 칸
     why = None
     if rung is None:
-        found = rung_of(eff, inp) if rung_of is not None else None
+        found = rung_of(eff, inp, s_max, c_max) if rung_of is not None else None
         if found is None:
-            found = table.known_rungs().get(key)
+            found = table.known_rungs().get(shape_key(eff, inp))
         rung, why = found if found is not None else ("default", None)
     else:
         why = "requested"

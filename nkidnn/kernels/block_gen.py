@@ -466,6 +466,27 @@ def kcall(kernel, *args, **kwargs):
     return kernel(*args, **kwargs)
 
 
+def checked_kernel(kernel):
+    """kernel을 부르기 전에 check_kernel_args를 하는 함수(모듈의 커널 이름을 이것으로 바꿔 두면 그 모듈의 모든 호출이
+    검사를 받는다: KernelDiT). torch.compile이 추적하는 동안에는 검사하지 않는다(그래프에 파이썬 검사가 들어가지
+    않게). 출력은 그대로다."""
+    try:
+        import torch
+        is_compiling = torch.compiler.is_compiling
+    except Exception:  # noqa: BLE001 (torch 없는 환경)
+        def is_compiling():
+            return False
+
+    def call(*args, **kwargs):
+        if not is_compiling():
+            check_kernel_args(kernel, args, kwargs)
+        return kernel(*args, **kwargs)
+    call.kernel = kernel
+    call.__name__ = getattr(kernel, "__name__", "kernel")
+    call.__doc__ = getattr(kernel, "__doc__", None)
+    return call
+
+
 # ---------------------------------------------------------------- 생성기
 
 @nki.jit
@@ -517,11 +538,13 @@ def block_gen_fm(x_T, spec, plan, rope_T=None, key_mask=None,
     return x
 
 
-def _stage(st, h, s, rope_T, cur, call, mask=None):
+def _stage(st, h, s, rope_T, cur, call, mask=None, diag=None):
     """단계 하나를 부른다(생성기 안에서는 인라인, run_stages에서는 커널 호출 하나). cur: 단계 사이 값 x, q, k, v, o
     (고쳐 쓴다). call: None이면 커널을 바로 부르고, 아니면 call(커널, *인자, **키워드)(시뮬레이터 등).
     mask: mask_args의 결과({"key_mask", "mask_tail"} 또는 빈 dict). key_mask가 켜진 셀프 어텐션 절반의 앞단과
-    attention2_fm에 같은 값을 넘긴다(두 커널의 계약과 단위가 같다). -> 출력 텐서들."""
+    attention2_fm에 같은 값을 넘긴다(두 커널의 계약과 단위가 같다).
+    diag: 진단 모드(run_stages에서만)의 기록 목록. 주면 attention2_fm을 check=True로 불러 분모와 q·k를 담는다.
+    -> 출력 텐서들."""
     def k_(kern, *a, **kw):
         check_kernel_args(kern, a, kw)
         return kern(*a, **kw) if call is None else call(kern, *a, **kw)
@@ -549,7 +572,14 @@ def _stage(st, h, s, rope_T, cur, call, mask=None):
         if h.softmax_scale is not None:
             kw["softmax_scale"] = h.softmax_scale
         B = s["s1p"].shape[0]
-        o = k_(attention2_fm, cur["q"], cur["k"], cur["v"], B * h.heads, **kw)
+        if diag is not None:
+            kw["check"] = True
+            o, den = k_(attention2_fm, cur["q"], cur["k"], cur["v"], B * h.heads, **kw)
+            diag.append({"half": st.half, "kind": h.kind, "heads": h.heads, "head_dim": h.head_dim,
+                         "score_max": kw.get("score_max"), "den": den, "q": cur["q"], "k": cur["k"],
+                         "scale": h.softmax_scale if h.softmax_scale is not None else h.head_dim ** -0.5})
+        else:
+            o = k_(attention2_fm, cur["q"], cur["k"], cur["v"], B * h.heads, **kw)
         cur["o"] = o
         return (o,)
     if st.kernel == "attn_back_fm":
@@ -574,7 +604,7 @@ def _stage(st, h, s, rope_T, cur, call, mask=None):
     return (x,)
 
 
-def run_stages(x_T, spec, plan, rope_T=None, call=None, key_mask=None, **slots_kw):
+def run_stages(x_T, spec, plan, rope_T=None, call=None, key_mask=None, diag=None, **slots_kw):
     """계획 사다리의 마지막 칸: 블록의 단계 커널을 하나씩 따로 부른다(커널마다 NEFF 하나, 장벽 없음: 호출 사이에서
     실행이 끝난다). 인자는 block_gen_fm과 같다(h<i>_<자리>). 호스트에서 부르는 보통 파이썬 함수다(torch 텐서면
     TorchNeuron 경로, call=lambda k, *a, **kw: nki.simulate(k)(*a, **kw)면 시뮬레이터)."""
@@ -606,7 +636,7 @@ def run_stages(x_T, spec, plan, rope_T=None, call=None, key_mask=None, **slots_k
         mask["key_mask"] = key_mask
     cur = {"x": x_T, "q": None, "k": None, "v": None, "o": None}
     for st in plan.stages:
-        _stage(st, spec.halves[st.half], slots[st.half], rope_T, cur, call, mask)
+        _stage(st, spec.halves[st.half], slots[st.half], rope_T, cur, call, mask, diag)
     x = cur["x"]
     if not str(x.dtype).endswith(want):
         raise RuntimeError(f"block output dtype {x.dtype} does not match spec.residual={spec.residual!r}")
@@ -716,8 +746,22 @@ def kernel_sources_hash():
     return _SOURCES_HASH[0]
 
 
+def _defining_file_hash(kernel):
+    """커널 함수를 정의한 파일의 sha256(nkidnn/kernels 밖에서 정의한 같은 이름의 함수가 기록에 적중하지 않게)."""
+    import hashlib
+    import inspect
+    f = getattr(kernel, "func", kernel)
+    try:
+        path = inspect.getsourcefile(f)
+        with open(path, "rb") as fh:
+            return path, hashlib.sha256(fh.read()).hexdigest()
+    except (TypeError, OSError):
+        return None, None
+
+
 def barrier_check_key(kernel, kwargs, lnc):
-    """검사 기록의 키: 커널 이름, 명세·계획(repr), 텐서 모양·dtype, LNC, 커널 소스 해시, nki 버전."""
+    """검사 기록의 키: 커널의 모듈·이름과 정의한 파일의 해시, 명세·계획(repr), 텐서 모양·dtype, LNC, 커널 소스 해시,
+    nki 버전."""
     import hashlib
     sig = []
     for k in sorted(kwargs):
@@ -726,8 +770,10 @@ def barrier_check_key(kernel, kwargs, lnc):
             sig.append((k, tuple(int(n) for n in v.shape), _dtype_name(v)))
         else:
             sig.append((k, repr(v)))
-    name = getattr(kernel, "__name__", None) or getattr(getattr(kernel, "func", None), "__name__", repr(kernel))
-    text = repr((name, tuple(sig), int(lnc), kernel_sources_hash(), getattr(nki, "__version__", "?")))
+    f = getattr(kernel, "func", kernel)
+    name = (getattr(f, "__module__", None), getattr(f, "__qualname__", None) or getattr(kernel, "__name__", None))
+    path, fhash = _defining_file_hash(kernel)
+    text = repr((name, fhash, tuple(sig), int(lnc), kernel_sources_hash(), getattr(nki, "__version__", "?")))
     return hashlib.sha256(text.encode()).hexdigest()
 
 
