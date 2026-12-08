@@ -4,8 +4,8 @@
           inp=bal|big|tiny`
 - res: 잔차(x_T) dtype. res=fp32면 출력도 fp32이고 갱신항이 판정에 들어간다(judge.py).
 - out: 출력 dtype. res=bf16, out=fp32는 검증용 변형(out_dtype=float32)이고 갱신항(참고값)을 함께 기록한다.
-- norm: 정규화. rms는 MOSS용으로 커널에 아직 없다(K1-T3). 커널에 norm="rms"를 넘기고, 기준·모사는 LayerNorm 대신
-  RMSNorm(가중치는 호스트가 1+scale에 접는다)으로 계산한다. 모사의 RMSNorm 반올림 자리는 커널이 생긴 뒤 torch와 대조한다.
+- norm: 정규화. rms는 MOSS용(커널 인자 x_norm="rms", K1-T3). 기준·모사는 LayerNorm 대신 RMSNorm(가중치는 호스트가
+  1+scale에 접는다)으로 계산한다. 모사의 RMSNorm 반올림 자리는 칩 게이트의 torch 분모 대조가 확인한다.
 - inp: 입력 분포(_common.residual). 기본은 res=fp32면 big, 아니면 bal.
 입력: 잔차(_common.residual), 변조 scale·shift·gate, W1 [H, D], W2 [D, H], bias b1 [H], b2 [D](bias=1). bf16 값.
 기준(fp64): 위 식 그대로.
@@ -115,7 +115,7 @@ def kernel_call(p, x):
     kw = kw_opts(p, BOOL_OPTS)
     kw["act"] = p.act
     if p.norm != "layer":
-        kw["norm"] = p.norm                     # 아직 커널에 없는 인자(K1-T3). 묶음에서는 todo로 둔다
+        kw["x_norm"] = p.norm                   # RMSNorm(K1-T3, nkidnn/kernels/norm.py)
     if p.out == "fp32" and p.res == "bf16":
         kw["out_dtype"] = nl.float32
     return Call(ffn_half_fm, args, kw)

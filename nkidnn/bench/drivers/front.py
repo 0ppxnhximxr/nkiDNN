@@ -1,7 +1,7 @@
 """front 드라이버: `attn_front_fm`(nkidnn/kernels/attn_proj.py). h = LN(x)(1+scale) + shift에서 q, k, v.
 
 기술자: `front:D=,F=,dh=128,L=,B=,proj=qkv|q|v,norm=layer|rms,res=bf16|fp32,inp=bal|big|tiny`
-- norm=rms: MOSS용. 커널에 아직 없다(K1-T3). 커널에 norm="rms"를 넘기고 기준·모사는 RMSNorm으로 계산한다.
+- norm=rms: MOSS용(커널 인자 x_norm="rms", K1-T3). 기준·모사는 RMSNorm으로 계산한다(가중치는 1+scale에 접는다).
 - res=fp32: 잔차 입력이 fp32(출력 q, k, v는 bf16 그대로).
 - inp: 잔차 분포(_common.residual). 기본은 res=fp32면 big, 아니면 bal. tiny면 Wq, Wk도 2^-10배(q, k의 제곱 평균이
   norm_eps 근처).
@@ -166,7 +166,7 @@ def kernel_call(p, x):
     else:
         kw.update(wv_t=attn_tile_weight(bf(x["wv"])), layout="global", v_layout="feature")
     if p.norm != "layer":
-        kw["norm"] = p.norm                     # 아직 커널에 없는 인자(K1-T3). 묶음에서는 todo로 둔다
+        kw["x_norm"] = p.norm                   # RMSNorm(K1-T3, nkidnn/kernels/norm.py)
     kw.update(kw_opts(p, BOOL_OPTS))
     return Call(attn_front_fm, args, kw)
 

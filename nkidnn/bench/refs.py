@@ -150,7 +150,7 @@ def sdpa(q, k, v, scale, qchunk=256):
 
 def modulate_emul(x, scale, shift, res, eps=1e-6, norm="layer"):
     """normalize(): N -> *(1+scale) -> +shift -> 계산 dtype(bf16). x는 잔차 값(res dtype의 값), scale/shift bf16 값.
-    norm='rms'는 같은 자리에서 반올림한다(MOSS 기준 구현과의 대조는 RMS 커널이 생긴 뒤에 한다)."""
+    norm='rms'는 같은 자리에서 반올림한다(2026-12-08 인스턴스 CPU torch와 대조: ffn·front D 3072, e_모사/e_torch 1.0000)."""
     nf = norm_fn(norm)
     if res == "bf16":
         return r16(r16(r16(nf(x, eps)) * r16(1.0 + scale)[:, None, :]) + shift[:, None, :])

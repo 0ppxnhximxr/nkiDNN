@@ -3,8 +3,8 @@
 # 아직 커널에 없는 기능은 `todo <태스크>`로 둔다(PASS가 아니면 TODO, PASS면 TODO_PASS로 게이트 실패 = todo를 지울 때).
 # 드라이버가 아직 없는 것(gate형 FFN `ffn_glu_fm`, K3-T2)은 줄이 없다. 그 드라이버를 만들 때 이 묶음에 더한다.
 # golden이 없으므로 fp32 잔차의 bf16 반올림은 수치 판정으로 본다(끝의 틀린 변형).
-#   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/remote/corerun.sh 0 bash ~/nkidnn/remote/run.sh \
-#       ~/nkidnn/bench/remote/bench.py gate moss --mode chip --part k/6
+# 큰 어텐션(head 24, 8192^2 이상)은 잠금 안의 컴파일과 기준 계산이 10분을 넘으므로 걸음을 나눠 부른다(--mode neff):
+#   NKIDNN_SRC=~/nkidnn/bench/src bash ~/nkidnn/bench/remote/bench_staged.sh moss 0
 
 # ---- 패치 임베딩(128 -> 3072, bias, fp32 출력), 텍스트 임베딩(4096 -> 3072, bias)
 gemm:D=128,O=3072,T=4096,bias=1,out=fp32
@@ -17,11 +17,12 @@ back:D=3072,L=8192,B=1,res=fp32,out=fp32
 back:D=3072,L=12377,B=1,res=fp32,out=fp32
 back:D=3072,L=20480,B=1,res=fp32,out=fp32
 
-# ---- 셀프 어텐션(head 24, 마스크 없음). 일반 경로의 긴 길이는 SBUF 계획 assert가 난다(K2-T6이 고친다)
+# ---- 셀프 어텐션(head 24, 마스크 없음). 긴 길이(20480)는 빠른 경로도 일반 경로도 SBUF 계획 assert가 난다(K2-T6이
+#      고친다. 빠른 경로는 2026-12-08 칩·시뮬레이터에서 attention2 ~237056 B > 212984로 확인)
 attn:G=24,Tq=4224,kernel=a2
 attn:G=24,Tq=8192,kernel=a2
 attn:G=24,Tq=12377,kernel=a2
-attn:G=24,Tq=20480,kernel=a2
+attn:G=24,Tq=20480,kernel=a2  todo K2-T6
 attn:G=24,Tq=4224,path=general,kernel=a2
 attn:G=24,Tq=8192,path=general,kernel=a2
 attn:G=24,Tq=20480,path=general,kernel=a2  todo K2-T6
@@ -30,19 +31,19 @@ attn:G=24,Tq=4224,mtail=128,kv=4158,kernel=a2  todo K2-T2
 attn:G=24,Tq=4224,mtail=128,kv=4158,path=general,kernel=a2  todo K2-T2
 attn:G=24,Tq=8192,mtail=4096,kv=6145,kernel=a2  todo K2-T2
 
-# ---- 앞단(q, k, v). D 3072는 attn_front_fm의 기본 계획이 SBUF를 넘는다(K1-T2의 자동 계획). RMSNorm은 K1-T3
-front:D=3072,L=4224,B=1,res=fp32  todo K1-T2
-front:D=3072,L=4224,B=1,norm=rms,res=fp32  todo K1-T3
+# ---- 앞단(q, k, v). D 3072의 SBUF 계획(K1-T2)과 RMSNorm(x_norm="rms", K1-T3)은 main에 들어왔다(todo를 뗐다)
+front:D=3072,L=4224,B=1,res=fp32
+front:D=3072,L=4224,B=1,norm=rms,res=fp32
 # 마지막 층(RMSNorm, 이미지 토큰만, 출력 128을 256으로 채운 꼴)
-front:D=3072,F=256,L=4096,B=1,proj=v,norm=rms,res=fp32  todo K1-T3
+front:D=3072,F=256,L=4096,B=1,proj=v,norm=rms,res=fp32
 
 # ---- FFN: MOSS는 gate형(SiTU)이라 ffn_glu 드라이버가 필요하다(K3-T2). 아래는 같은 폭의 가지 하나 FFN(SBUF 계획 확인용)
 ffn:D=3072,H=8192,L=4224,B=1,res=fp32,out=fp32
-ffn:D=3072,H=8192,L=4224,B=1,norm=rms,res=fp32,out=fp32  todo K1-T3
+ffn:D=3072,H=8192,L=4224,B=1,norm=rms,res=fp32,out=fp32
 
 # ---- 틀린 변형: fp32 잔차의 bf16 반올림(xround: 잔차 입력, outround: 출력). golden이 없으므로 수치 판정이 거른다.
-# front는 토큰별 공통 이동이 큰 inp=shift에서 걸린다. MOSS 크기 front는 아직 SBUF assert(K1-T2)라 K1-T2 뒤에 더한다:
-#   front:D=3072,L=4224,B=1,res=fp32,inp=shift,wrong=xround
+# front는 토큰별 공통 이동이 큰 inp=shift에서 걸린다
+front:D=3072,L=4224,B=1,res=fp32,inp=shift,wrong=xround
 back:D=3072,L=4224,B=1,res=fp32,out=fp32,wrong=xround
 back:D=3072,L=4224,B=1,res=fp32,out=fp32,wrong=outround
 ffn:D=3072,H=8192,L=4224,B=1,res=fp32,out=fp32,wrong=xround
