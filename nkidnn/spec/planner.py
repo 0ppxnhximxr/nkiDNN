@@ -188,10 +188,11 @@ def _ffn_fits(spec, h, inp, budget):
 # ---------------------------------------------------------------- 계획
 
 def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="split", budget=SBUF_BYTES_TRN2,
-               table=_measured, rung=None, rung_of=None):
+               table=_measured, rung=None, rung_of=None, compiler_halves=()):
     """블록 하나의 일정. self_score_max / cross_score_max: 이 블록의 셀프 / 비융합 크로스 어텐션 상수(None이면 일반
     경로). 같은 블록 안에 셀프 절반이 여럿이면 같은 상수를 쓴다. rung: 사다리 칸(None이면 rung_of(명세, inp) ->
-    (칸, 이유) 또는 None, 그다음 table.known_rungs()의 표, 없으면 default)."""
+    (칸, 이유) 또는 None, 그다음 table.known_rungs()의 표, 없으면 default). compiler_halves: 일부러 컴파일러 경로로
+    보낼 절반 번호들(시험용, 폴백으로 기록한다)."""
     if rung is not None and rung not in RUNGS:
         raise ValueError(f"rung must be one of {RUNGS}, got {rung!r}")
     if type(spec) is not BlockSpec:
@@ -212,7 +213,11 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
     s_max = const(self_score_max, "self attention")
     c_max = const(cross_score_max, "cross attention")
 
+    forced = {int(i) for i in compiler_halves}
     for i, h in enumerate(halves):
+        if i in forced:
+            compiler[i] = "forced to the compiler path (compiler_halves)"
+            continue
         why = _unsupported(h)
         if why is not None:
             compiler[i] = f"no kernel yet: {why}"

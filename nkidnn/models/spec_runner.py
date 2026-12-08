@@ -4,12 +4,20 @@
 
     num_blocks, lnc, device, residual_dtype()
     block_spec(i), self_score_max(i), cross_score_max(i)      블록 명세와 어텐션 상수
-    prepare_context(context) -> context_kv, n_ctx(context_kv)   프롬프트당 한 번(크로스 K/V 등)
+    prepare_context(context) -> context_kv                      프롬프트당 한 번(크로스 K/V, 텍스트 토큰과 텍스트
+                                                                블록 등. 프롬프트 단위 블록은 run_blocks로 돌린다)
     timestep_modulation(timesteps) -> mods                      타임스텝 값으로 기억
-    patchify_cpu(x) -> (patches_T, grid, crop), embed(patches_T) -> x_T
+    begin_pass(x, timesteps, context_kv) -> Pass                통과 하나의 시작(장치 문맥 안에서 부른다): 잔차
+                                                                시퀀스 x_T를 만들고(이미지 토큰, 텍스트 토큰 잇기 등)
+                                                                배치, 변조, RoPE 격자, context 길이, 키 마스크를 정한다
+    end_pass(x_T, pass_) -> CPU 출력                            통과의 끝(마지막 층, 이미지 토큰 자르기, 패치 풀기 등)
     rope(grid) -> rope_T,  half_tensors(i, h, half_spec, mods, context_kv) -> {자리: 텐서}
-    final(x_T, mods) -> CPU 텐서,  unpatchify_cpu(y, batch, grid, crop) -> 출력
-    compiler_half(i, h, x_T, mods, context_kv, grid) -> x_T     (폴백. 없으면 NotImplementedError)
+    half_function(i, h, half_spec, mods, context_kv, grid) -> (fn, args, kwargs)
+                                                                컴파일러 경로(계획기가 커널로 못 보낸 절반): 순수 torch
+                                                                함수 fn(x_T, *args, **kwargs) -> x_T. 실행기가
+                                                                torch.compile(backend="neuron")로 장치에서 돌린다
+    (예전 면, begin_pass/end_pass가 없을 때: patchify_cpu(x) -> (patches_T, grid, crop), embed(patches_T),
+     n_ctx(context_kv), final(x_T, mods), unpatchify_cpu(y, batch, grid, crop), compiler_half(...) -> x_T)
 
 블록마다 계획기(nkidnn/spec/planner.py)가 정한 일정(구간의 열)대로 부른다: 구간 하나가 생성기 호출 하나다. 일정은
 (샘플당 토큰 수, 배치, context 길이)마다 한 번 만들어 둔다. 폴백(컴파일러 경로, 블록 나누기)은 이유와 함께
@@ -28,9 +36,11 @@ NCC_IBIR229)로 멈추면 그 (명세, 형상)을 다음 칸으로 내리고 블
 컴파일을 다시 하지 않는다. 이미 아는 구성은 measured.known_rungs()가 처음부터 그 칸을 준다. summary()의 rungs에 남는다.
 """
 
+import dataclasses
 import hashlib
 import json
 import os
+import threading
 import time
 
 import torch
@@ -41,6 +51,70 @@ from nkidnn.kernels.block_gen import (SBUF_FAILURE_CODES, KernelCompileError, bl
                                       spec_needs_mask)
 from nkidnn.spec.blockspec import AttnHalf
 from nkidnn.spec.planner import PlanInput, next_rung, plan_block
+
+
+@dataclasses.dataclass
+class Pass:
+    """통과 하나(배선의 begin_pass가 만든다).
+
+    x_T:       장치의 잔차 시퀀스 [D, batch*L] (잔차 dtype). 블록이 이것을 차례로 바꾼다.
+    batch:     샘플 수(시퀀스는 샘플마다 연속 L 토큰).
+    mods:      변조(배선의 half_tensors, end_pass가 쓴다).
+    grid:      RoPE 격자 등(배선의 rope, half_function이 쓴다. 실행기는 내용을 모른다).
+    n_ctx:     크로스 어텐션 context 길이(없으면 0). 계획과 일정의 키.
+    key_mask:  CPU [batch, L] fp32(1 유효, 0 채움) 또는 None. 실행기가 계약(check_key_mask)을 확인하고 올린다.
+    mask_tail: 샘플당 꼬리 key 수(마스크가 0일 수 있는 끝 구간, 0이면 L). 계획의 정적 값.
+    blocks:    이 통과가 부를 블록 번호들(None이면 전부). forward_cpu의 skip_blocks가 그중 일부를 더 뺀다.
+    state:     배선 몫(end_pass가 쓴다)."""
+
+    x_T: object
+    batch: int
+    mods: object = None
+    grid: object = None
+    n_ctx: int = 0
+    key_mask: object = None
+    mask_tail: int = 0
+    blocks: object = None
+    state: object = None
+
+
+_COMPILE_LOCK = threading.Lock()      # torch.compile(backend="neuron")의 첫 호출을 스레드끼리 겹치지 않게
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NO_LOCK = _NoLock()
+
+
+class _Schedules(dict):
+    """일정 표. 키는 (샘플당 토큰, 배치, context 길이, 마스크 꼬리). 마스크 꼬리가 없는 예전 3개짜리 키는 꼬리 0으로
+    받는다(SpecRunner._schedules를 직접 읽는 배선이 그대로 돈다)."""
+
+    @staticmethod
+    def _k(key):
+        key = tuple(int(v) for v in key)
+        return key + (0,) if len(key) == 3 else key
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._k(key))
+
+    def __setitem__(self, key, value):
+        super().__setitem__(self._k(key), value)
+
+    def __delitem__(self, key):
+        super().__delitem__(self._k(key))
+
+    def __contains__(self, key):
+        return super().__contains__(self._k(key))
+
+    def get(self, key, default=None):
+        return super().get(self._k(key), default)
 
 
 class RungTable:
@@ -84,7 +158,8 @@ class SpecRunner(nn.Module):
 
     kernel_edges = True          # MultiCoreDiT: forward_cpu 경로를 쓴다
 
-    def __init__(self, wiring, barriers="split", check_finite=True, barrier_check=None, rung_table=None):
+    def __init__(self, wiring, barriers="split", check_finite=True, barrier_check=None, rung_table=None,
+                 force_compiler=None):
         super().__init__()
         self.wiring = wiring
         self.barriers = barriers
@@ -94,13 +169,16 @@ class SpecRunner(nn.Module):
         self.barrier_check = bool(barrier_check)
         self._barrier_ok = set()            # (일정 키, 블록, 구간) 이미 검사한 것
         self.barrier_checks = []            # 이 프로세스에서 한 검사: {"block", "segment", "key", "cached", "seconds"}
-        self._schedules = {}
+        self._schedules = _Schedules()
         self._rungs = {}                    # 칸 표 키 -> (칸, 이유): 이 프로세스에서 내려간 것
         self.rung_table = rung_table if rung_table is not None else RungTable()
         self.rung_events = []               # 내려간 기록: {"block", "key", "from", "to", "code"}
         self.last_schedule_key = None
         self.last_residual_dtype = None
         self._masks = {}                    # (마스크 바이트 해시, mask_tail, 장치) -> 장치 마스크(검사를 마친 것)
+        self.force_compiler = {int(k): tuple(v) for k, v in (force_compiler or {}).items()}   # 블록 -> 절반들(시험)
+        self._compiled = {}                 # 컴파일러 경로 함수 -> torch.compile 결과
+        self._compiled_ran = set()          # 한 번 돌린 것(첫 호출은 잠금 안에서: 백엔드 등록이 겹치지 않게)
         self.block_fn = block_gen_fm        # 검증용으로 바꿔 끼울 수 있다(장벽 변이 등은 패치한 소스 사본으로 한다)
 
     # ---- 프롬프트·타임스텝(배선에 맡긴다)
@@ -132,7 +210,8 @@ class SpecRunner(nn.Module):
             w = self.wiring
             inp = PlanInput(tokens=key[0], batch=key[1], lnc=w.lnc, n_ctx=key[2], mask_tail=key[3])
             self._schedules[key] = [plan_block(w.block_spec(i), inp, w.self_score_max(i), w.cross_score_max(i),
-                                               barriers=self.barriers, rung_of=self._rung_of)
+                                               barriers=self.barriers, rung_of=self._rung_of,
+                                               compiler_halves=self.force_compiler.get(i, ()))
                                     for i in range(w.num_blocks)]
         return self._schedules[key]
 
@@ -230,11 +309,39 @@ class SpecRunner(nn.Module):
                         raise
         return self.barrier_checks[n0:]
 
+    def _compiler_half(self, i, seg, x_T, mods, context_kv, grid):
+        """계획기가 커널로 못 보낸 절반을 장치에서 돌린다. 배선이 half_function으로 순수 torch 함수를 주면 실행기가
+        torch.compile(backend="neuron")로 컴파일해(함수마다 한 번, 형상이 바뀌면 torch가 다시 컴파일) 부른다. 출력은
+        입력 x_T와 같은 모양·dtype이어야 한다. half_function이 없고 compiler_half가 있으면 그것을 그대로 부른다."""
+        w = self.wiring
+        h = seg.halves[0]
+        hf = getattr(w, "half_function", None)
+        if hf is None:
+            ch = getattr(w, "compiler_half", None)
+            if ch is None:
+                raise NotImplementedError(f"block {i} half {h}: {seg.reason}; the wiring has no half_function")
+            return ch(i, h, x_T, mods, context_kv, grid)
+        fn, args, kwargs = hf(i, h, w.block_spec(i).halves[h], mods, context_kv, grid)
+        cf = self._compiled.get(fn)
+        if cf is None:
+            with _COMPILE_LOCK:
+                cf = self._compiled.get(fn)
+                if cf is None:
+                    cf = torch.compile(fn, backend="neuron", fullgraph=True, dynamic=False)
+                    self._compiled[fn] = cf
+        with _COMPILE_LOCK if fn not in self._compiled_ran else _NO_LOCK:
+            y = cf(x_T, *args, **kwargs)
+        self._compiled_ran.add(fn)
+        if tuple(y.shape) != tuple(x_T.shape) or y.dtype != x_T.dtype:
+            raise RuntimeError(f"block {i} half {h}: compiler-path output {tuple(y.shape)} {y.dtype}, "
+                               f"expected {tuple(x_T.shape)} {x_T.dtype}")
+        return y
+
     def _block_once(self, i, x_T, sched, mods, context_kv, grid, sched_key, key_mask=None):
         w = self.wiring
         for si, seg in enumerate(sched.segments):
             if seg.kind == "compiler":
-                x_T = w.compiler_half(i, seg.halves[0], x_T, mods, context_kv, grid)
+                x_T = self._compiler_half(i, seg, x_T, mods, context_kv, grid)
                 continue
             kw = self._segment_kw(i, seg, mods, context_kv, grid, key_mask)
             if seg.kind == "stages":
@@ -266,7 +373,7 @@ class SpecRunner(nn.Module):
         통과(forward_cpu)와 프롬프트당 한 번 도는 블록(텍스트 블록 등)이 같이 쓴다. -> 블록을 지난 x_T."""
         w = self.wiring
         B = int(batch)
-        n_ctx = w.n_ctx(context_kv) if n_ctx is None else int(n_ctx)
+        n_ctx = (w.n_ctx(context_kv) if hasattr(w, "n_ctx") else 0) if n_ctx is None else int(n_ctx)
         key = (int(x_T.shape[1]) // B, B, int(n_ctx), int(mask_tail))
         self.schedules(*key)
         self.last_schedule_key = key
@@ -277,30 +384,47 @@ class SpecRunner(nn.Module):
             x_T = self._block(i, x_T, self._schedules[key][i], mods, context_kv, grid, key, key_mask)
         return x_T
 
-    def forward_cpu(self, x, timesteps, context_kv, skip_blocks=()):
-        """x [B, C, T, H, W], timesteps [B] (CPU) -> [B, C_out, T, H, W] (CPU float32).
+    def begin_pass(self, x, timesteps, context_kv):
+        """배선의 begin_pass(없으면 예전 면: patchify_cpu, timestep_modulation, embed, n_ctx). 장치 문맥 안에서 부른다."""
+        w = self.wiring
+        if hasattr(w, "begin_pass"):
+            return w.begin_pass(x, timesteps, context_kv)
+        patches_T, grid, crop = w.patchify_cpu(x)
+        mods = w.timestep_modulation(timesteps)
+        return Pass(x_T=w.embed(patches_T), batch=int(x.shape[0]), mods=mods, grid=grid, n_ctx=w.n_ctx(context_kv),
+                    state=(int(x.shape[0]), grid, crop))
 
-        skip_blocks: 부르지 않을 블록 번호(실행 옵션. 예: MOSS 비조건 통과의 블록 22)."""
+    def end_pass(self, x_T, p):
+        """배선의 end_pass(없으면 예전 면: final, unpatchify_cpu)."""
+        w = self.wiring
+        if hasattr(w, "end_pass"):
+            return w.end_pass(x_T, p)
+        B, grid, crop = p.state
+        return w.unpatchify_cpu(w.final(x_T, p.mods), B, grid, crop)
+
+    def forward_cpu(self, x, timesteps, context_kv, skip_blocks=()):
+        """통과 하나: begin_pass -> 블록(run_blocks) -> end_pass. 입력과 출력은 CPU 텐서(모양은 배선이 정한다. Anima:
+        x [B, C, T, H, W], timesteps [B] -> [B, C_out, T, H, W] float32).
+
+        skip_blocks: 부르지 않을 블록 번호(실행 옵션. 예: MOSS 비조건 통과의 블록 22). 통과마다 길이와 블록 수가 달라도
+        된다(일정은 (샘플당 토큰, 배치, context 길이, 마스크 꼬리)마다 따로 만든다)."""
         w = self.wiring
         dev = w.device
         neuron = getattr(torch, "neuron", None)
         if neuron is None or dev.type != "neuron":
             raise RuntimeError("forward_cpu needs the wiring on a neuron device")
-        B = x.shape[0]
-        skip = set(int(i) for i in skip_blocks)
-        patches_T, grid, crop = w.patchify_cpu(x)
         with neuron.device(dev.index or 0):
-            mods = w.timestep_modulation(timesteps)
-            x_T = w.embed(patches_T)
-            x_T = self.run_blocks(x_T, B, mods, context_kv, grid, skip_blocks=skip)
+            p = self.begin_pass(x, timesteps, context_kv)
+            km = None if p.key_mask is None else self.device_mask(p.key_mask, p.mask_tail)
+            x_T = self.run_blocks(p.x_T, p.batch, p.mods, context_kv, p.grid, blocks=p.blocks,
+                                  skip_blocks=skip_blocks, key_mask=km, mask_tail=p.mask_tail, n_ctx=p.n_ctx)
             want = w.residual_dtype()
             if x_T.dtype != want:
                 raise RuntimeError(f"residual stream is {x_T.dtype}, expected {want}")
             self.last_residual_dtype = x_T.dtype
-            y = w.final(x_T, mods)
-        out = w.unpatchify_cpu(y, B, grid, crop)
+            out = self.end_pass(x_T, p)
         if self.check_finite and not bool(torch.isfinite(out).all()):
-            raise RuntimeError(f"non-finite DiT output (timesteps {timesteps.tolist()})")
+            raise RuntimeError(f"non-finite DiT output (timesteps {torch.as_tensor(timesteps).tolist()})")
         return out
 
     def summary(self):

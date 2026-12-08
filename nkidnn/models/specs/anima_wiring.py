@@ -12,9 +12,9 @@ import하지 않는다(그 파일은 회귀 기준이라 고치지 않고, 나�
 
 import dataclasses
 import os
-import threading
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from nkidnn.kernels.attn_proj import attn_front_fm, attn_qk_row_order, attn_v_group
@@ -22,13 +22,98 @@ from nkidnn.kernels.block import embed_fp32_fm
 from nkidnn.kernels.cross_half import cross_round_score_max
 from nkidnn.kernels.gemm import gemm_fm
 from nkidnn.models.kernelized import _score_bounds, block_score_max, shared_score_max, tile_weight
+from nkidnn.models.spec_runner import _COMPILE_LOCK, Pass
 from nkidnn.models.specs.anima import block_spec_from_config
 
 P = 128
 
 # torch.compile의 백엔드 등록과 첫 그래프 컴파일은 스레드에 안전하지 않다(장치마다 스레드를 두는 MultiCoreDiT에서
-# 두 배선이 동시에 처음 컴파일하면 "duplicate name: neuron"으로 죽는다).
-_COMPILE_LOCK = threading.Lock()
+# 두 배선이 동시에 처음 컴파일하면 "duplicate name: neuron"으로 죽는다). 실행기와 같은 잠금(_COMPILE_LOCK)을 쓴다.
+
+
+# ---------------------------------------------------------------- 컴파일러 경로의 절반(순수 torch, 실행기가 컴파일한다)
+#
+# 커널 배치 가중치(타일)를 그래프 안에서 되돌려 기준 구현과 같은 식으로 계산한다. 정규화·변조·RoPE·잔차는 fp32,
+# 행렬곱과 SDPA 입력은 bf16(커널과 같은 자리에서 반올림). 계획기가 커널로 못 보낸 절반만 이 경로를 쓴다.
+
+def _untile(w_t):
+    """tile_weight(W) [d_out/128, 128, d_in/128, 128](토큰 우선 v 배치 [F/G, 128, D/128, G]도) -> W [d_out, d_in]."""
+    o, p, k, i = w_t.shape
+    return w_t.permute(0, 3, 2, 1).reshape(o * i, k * p)
+
+
+def _ln_mod(x_T, s1p, shift, batch, eps):
+    """affine 없는 LayerNorm(특징 축) 뒤 샘플별 (1+scale), shift. -> (x fp32 [D, B, L], h fp32 [D, B*L])."""
+    D, T = x_T.shape
+    x = x_T.float().reshape(D, batch, T // batch)
+    xc = x - x.mean(0, keepdim=True)
+    h = xc * torch.rsqrt((xc * xc).mean(0, keepdim=True) + eps)
+    h = h * s1p.float().t().reshape(D, batch, 1) + shift.float().t().reshape(D, batch, 1)
+    return x, h.reshape(D, T)
+
+
+def _gate_residual(x, y_T, gate, batch, dtype):
+    D = x.shape[0]
+    out = x + gate.float().t().reshape(D, batch, 1) * y_T.reshape(D, batch, -1)
+    return out.reshape(D, -1).to(dtype)
+
+
+def _head_rms(t, w, eps):
+    """t [heads, dh, n] fp32: head마다 dh 축 RMSNorm 후 가중치 [dh]."""
+    return t * torch.rsqrt((t * t).mean(1, keepdim=True) + eps) * w.float().reshape(1, -1, 1)
+
+
+def anima_ffn_half(x_T, s1p, shift, gate, w1_t, w2_t, batch, eps):
+    """FFN 절반: x + gate * W2 GELU(erf)(W1 (LN(x)(1+scale) + shift))."""
+    x, h = _ln_mod(x_T, s1p, shift, batch, eps)
+    a = F.gelu((_untile(w1_t) @ h.to(torch.bfloat16)).float())
+    y = (_untile(w2_t) @ a.to(torch.bfloat16)).float()
+    return _gate_residual(x, y, gate, batch, x_T.dtype)
+
+
+def anima_self_half(x_T, s1p, shift, gate, wq_t, wk_t, wv_t, qn, kn, wo_t, rope_T, qk_inv, batch, heads, eps, qk_eps):
+    """셀프 어텐션 절반: q·k head별 RMSNorm, split-half RoPE(fp32 적용 후 bf16), SDPA, 출력 투영, gate·잔차.
+    wq_t, wk_t의 행은 attn_qk_row_order로 바뀌어 있어 qk_inv(역순열)로 되돌린다."""
+    D, T = x_T.shape
+    L = T // batch
+    x, h = _ln_mod(x_T, s1p, shift, batch, eps)
+    hb = h.to(torch.bfloat16)
+    F_ = wq_t.shape[0] * wq_t.shape[3]
+    dh = F_ // heads
+    half = dh // 2
+
+    def qk(w_t, nw):
+        t = (_untile(w_t).index_select(0, qk_inv) @ hb).float().reshape(heads, dh, T)
+        t = _head_rms(t, nw, qk_eps).reshape(heads, dh, batch, L)
+        c, s = rope_T[0].float().reshape(1, half, 1, L), rope_T[1].float().reshape(1, half, 1, L)
+        a, b = t[:, :half], t[:, half:]
+        t = torch.cat((a * c - b * s, b * c + a * s), 1)
+        return t.to(torch.bfloat16).permute(2, 0, 3, 1)                       # [B, heads, L, dh]
+    q, k = qk(wq_t, qn), qk(wk_t, kn)
+    v = (_untile(wv_t) @ hb).to(torch.bfloat16).reshape(heads, dh, batch, L).permute(2, 0, 3, 1)
+    o = F.scaled_dot_product_attention(q, k, v)                                # [B, heads, L, dh]
+    o_T = o.permute(1, 3, 0, 2).reshape(F_, T)
+    y = (_untile(wo_t) @ o_T.to(torch.bfloat16)).float()
+    return _gate_residual(x, y, gate, batch, x_T.dtype)
+
+
+def anima_cross_half(x_T, s1p, shift, gate, wq_t, qn, wo_t, k_T, v, batch, heads, eps, qk_eps):
+    """크로스 어텐션 절반: q head별 RMSNorm, 프롬프트 K/V(k_T [B*F, N], v [N, B*F]), SDPA, 출력 투영, gate·잔차.
+    wq_t는 행 순서를 바꾸지 않은 tile_weight(W)(융합 크로스 커널의 배치)."""
+    D, T = x_T.shape
+    L = T // batch
+    x, h = _ln_mod(x_T, s1p, shift, batch, eps)
+    F_ = wq_t.shape[0] * wq_t.shape[3]
+    dh = F_ // heads
+    N = k_T.shape[1]
+    q = (_untile(wq_t) @ h.to(torch.bfloat16)).float().reshape(heads, dh, T)
+    q = _head_rms(q, qn, qk_eps).to(torch.bfloat16).reshape(heads, dh, batch, L).permute(2, 0, 3, 1)
+    k = k_T.reshape(batch, heads, dh, N).permute(0, 1, 3, 2)
+    vv = v.reshape(N, batch, heads, dh).permute(1, 2, 0, 3)
+    o = F.scaled_dot_product_attention(q, k, vv)
+    o_T = o.permute(1, 3, 0, 2).reshape(F_, T)
+    y = (_untile(wo_t) @ o_T.to(torch.bfloat16)).float()
+    return _gate_residual(x, y, gate, batch, x_T.dtype)
 
 
 def _tile_v_weight_token_major(w):
@@ -93,6 +178,7 @@ class AnimaWiring(nn.Module):
         feats = cfg.num_heads * cfg.head_dim
         order = torch.tensor(attn_qk_row_order(feats, cfg.head_dim))
         self._qk_order = order
+        self.register_buffer("qk_inv", torch.argsort(order), persistent=False)       # 컴파일러 경로가 행 순서를 되돌린다
         self._ca_wq_paired = {}
 
         pick = block_score_max if constants == "block" else shared_score_max
@@ -286,6 +372,37 @@ class AnimaWiring(nn.Module):
             out.update(w1=g("ff_w1"), w2=g("ff_w2"))
         return out
 
+    def begin_pass(self, x, timesteps, context_kv):
+        """통과의 시작: x [B, C, T, H, W] (CPU) -> Pass(잔차 [D, B*L], 변조, RoPE 격자, context 길이)."""
+        patches_T, grid, crop = self.patchify_cpu(x)
+        mods = self.timestep_modulation(timesteps)
+        B = int(x.shape[0])
+        return Pass(x_T=self.embed(patches_T), batch=B, mods=mods, grid=grid, n_ctx=self.n_ctx(context_kv),
+                    state=(B, grid, crop))
+
+    def end_pass(self, x_T, p):
+        """통과의 끝: 마지막 층 -> [B, C_out, T, H, W] float32 (CPU)."""
+        B, grid, crop = p.state
+        return self.unpatchify_cpu(self.final(x_T, p.mods), B, grid, crop)
+
+    def half_function(self, i, h, half_spec, mods, context_kv, grid):
+        """컴파일러 경로: 블록 i 절반 h의 (순수 torch 함수, 인자, 키워드). 실행기가 장치에서 컴파일해 돌린다."""
+        j = 3 * i + h
+        s1p, shift, gate = mods[0][j], mods[1][j], mods[2][j]
+        B = int(s1p.shape[0])
+
+        def g(name):
+            return getattr(self, f"b{i}_{name}")
+        if h == 0:
+            return anima_self_half, (s1p, shift, gate, g("sa_wq"), g("sa_wk"), g("sa_wv"), g("sa_qn"), g("sa_kn"),
+                                     g("sa_wo"), self.rope(grid), self.qk_inv, B, self.num_heads,
+                                     float(half_spec.norm_eps), float(half_spec.qk_norm_eps)), {}
+        if h == 1:
+            k_T, v_t = context_kv[i]
+            return anima_cross_half, (s1p, shift, gate, g("ca_wq"), g("ca_qn"), g("ca_wo"), k_T, v_t, B,
+                                      self.num_heads, float(half_spec.norm_eps), float(half_spec.qk_norm_eps)), {}
+        return anima_ffn_half, (s1p, shift, gate, g("ff_w1"), g("ff_w2"), B, float(half_spec.norm_eps)), {}
+
     def final(self, x_T, mods):
         """마지막 층(LayerNorm·변조·선형층) -> CPU 텐서 [패딩한 특징, B*L] bf16."""
         f_s1p, f_shift = mods[3], mods[4]
@@ -299,12 +416,6 @@ class AnimaWiring(nn.Module):
         """[패딩한 특징, B*L] (CPU) -> [B, C_out, T, H, W] float32. 필요한 행만 잘라낸 뒤 float로 바꾼다."""
         y = y[: self.final_features].float().t().reshape(batch, -1, self.final_features)
         return self.ref.unpatchify(y, grid)[:, :, :crop[0], :crop[1], :crop[2]]
-
-    def compiler_half(self, i, h, x_T, mods, context_kv, grid):
-        """컴파일러 경로(폴백). 블록 가중치를 기준 모듈로 두지 않으므로(장치 메모리) 지금은 지원하지 않는다."""
-        raise NotImplementedError(
-            f"block {i} half {h}: the compiler fallback needs the reference halves, which AnimaWiring drops "
-            "(no Anima shape in the supported range needs it)")
 
     def summary(self):
         def one(cs):

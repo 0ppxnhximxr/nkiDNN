@@ -16,6 +16,7 @@ t=0.7 기준 입력(~/nkidnn/out/ref_128_b1.pt). 이미 만든 기준 출력: ~/
              동시에 낸 결과가 하나씩 낸 결과와 같은지 본다.
     bcheck   (코어 없음) [--residual bf16,fp32 --batches 1,2]: 실행기가 처음 부를 때 할 컴파일 시점 코어 장벽 검사를
              배선을 CPU에 둔 채 미리 한다(SpecRunner.check_barriers). 통과 기록이 남아 warm/pass는 검사를 건너뛴다.
+    compiler --force 블록:절반: 그 절반을 컴파일러 경로(배선의 half_function)로 보낸 통과. FP32 대비 오차와 커널 경로 대조
 
     NKIDNN_SRC=~/nkidnn/link/src bash ~/nkidnn/remote/corerun.sh 2 bash ~/nkidnn/remote/run.sh \\
         ~/nkidnn/link/remote/spec_runner_check.py pass --residual bf16
@@ -65,8 +66,8 @@ def load_sd():
     return cp2.strip_state_dict_prefix(load_file(MODEL))
 
 
-def build(kind, sd, residual, device=None):
-    """kind "kernel" -> KernelDiT, "spec" -> SpecRunner(AnimaWiring)."""
+def build(kind, sd, residual, device=None, **runner_kw):
+    """kind "kernel" -> KernelDiT, "spec" -> SpecRunner(AnimaWiring, **runner_kw)."""
     from nkidnn.models import cosmos_predict2 as cp2
     model = cp2.build_model(sd, dtype=BF)
     if kind == "kernel":
@@ -78,7 +79,7 @@ def build(kind, sd, residual, device=None):
     else:
         from nkidnn.models.spec_runner import SpecRunner
         from nkidnn.models.specs.anima_wiring import AnimaWiring
-        r = SpecRunner(AnimaWiring(model, residual=residual, compile_edges=True))
+        r = SpecRunner(AnimaWiring(model, residual=residual, compile_edges=True), **runner_kw)
     return r.to(device) if device else r
 
 
@@ -388,6 +389,50 @@ def cmd_bcheck(a):
     return 0 if ok else 1
 
 
+# ---------------------------------------------------------------- 컴파일러 경로
+
+def _parse_force(text):
+    """"0:2,1:0" -> {0: (2,), 1: (0,)}."""
+    out = {}
+    for item in filter(None, text.split(",")):
+        b, h = item.split(":")
+        out.setdefault(int(b), ())
+        out[int(b)] += (int(h),)
+    return out
+
+
+def cmd_compiler(a):
+    """계획기가 커널로 못 보낸 절반을 실행기가 컴파일러 경로(배선의 half_function, torch.compile(backend="neuron"))로
+    돌리는 것을 일부러 시험한다(--force 블록:절반). 통과 출력을 FP32 기준과 저장된 커널 경로 출력에 대 본다(느려도
+    맞아야 한다: FP32 대비 오차가 커널 경로와 같은 수준)."""
+    import torch_neuronx  # noqa: F401
+    sd = load_sd()
+    x, t, ctx, out_fp32 = ref_input()
+    force = _parse_force(a.force)
+    r = build("spec", sd, a.residual, "neuron", force_compiler=force, barrier_check=not a.no_barrier_check)
+    saved = torch.load(SAVED[a.residual]) if os.path.exists(SAVED[a.residual]) else None
+    with torch.inference_mode():
+        kv = r.prepare_context(ctx.to("neuron", BF).contiguous())
+        t0 = time.time()
+        out = r.forward_cpu(x, t, kv)
+        first = time.time() - t0
+        t0 = time.perf_counter()
+        out2 = r.forward_cpu(x, t, kv)
+        again_ms = (time.perf_counter() - t0) * 1000
+    res = {"residual": a.residual, "force": {str(k): list(v) for k, v in force.items()}, "first_s": round(first, 1),
+           "pass_ms": round(again_ms, 1), "vs_fp32": compare(out, out_fp32), "repeat_bytes_equal": same_bytes(out, out2),
+           "fallbacks": [list(map(str, f)) for f in r.fallbacks()]}
+    if saved is not None:
+        res["vs_kernel_path"] = compare(out, saved)
+    res["pass"] = bool(res["vs_fp32"]["finite"] and res["vs_fp32"]["rel_l2"] < 1.5 * 0.01057
+                       and len(res["fallbacks"]) == sum(len(v) for v in force.values()))
+    print(json.dumps(res, indent=1))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(res, f, indent=1)
+    return 0 if res["pass"] else 1
+
+
 # ---------------------------------------------------------------- multi
 
 def cmd_multi(a):
@@ -464,8 +509,14 @@ def main():
     c.add_argument("--ignore-known", action="store_true", help="이미 아는 칸 표를 비우고 실행기가 스스로 내려가게")
     c.add_argument("--rung-dir", default="", help="실행기 칸 표 폴더(기본 $NKIDNN_RUNG_DIR 또는 ~/.cache/nkidnn/rungs)")
     c.add_argument("--out", default=None)
+    cp = sub.add_parser("compiler")
+    cp.add_argument("--residual", choices=["bf16", "fp32"], default="bf16")
+    cp.add_argument("--force", default="0:2", help="블록:절반(쉼표). 그 절반을 컴파일러 경로로")
+    cp.add_argument("--no-barrier-check", action="store_true")
+    cp.add_argument("--out", default=None)
     a = p.parse_args()
-    return {"plans": cmd_plans, "warm": cmd_warm, "pass": cmd_pass, "multi": cmd_multi, "bcheck": cmd_bcheck}[a.cmd](a)
+    return {"plans": cmd_plans, "warm": cmd_warm, "pass": cmd_pass, "multi": cmd_multi, "bcheck": cmd_bcheck,
+            "compiler": cmd_compiler}[a.cmd](a)
 
 
 if __name__ == "__main__":
