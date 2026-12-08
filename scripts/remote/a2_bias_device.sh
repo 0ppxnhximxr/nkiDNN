@@ -3,6 +3,8 @@
 # 구성마다 실행 중 판 한 번(컴파일 1번, 상수마다 같은 NEFF를 nrtpy로) 뒤에 상수 판을 셋씩 나눠 부른다.
 #   NKIDNN_SRC=~/nkidnn/k2-attn/src bash ~/nkidnn/k2-attn/remote/a2_bias_device.sh [구성 ...]
 # 결과: ~/nkidnn/out/k2-attn/t3/{log/<이름>.log, bias.jsonl}, NEFF ~/nkidnn/out/k2-attn/t3/neff/<구성>/{runtime,const_<C>}/
+# 게이트에서 빼면 안 되는 것: 상수 판과의 바이트 대조(--what const). score_bias를 GpSimd 몫(gp_bias)에 쓰지 않는
+# 변이는 정확도로는 걸리지 않고(기준 대비 BF16 모사의 1.11배, 적대 리뷰 측정) 바이트 대조만 잡는다.
 set -uo pipefail
 : "${NKIDNN_SRC:?set NKIDNN_SRC}"
 R=$(dirname "$(readlink -f "$0")")

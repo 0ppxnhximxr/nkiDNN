@@ -3,6 +3,10 @@
 #   wsl.exe -d Ubuntu -- bash -lc "cd /mnt/d/Claude_Project/nkiDNN-wt/k2-attn && bash scripts/remote/a2_mask_sim.sh"
 # 경우마다 하위 프로세스 하나(병렬 JOBS개). 결과: out/k2-attn/sim/<이름>.log, 요약 out/k2-attn/sim/summary.txt
 # 마스크 없는 경로의 비트 동일 판정은 main의 attention2.py 사본(BASE, 기본 out/k2-attn/base_attention2.py)과 대조한다.
+# 빼면 안 되는 경우(다른 경우로는 대신 잡히지 않는다):
+#   adv·adv100   일반 경로의 query별 최대값에서 채운 키를 빼는 일과 꼬리 오프셋 -m. 보통 입력에서는 둘을 지워도 통과한다.
+#   b4u·b2u_lnc1 다른 샘플의 head가 K/V 버퍼를 다시 쓸 때 분모 열을 다시 쓰는 분기. 코어마다 샘플이 둘 이상이어야 지난다
+#                (b2·b2u_lnc2는 코어 경계가 샘플 경계와 겹쳐 지나지 않는다). 변이 reuse_noreset이 여기서 걸려야 한다.
 set -uo pipefail
 ROOT=$(pwd)
 OUT=${OUT:-$ROOT/out/k2-attn/sim}
@@ -29,6 +33,9 @@ specs=(
     "adv100|2|--case adv100 --mask none,mask --wrong kv,ones,tail"
     "ones|2|--case ones --mask none,mask"
     "b2|2|--case b2 --mask none,mask --wrong kv,ones,tail"
+    "b4u|2|--case b4u --mask none,mask --wrong kv,ones,tail,reuse_noreset"
+    "b2u_lnc1|1|--case b2u --mask none,mask --wrong kv,ones,tail,reuse_noreset"
+    "b2u_lnc2|2|--case b2u --mask none,mask --wrong reuse_noreset"
     "c1u|2|--case c1u --mask none,mask --wrong kv,ones,tail"
     "c4u|2|--case c4u --mask none,mask --wrong kv,ones,tail"
     "t2u|2|--case t2u --mask none,mask --wrong kv,ones,tail"

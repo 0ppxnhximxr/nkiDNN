@@ -29,6 +29,13 @@ v 정규 분포)이다. adv 경우는 일반 경로를 깨려는 입력이다(�
      채운 k·v가 0이면 마스크를 무시해도 분모에 채운 키마다 exp(-C')(빠른 경로) 또는 exp(-m_q)(일반 경로)만 더해진다.
      유효 키의 점수가 높은(봉우리가 있는) 입력에서는 그 차이가 BF16 오차보다 작아 걸리지 않는다. 그래서 ones·tail은
      주의가 퍼진 입력(gain 0.5: c1u·c4u·t2u)과 적대 입력(adv·adv100)에서 걸려야 하고(detect), 나머지 경우에서는 기록만 한다.
+     reuse_noreset = 코드 변이: 다른 샘플의 head가 K/V 버퍼를 다시 쓸 때 분모 열을 다시 쓰는 분기를 지운 attention2.py 사본
+     (elif False:). 코어마다 샘플이 둘 이상인 경우(b4u·LNC 2, b2u·LNC 1)에서 걸려야 한다. 그 밖에서는 분기를 지나지 않아
+     기록만 한다.
+게이트에서 빼면 안 되는 것: adv·adv100(일반 경로의 최대값 제외와 꼬리 오프셋 -m을 잡는 유일한 경우. 보통 입력에서는 둘을
+지워도 J1을 통과한다), b4u·b2u_lnc1(분모 열 재설정 분기를 지나는 유일한 경우).
+두 단계 칩 실행: --mode compile이 칩 없이 NEFF만 만들고(--art), 칩 잠금 안의 --mode device --prebuilt가 그 NEFF를 nrtpy로
+돌린다(그래서 잠금을 쥔 동안 컴파일하지 않는다). compile 단계는 기준값·판정을 하지 않고 캐시도 쓰지 않는다.
 BF16 모사(분모): torch CPU BF16 SDPA(flash 커널)의 반올림 자리를 따른다. q·k·v bf16, 점수 S = fp32(q k^T) x scale,
 E = exp(S - max) fp32, 합 fp32, O = bf16(fp32(bf16(E) v) / 합). (점수를 bf16으로 반올림하는 math 경로 모사는 실제 torch보다
 오차가 약 5배 커서 판정이 느슨해진다.) torch가 있으면(인스턴스) 실제 torch BF16 SDPA의 오차와 두 분모의 비를 같이 적는다.
@@ -74,6 +81,13 @@ CASES = {
     "c1u": dict(img=4096, bucket=128, valid=[62], paths=("fast", "general"), gain=0.5, detect=True),
     "c4u": dict(img=4096, bucket=4096, valid=[2049], paths=("fast",), gain=0.5, detect=True),
     "t2u": dict(img=0, bucket=512, valid=[300], paths=("fast",), gain=0.5, detect=True),
+    # K2 픽서: 같은 코어 안에서 다른 샘플의 head가 K/V 버퍼를 다시 쓰는 경우. 분모 열을 그 샘플의 마스크로 다시 쓰는 분기
+    # (attention2_fm의 "elif h // m_hs != head_order[j - nkv] // m_hs")는 코어마다 샘플이 둘 이상일 때만 지난다:
+    # 샘플 넷·LNC 2(b4u), 샘플 둘·LNC 1(b2u). 샘플 둘·LNC 2는 코어 경계가 샘플 경계와 겹쳐 지나지 않는다(b2, b2u의 LNC 2).
+    # 샘플마다 유효 길이가 달라 이웃 샘플의 꼬리 마스크가 다르고, 주의가 퍼진 입력(gain 0.5)이라 낡은 분모 열이 드러난다.
+    "b4u": dict(img=1024, bucket=128, valid=[62, 10, 100, 34], paths=("fast", "general"), gain=0.5, detect=True,
+                reuse=True),
+    "b2u": dict(img=1024, bucket=128, valid=[62, 10], paths=("fast", "general"), gain=0.5, detect=True, reuse=True),
 }
 for _c in ("adv", "adv100"):
     CASES[_c]["detect"] = True
@@ -170,18 +184,36 @@ def from_kernel(o, G, dh, N):
 
 
 class Runner:
-    def __init__(self, mode, art):
+    """mode sim: nki.simulate. device: nki.execute(prebuilt면 <art>/<이름>/kernel.neff를 nrtpy로). compile: NEFF만 만든다."""
+
+    def __init__(self, mode, art, prebuilt=False):
         self.mode = mode
         self.art = art
+        self.prebuilt = prebuilt
+        self.last_via = None
 
     def __call__(self, kernel, name, q, k, v, **kw):
         q_T, k_T, v_in = to_kernel(q, k, v)
         t0 = time.time()
+        d = os.path.join(os.path.expanduser(self.art), name) if self.art else None
+        self.last_via = {"sim": "sim", "compile": "compile"}.get(self.mode, "nki")
         if self.mode == "sim":
             res = nki.simulate(kernel)(q_T, k_T, v_in, **kw)
+        elif self.mode == "compile":
+            from a2_ir_same import compile_only
+            assert d, "--mode compile needs --art"
+            os.makedirs(d, exist_ok=True)
+            os.environ["NKI_ARTIFACTS_DIR"] = d
+            compile_only(kernel, q_T=q_T, k_T=k_T, v=v_in, **kw)
+            return np.zeros((q_T.shape[0], q_T.shape[1]), dtype=BF16), round(time.time() - t0, 1)
+        elif self.prebuilt and d and os.path.exists(os.path.join(d, "kernel.neff")):
+            arrs = {"q_T": q_T, "k_T": k_T, "v": v_in}
+            if kw.get("key_mask") is not None:
+                arrs["key_mask"] = kw["key_mask"]
+            res = run_neff(os.path.join(d, "kernel.neff"), arrs).reshape(q_T.shape)
+            self.last_via = "prebuilt_neff"
         else:
-            if self.art:
-                d = os.path.join(os.path.expanduser(self.art), name)
+            if d:
                 os.makedirs(d, exist_ok=True)
                 os.environ["NKI_ARTIFACTS_DIR"] = d
             res = nki.execute(kernel, q_T, k_T, v_in, **kw)
@@ -209,6 +241,30 @@ def run_neff(neff, arrays):
     if o.dtype != BF16:
         o = o.view(np.uint8).view(BF16)
     return o
+
+
+# 코드 변이: (원래 줄, 바꾼 줄). attention2.py 사본에 한 번만 나와야 한다.
+MUTANTS = {
+    "reuse_noreset": ("                elif h // m_hs != head_order[j - nkv] // m_hs:\n",
+                      "                elif False:  # 변이 reuse_noreset\n"),
+}
+
+
+def mutant_kernel(name, work_dir):
+    """attention2.py 사본에 변이를 넣어 따로 불러온다(NKI는 커널 소스 파일을 읽으므로 파일로 쓴다)."""
+    import tempfile
+    src = open(a2mod.__file__, encoding="utf-8").read()
+    old, new = MUTANTS[name]
+    assert src.count(old) == 1, f"mutant {name}: target line not found exactly once"
+    d = os.path.expanduser(work_dir) if work_dir else tempfile.gettempdir()
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"a2_mutant_{name}.py")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src.replace(old, new))
+    spec = importlib.util.spec_from_file_location(f"a2_mutant_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.attention2_fm
 
 
 def rel_l2(a, b):
@@ -246,13 +302,17 @@ def run_case(args, case):
     tag = f"{case}_s{args.seed}_h{H}"
     cpath = os.path.join(os.path.expanduser(args.cache), f"{tag}_refs.npz") if args.cache else None
     t0 = time.time()
-    if cpath and os.path.exists(cpath):
+    if args.mode == "compile":
+        cpath = None
+        ref_cat = np.zeros(1, dtype=np.float32)
+        emu_err, tb_err, row_max = 1.0, None, [(0.0, 0.0)]
+    elif cpath and os.path.exists(cpath):
         z = np.load(cpath)
         ref_cat = z["ref_cat"]
         emu_err = float(z["emu_err"])
         tb_err = None if np.isnan(z["tb_err"]) else float(z["tb_err"])
         row_max = [tuple(x) for x in z["row_max"]]
-    else:
+    if args.mode != "compile" and not (cpath and os.path.exists(cpath)):
         refs, emus, tbs = [], [], []
         row_max = []
         for g in range(G):
@@ -280,9 +340,11 @@ def run_case(args, case):
         print(json.dumps(info), flush=True)
         return []
 
-    run = Runner(args.mode, args.art)
+    run = Runner(args.mode, args.art, args.prebuilt)
     kern = a2mod.attention2_fm
     results = []
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1") or 1)
+    reuse_hit = bool(cfg.get("reuse")) and B // lnc >= 2      # 코어마다 샘플이 둘 이상: 분모 열 재설정 분기를 지난다
     paths = cfg["paths"] if args.path == "all" else tuple(p for p in cfg["paths"] if p == args.path)
     for path in paths:
         sm = cs if path == "fast" else None
@@ -297,7 +359,7 @@ def run_case(args, case):
         # 정확한 길이, 마스크 없음(J2). 샘플마다 길이가 다르면 샘플별로.
         kwtag = "".join(f"_{k_}{v_}" for k_, v_ in sorted(args.kw.items()))
         epath = (os.path.join(os.path.expanduser(args.cache), f"{tag}_{path}{kwtag}_{args.mode}_exact.npy")
-                 if args.cache else None)
+                 if args.cache and args.mode != "compile" else None)
         if epath and os.path.exists(epath):
             ex_cat = np.load(epath)
             info["exact_from_cache"] = epath
@@ -335,7 +397,7 @@ def run_case(args, case):
                 kw.update(key_mask=mask, mask_tail=bucket)
             raw, dt = run(kern, f"{mm}_{path}", q, k, v, **kw)
             raws[mm] = raw
-            if mm == "none" and args.cache:
+            if mm == "none" and args.cache and args.mode != "compile":
                 np.save(os.path.join(os.path.expanduser(args.cache), f"{tag}_{path}{kwtag}_{args.mode}_none_raw.npy"),
                         np.asarray(raw).view(np.uint16))
             r = judge(from_kernel(raw, G, dh, N), mm)
@@ -356,6 +418,7 @@ def run_case(args, case):
         _, k_Traw, v_inraw = to_kernel(q, k_raw, v_raw)
         neff = os.path.join(os.path.expanduser(args.art), f"mask_{path}", "kernel.neff") if args.art else None
         reuse = args.mode == "device" and "mask" in raws and neff and os.path.exists(neff)
+        info["reuse_branch_hit"] = reuse_hit
         if reuse:
             # 같은 NEFF를 nrtpy로 다시 돌린다. 먼저 올바른 입력으로 nki.execute 출력과 바이트가 같은지 본다(이 경로가 같은 계산).
             same = run_neff(neff, {"q_T": q_T, "k_T": k_T, "v": v_in, "key_mask": mask})
@@ -366,6 +429,9 @@ def run_case(args, case):
                 continue
             if w == "tail" and n_pad < 2:
                 continue
+            if args.mode == "compile" and w in ("ones", "kv"):   # 실행 중 입력만 다르다: 마스크 NEFF를 다시 쓴다
+                continue
+            kern_w = kern
             kw = dict(base_kw, key_mask=mask, mask_tail=bucket)
             arrs = {"q_T": q_T, "k_T": k_T, "v": v_in, "key_mask": mask}
             qkv = (q, k, v)
@@ -377,6 +443,8 @@ def run_case(args, case):
                 arrs.update(k_T=k_Traw, v=v_inraw)
             elif w == "tail":
                 kw["mask_tail"] = n_pad // 2
+            elif w in MUTANTS:
+                kern_w = mutant_kernel(w, args.cache)
             else:
                 raise ValueError(w)
             if reuse and w in ("ones", "kv"):           # 실행 중 입력만 다르다: 같은 NEFF(다시 컴파일하지 않는다)
@@ -384,12 +452,19 @@ def run_case(args, case):
                 raw = run_neff(neff, arrs).reshape(G * dh, N)
                 dt, via = round(time.time() - t0, 1), "nrtpy_same_neff"
             else:
-                raw, dt = run(kern, f"wrong_{w}_{path}", *qkv, **kw)
-                via = "nki" if args.mode == "device" else "sim"
+                raw, dt = run(kern_w, f"wrong_{w}_{path}", *qkv, **kw)
+                via = run.last_via
             r = judge(from_kernel(raw, G, dh, N), f"wrong_{w}")
-            r.update(run_s=dt, via=via, caught=not r["j1"], required=(w == "kv" or detect))
+            req = reuse_hit if w in MUTANTS else (w == "kv" or detect)
+            r.update(run_s=dt, via=via, caught=not r["j1"], required=req)
             info[f"wrong_{w}"] = r
 
+        if args.mode == "compile":
+            info["pass"] = True
+            info["compiled"] = True
+            results.append({k_: info[k_] for k_ in ("case", "path", "mode", "N", "pass", "compiled")})
+            print(json.dumps(results[-1]), flush=True)
+            continue
         ok = True
         if "mask" in raws:
             r = info["mask"]
@@ -471,11 +546,13 @@ def run_base(args):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["sim", "device"], required=True)
+    p.add_argument("--mode", choices=["sim", "device", "compile"], required=True,
+                   help="compile: 칩 없이 NEFF만(--art). device --prebuilt가 그 NEFF를 돌린다")
+    p.add_argument("--prebuilt", action="store_true", help="device: <art>/<이름>/kernel.neff가 있으면 nrtpy로 돌린다")
     p.add_argument("--case", required=True, help="경우 이름(쉼표로 여럿) 또는 base")
     p.add_argument("--path", choices=["fast", "general", "all"], default="all")
     p.add_argument("--mask", default="none,mask", help="none(마스크 없는 커널), mask(마스크 커널) 중 쉼표 목록")
-    p.add_argument("--wrong", default="", help="kv,ones,tail 중 쉼표 목록(틀린 변형)")
+    p.add_argument("--wrong", default="", help="kv,ones,tail,reuse_noreset 중 쉼표 목록(틀린 변형)")
     p.add_argument("--heads", type=int, default=None, help="샘플당 head 수(기본: sim 2, device 24)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--art", default=None, help="device: 실행마다 NEFF를 남길 폴더")
@@ -503,6 +580,8 @@ def main():
     args.base_cfg = [c for c in args.base_cfg.split(",") if c]
     if args.heads is None:
         args.heads = 2 if args.mode == "sim" else 24
+    if args.mode == "compile":
+        args.no_torch = True
     ok = True
     res = []
     if args.case == "base":
