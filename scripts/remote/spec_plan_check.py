@@ -219,18 +219,25 @@ def cmd_rules(a):
 
 
 def size_rules(ck):
-    """컴파일 크기 규칙(planner 규칙 6, measured.COMPILE_SIZE): 추정식이 실측 점을 다시 내는지, 한도를 넘는 블록은
-    컴파일 없이 stages + head 묶음으로 가는지, 지금 돌아가는 꼴(Anima 1024²·1536², MOSS 1024²·1456²)은 그대로인지, 틀린
-    변형(한도 무한대)이 default를 고르는지."""
+    """컴파일 크기 규칙(planner 규칙 6, measured.COMPILE_SIZE): 추정식이 실측 점마다 실측 이상인지, 한도를 넘는 블록은
+    컴파일 없이 stages + 경로별 head 묶음으로 가는지, 가장 잘게 나눠도 한도를 넘으면 계획 단계에서 오류인지(목표와 한도
+    사이는 허용·기록), 지금 돌아가는 꼴(Anima 1024²·1536², MOSS 1024²·1456²)은 그대로인지, 틀린 변형(한도 무한대)이
+    default를 고르는지."""
+    import math
+
     from nkidnn.spec import measured
-    from nkidnn.spec.planner import head_group_choices, point_gb
+    from nkidnn.spec.planner import CompileSizeError, head_group_choices, point_gb
     lim = measured.COMPILE_LIMIT_GB
     for name, shape, gb, result, _src in measured.COMPILE_POINTS:
         est = point_gb(shape)
-        if gb is not None:
-            ck(f"size:point {name}", abs(est - gb) <= 0.1 * gb, f"estimate {est:.2f} GB, measured {gb} GB ({result})")
-        elif result.startswith("aborted"):
-            ck(f"size:point {name}", est > lim, f"estimate {est:.1f} GB > limit {lim} ({result})")
+        if result == "점 없음":
+            # 재지 않은 꼴: 추정을 보여 줄 뿐이다
+            ck(f"size:no_point {name}", math.isfinite(est), f"estimate {est:.2f} GB (점 없음: {_src})")
+        elif gb is not None:
+            # 추정은 실측보다 낮으면 안 된다(높은 것은 괜찮다). 중단된 점의 값은 하한이고, 한도도 넘어야 한다
+            ok = est >= gb and (est > lim if result.startswith("aborted") else True)
+            ck(f"size:point {name}", ok, f"estimate {est:.2f} GB >= measured {gb} GB ({result}), "
+                                         f"over by {100 * (est / gb - 1):+.1f}%")
         else:
             ck(f"size:point {name}", est <= lim, f"estimate {est:.1f} GB <= limit {lim} ({result})")
     ck("size:head_group_choices", head_group_choices(24, 2) == [1, 2, 3, 4, 6, 12]
@@ -250,33 +257,65 @@ def size_rules(ck):
         s = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None)
         ck(f"size:moss_L{L}_default", s.rung == "default" and s.single_kernel and not s.size_info.get("by_size"),
            json.dumps(s.size_info))
-    # 2048²와 1456² + 텍스트 4096: 크기로 stages + head 묶음. 묶음은 어텐션 호출 하나의 추정이 목표(17 GB) 이하인 가장 작은
-    # 수(16512: head 6씩 4묶음, 20480: head 4씩 6묶음, 12377: head 8씩 3묶음), 컴파일하지 않는다
+    # 2048²와 1456² + 텍스트 4096: 크기로 stages + head 묶음. 묶음은 그 경로의 어텐션 호출 하나 추정이 목표(17 GB) 이하인
+    # 가장 작은 수(빠른 경로 16512: head 8씩 3묶음, 20480: head 4씩 6묶음, 12377: 묶음 1. 일반 경로 16512: head 6씩
+    # 4묶음, 20480: head 2씩 12묶음, 12377: head 12씩 2묶음), 컴파일하지 않는다
+    from nkidnn.spec.planner import stage_gb as _sgb
     tgt = measured.HEAD_GROUP_TARGET_GB
-    for L, want_g in ((16384 + 128, 4), (16384 + 4096, 6), (8281 + 4096, 3)):
-        s = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None)
+    ch = head_group_choices(24, 2)
+    for path, c, cases in (("fast", 41.6, ((16384 + 128, 3), (16384 + 4096, 6), (8281 + 4096, 1))),
+                           ("general", None, ((16384 + 128, 4), (16384 + 4096, 12), (8281 + 4096, 2)))):
+        for L, want_g in cases:
+            inp = PlanInput(tokens=L, batch=1, mask_tail=128)
+            s = plan_block(joint, inp, c, None)
+            info = s.size_info
+            seg = s.segments[0]
+            ck(f"size:moss_{path}_L{L}_stages_by_size_g{want_g}", s.rung == "stages" and info.get("by_size")
+               and [g.kind for g in s.segments] == ["stages"] and seg.head_groups == want_g
+               and info.get("attention_path") == path and info.get("attention_call_gb", 1e9) <= tgt
+               and not info.get("attention_over_target")
+               and any(f[0] == "stages" and f[2].startswith("size_estimate") for f in s.fallbacks),
+               json.dumps(s.describe())[:400])
+            # 묶음 수가 가장 작은지: 하나 덜 나누면(다음으로 작은 G) 목표를 넘는다(G 1이면 더 작은 것이 없다)
+            if ch.index(want_g) > 0:
+                prev = ch[ch.index(want_g) - 1]
+                gb_prev = _sgb("attention2_fm", joint.halves[0], inp, heads=24 // prev, path=path)
+                ck(f"size:moss_{path}_L{L}_smallest_groups", gb_prev > tgt, f"G {prev} would be {gb_prev:.1f} GB")
+            # 틀린 변형: 한도 무한대면 default(컴파일을 시도한다)
+            s_inf = plan_block(joint, inp, c, None, size_limit_gb=float("inf"))
+            ck(f"size:moss_{path}_L{L}_infinite_limit_is_default", s_inf.rung == "default" and s_inf.single_kernel,
+               json.dumps(s_inf.size_info))
+            # 칸을 정해 부르면 크기로 바꾸지 않는다(시험용)
+            s_req = plan_block(joint, inp, c, None, rung="default")
+            ck(f"size:moss_{path}_L{L}_requested_rung_kept", s_req.rung == "default"
+               and any("kept (rung requested)" in n for n in s_req.notes), str(s_req.notes)[:200])
+    # 규칙 6의 끝: 가장 잘게 나눠도 단계 하나가 한도를 넘으면 계획 단계에서 CompileSizeError(무엇이 몇 GB, 한도). 리뷰
+    # 재현 두 꼴: head 24 @ 49152(가장 잘게 12묶음), head 2 @ 65536(묶음 1뿐)
+    two = dataclasses.replace(joint, halves=(dataclasses.replace(joint.halves[0], heads=2, kv_heads=2),
+                                             joint.halves[1]))
+    for name, spec_, L in (("heads24_L49152", joint, 49152), ("heads2_L65536", two, 65536)):
+        try:
+            s = plan_block(spec_, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None)
+            ck(f"size:error_{name}", False, f"planned {s.rung} with {s.size_info}")
+        except CompileSizeError as e:
+            ck(f"size:error_{name}", "estimated at" in str(e) and f"limit {lim:g} GB" in str(e)
+               and "attention2_fm" in str(e), str(e)[:300])
+    # 목표(17)와 한도(36) 사이는 허용하고 기록한다: head 2 @ 28672(묶음 1뿐, 약 32 GB)
+    try:
+        s = plan_block(two, PlanInput(tokens=28672, batch=1, mask_tail=128), 41.6, None)
         info = s.size_info
-        seg = s.segments[0]
-        ck(f"size:moss_L{L}_stages_by_size", s.rung == "stages" and info.get("by_size")
-           and [g.kind for g in s.segments] == ["stages"] and seg.head_groups == want_g
-           and info.get("attention_call_gb", 1e9) <= tgt
-           and any(f[0] == "stages" and f[2].startswith("size_estimate") for f in s.fallbacks),
-           json.dumps(s.describe())[:400])
-        # 묶음 수가 가장 작은지: 하나 덜 나누면(다음으로 작은 G) 목표를 넘는다
-        from nkidnn.spec.planner import head_group_choices as _hgc, stage_gb as _sgb
-        ch = _hgc(24, 2)
-        prev = ch[ch.index(want_g) - 1]
-        ck(f"size:moss_L{L}_smallest_groups", _sgb("attention2_fm", joint.halves[0],
-                                                   PlanInput(tokens=L, batch=1, mask_tail=128), heads=24 // prev) > tgt,
-           f"G {prev} would be {_sgb('attention2_fm', joint.halves[0], PlanInput(tokens=L, batch=1), heads=24 // prev):.1f} GB")
-        # 틀린 변형: 한도 무한대면 default(컴파일을 시도한다)
-        s_inf = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None, size_limit_gb=float("inf"))
-        ck(f"size:moss_L{L}_infinite_limit_is_default", s_inf.rung == "default" and s_inf.single_kernel,
-           json.dumps(s_inf.size_info))
-        # 칸을 정해 부르면 크기로 바꾸지 않는다(시험용), head 묶음을 정해 줄 수 있다
-        s_req = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None, rung="default")
-        ck(f"size:moss_L{L}_requested_rung_kept", s_req.rung == "default"
-           and any("kept (rung requested)" in n for n in s_req.notes), str(s_req.notes)[:200])
+        ck("size:between_target_and_limit_allowed", s.rung == "stages" and s.segments[0].head_groups == 1
+           and info.get("attention_over_target") and tgt < info.get("attention_call_gb", 0) <= lim
+           and any("> target" in n for n in s.notes), json.dumps(info))
+    except CompileSizeError as e:
+        ck("size:between_target_and_limit_allowed", False, f"raised: {str(e)[:200]}")
+    # head 묶음을 정해 주면(시험용) 한도를 넘어도 오류 없이 기록만
+    s = plan_block(joint, PlanInput(tokens=49152, batch=1, mask_tail=128), 41.6, None, rung="stages", head_groups=12)
+    ck("size:requested_groups_over_limit_kept", any("kept (head_groups requested)" in n for n in s.notes),
+       str(s.notes)[-200:])
+    # 한도 무한대면 오류도 없다
+    s = plan_block(joint, PlanInput(tokens=49152, batch=1, mask_tail=128), 41.6, None, size_limit_gb=float("inf"))
+    ck("size:infinite_limit_no_error", s.rung == "default", json.dumps(s.size_info))
     s = plan_block(joint, PlanInput(tokens=4224, batch=1, mask_tail=128), 41.6, None, rung="stages", head_groups=3)
     ck("size:forced_stages_groups", s.rung == "stages" and s.segments[0].head_groups == 3, json.dumps(s.describe())[:300])
     try:

@@ -72,54 +72,108 @@ ATTENTION2_SBUF_SOURCE = (
 # attention2_fm 한 호출이 84 GB를 넘어 중단). 그래서 계획기는 프로그램마다 컴파일 최대 RSS를 추정하고(planner.program_gb),
 # 한도(COMPILE_LIMIT_GB)를 넘으면 컴파일하지 않고 stages 칸 + 어텐션 head 묶음으로 간다.
 #
-# 추정식(COMPILE_SIZE):
-#   attention2_fm 한 호출   gb_per_attn_slot × 코어당 슬롯. 코어당 슬롯 = ceil(B·H·ceil(Lq/q_block) / LNC) × ceil(Lk/k_tile)
-#                           (컴파일 RSS가 코어당 (head, query 단위) × key 타일 수에 비례한다: K2-T6)
-#   토큰 단계 한 호출        gb_per_token × 코어당 토큰 ceil(B·L / LNC) (앞단·뒷단·크로스 절반·FFN이 같다고 둔다)
-#   생성기 프로그램(블록 커널) fused_factor × (그 안 단계들의 합). 장벽 검사 컴파일(실행기가 처음 부를 때 하는 것)의 값이다
-# 상수는 아래 COMPILE_POINTS(실측)로 맞췄다. rules 게이트가 이 점들을 추정식으로 다시 계산해 본다.
+# 추정식(COMPILE_SIZE). 실측보다 낮게 나오는 점이 없게 맞춘다(높은 것은 괜찮다. rules 게이트가 점마다 확인한다):
+#   attention2_fm 한 호출(stages 칸의 단계 하나, head 묶음 하나)
+#       a_path × 코어당 단위 × kt³. 코어당 단위 = ceil(B·H·ceil(Lq/q_block) / LNC), kt = ceil(Lk/k_tile).
+#       a_path = attn_call_fast(빠른 경로, 키 마스크 꼬리 k_tile 이하) | attn_call_general(일반 경로, 또는 빠른 경로라도
+#       마스크 꼬리가 k_tile보다 긴 것: 그 점은 재지 않아서 일반 경로 계수로 높게 잡는다).
+#       K2-T6의 점 9개(N 16512·20480, head 4·8, 빠른·일반 경로, 마스크 0·128·4096)가 단위 × kt³에 비례한다(빠른 경로
+#       4.88e-8~5.04e-8, 일반 경로 6.10e-8~7.06e-8 GB). 슬롯에 비례하는 식(예전 식)은 16512를 1.6배 높게, 일반 경로를
+#       낮게 냈다. 두 길이 밖(N < 16512, N > 20480)은 외삽이다(COMPILE_POINTS의 "점 없음" 줄).
+#   토큰 단계 한 호출
+#       gb_per_token × 코어당 토큰 ceil(B·L / LNC)(앞단 D 3072의 점 하나. 뒷단·크로스 절반·FFN·다른 폭도 같다고 둔다)
+#   생성기 프로그램(블록 커널 하나, 장벽 검사 컴파일 = 실행기가 처음 부를 때 하는 것)
+#       fused_factor × (어텐션 몫 + 토큰 단계들의 합). 어텐션 몫은 max(gb_per_attn_slot × 코어당 슬롯, 위의 한 호출 추정)
+#       (코어당 슬롯 = 코어당 단위 × kt). 결합 블록의 점은 N 8192 하나뿐이라, 그 점에서 어텐션 몫을 슬롯 비례로 크게
+#       잡고(16.0 GB) 배율을 맞췄다. 짧은 길이에서 높게 잡는 쪽이다(N 20480 아래에서는 슬롯 비례 몫이 더 크다).
 COMPILE_LIMIT_GB = 36.0
 # stages 칸의 head 묶음은 위 한도가 아니라 어텐션 호출 하나의 추정이 HEAD_GROUP_TARGET_GB 이하인 가장 작은 묶음 수로
 # 고른다(HEAD_GROUP_TARGET_SOURCE). 묶음을 잘게 해도 실행 비용은 작고 컴파일 시간·메모리는 묶음 크기에 비례한다.
+# 가장 잘게 나눠도 단계 하나의 추정이 COMPILE_LIMIT_GB를 넘으면 계획기가 계획 단계에서 오류(planner.CompileSizeError)를
+# 낸다(컴파일을 시도하지 않는다). 목표와 한도 사이는 허용하고 기록한다(size["attention_over_target"]).
 HEAD_GROUP_TARGET_GB = 17.0
 HEAD_GROUP_TARGET_SOURCE = (
     "2026-12-08 주 세션 판정: 칩에서 확인된 점 attention2_fm head 4 @ N 20480(16 GB, 3.5분)에 맞춘다(head 8은 33 GB, 15분). "
-    "묶음을 잘게 해도 실행 비용은 호출당 약 0.03 ms + v 열 뷰 0.08~0.1 ms뿐이다(K2·K1 측정). 이 목표로 MOSS 16512는 "
-    "head 6씩 4묶음, 20480은 head 4씩 6묶음, 1456² + 텍스트 4096(12377)은 head 8씩 3묶음이다(rules 게이트가 확인)")
+    "묶음을 잘게 해도 실행 비용은 호출당 약 0.03 ms + v 열 뷰 0.08~0.1 ms뿐이다(K2·K1 측정). 경로마다 따로 고른다(rules "
+    "게이트가 확인): MOSS 빠른 경로는 16512가 head 8씩 3묶음, 20480이 head 4씩 6묶음, 12377(1456² + 텍스트 4096)이 묶음 "
+    "1(외삽), 일반 경로는 16512가 head 6씩 4묶음, 20480이 head 2씩 12묶음, 12377이 head 12씩 2묶음")
 COMPILE_SIZE = {
+    "attn_call_fast": 5.1e-8,
+    "attn_call_general": 7.1e-8,
     "gb_per_attn_slot": 1.3e-3,
-    "gb_per_token": 3.5e-4,
+    "gb_per_token": 3.6e-4,
     "fused_factor": 1.43,
     "q_block": 512,
     "k_tile": 128,
 }
 # (이름, 프로그램 꼴 dict, 실측 최대 RSS GB(None이면 재지 않음), 컴파일 결과, 출처)
-#   꼴: kind "attention"(B, H, Lq, Lk, lnc) | "token"(T, lnc) | "block"(B, H, L, n_token_stages, lnc: 셀프 어텐션 하나와
-#   토큰 단계 n개를 담은 생성기 프로그램)
+#   꼴: kind "attention"(B, H, Lq, Lk, lnc, path "fast"|"general", mask_tail) | "token"(T, lnc) | "block"(B, H, L,
+#   n_token_stages, lnc, path, mask_tail, cross_ctx: 셀프 어텐션 하나(cross_ctx가 있으면 key cross_ctx개짜리 크로스
+#   어텐션 하나 더)와 토큰 단계 n개를 담은 생성기 프로그램)
+#   결과가 "aborted above X GB"인 줄의 실측 값은 하한이다(추정이 그 값 이상이어야 한다). 결과가 "점 없음"인 줄은 재지
+#   않은 꼴이다: 추정을 보여 줄 뿐 맞는지 모른다.
 COMPILE_POINTS = (
-    ("attention2_fm head 4, N 20480", {"kind": "attention", "B": 1, "H": 4, "Lq": 20480, "Lk": 20480, "lnc": 2},
+    ("attention2_fm head 4, N 20480, fast", {"kind": "attention", "B": 1, "H": 4, "Lq": 20480, "Lk": 20480, "lnc": 2,
+                                             "path": "fast", "mask_tail": 0},
      16.0, "ok, 3.5 min", "2026-12-08 K2-T6(c1/k2-attn 564f97b) 컴파일 최대 RSS"),
-    ("attention2_fm head 8, N 20480", {"kind": "attention", "B": 1, "H": 8, "Lq": 20480, "Lk": 20480, "lnc": 2},
+    ("attention2_fm head 4, N 20480, general", {"kind": "attention", "B": 1, "H": 4, "Lq": 20480, "Lk": 20480,
+                                                "lnc": 2, "path": "general", "mask_tail": 0},
+     20.0, "ok", "2026-12-08 K2-T6 컴파일 최대 RSS(주 세션 전달)"),
+    ("attention2_fm head 4, N 20480, general + mask 4096", {"kind": "attention", "B": 1, "H": 4, "Lq": 20480,
+                                                            "Lk": 20480, "lnc": 2, "path": "general", "mask_tail": 4096},
+     22.0, "ok", "2026-12-08 K2-T6 컴파일 최대 RSS(주 세션 전달)"),
+    ("attention2_fm head 8, N 20480, fast", {"kind": "attention", "B": 1, "H": 8, "Lq": 20480, "Lk": 20480, "lnc": 2,
+                                             "path": "fast", "mask_tail": 0},
      33.0, "ok, 15 min", "2026-12-08 K2-T6 컴파일 최대 RSS"),
-    ("attention2_fm head 24, N 20480", {"kind": "attention", "B": 1, "H": 24, "Lq": 20480, "Lk": 20480, "lnc": 2},
-     None, "aborted above 84 GB", "2026-12-08 K2-T6(84 GB를 넘어 중단)"),
+    ("attention2_fm head 8, N 20480, general + mask 4096", {"kind": "attention", "B": 1, "H": 8, "Lq": 20480,
+                                                            "Lk": 20480, "lnc": 2, "path": "general", "mask_tail": 4096},
+     45.0, "ok", "2026-12-08 K2-T6 컴파일 최대 RSS(주 세션 전달)"),
+    ("attention2_fm head 4, N 16512, fast", {"kind": "attention", "B": 1, "H": 4, "Lq": 16512, "Lk": 16512, "lnc": 2,
+                                             "path": "fast", "mask_tail": 0},
+     7.0, "ok", "2026-12-08 K2-T6 컴파일 최대 RSS(주 세션 전달)"),
+    ("attention2_fm head 4, N 16512, general + mask 128", {"kind": "attention", "B": 1, "H": 4, "Lq": 16512,
+                                                           "Lk": 16512, "lnc": 2, "path": "general", "mask_tail": 128},
+     10.0, "ok", "2026-12-08 K2-T6 컴파일 최대 RSS(주 세션 전달)"),
+    ("attention2_fm head 8, N 16512, fast + mask 128", {"kind": "attention", "B": 1, "H": 8, "Lq": 16512, "Lk": 16512,
+                                                        "lnc": 2, "path": "fast", "mask_tail": 128},
+     14.0, "ok", "2026-12-08 K2-T6 컴파일 최대 RSS(주 세션 전달)"),
+    ("attention2_fm head 8, N 16512, general + mask 128", {"kind": "attention", "B": 1, "H": 8, "Lq": 16512,
+                                                           "Lk": 16512, "lnc": 2, "path": "general", "mask_tail": 128},
+     20.0, "ok", "2026-12-08 K2-T6 컴파일 최대 RSS(주 세션 전달)"),
+    ("attention2_fm head 24, N 20480, fast", {"kind": "attention", "B": 1, "H": 24, "Lq": 20480, "Lk": 20480, "lnc": 2,
+                                              "path": "fast", "mask_tail": 0},
+     84.0, "aborted above 84 GB", "2026-12-08 K2-T6(84 GB를 넘어 중단)"),
     ("attn_front_fm MOSS (D 3072), N 16512", {"kind": "token", "T": 16512, "lnc": 2},
      2.9, "ok, 61-76 s", "2026-12-08 K1-T8 k1_t8_compile.sh(/usr/bin/time -v)"),
     ("MOSS joint block (block_gen_fm, barrier check), N 8192",
-     {"kind": "block", "B": 1, "H": 24, "L": 8192, "n_token_stages": 3, "lnc": 2},
+     {"kind": "block", "B": 1, "H": 24, "L": 8192, "n_token_stages": 3, "lnc": 2, "path": "fast", "mask_tail": 128},
      29.0, "ok, 1347-1698 s", "2026-12-08 M-T1 moss_trn2_pass.py bcheck(장벽 검사 컴파일)"),
     ("MOSS joint block (block_gen_fm, barrier check), N 4158",
-     {"kind": "block", "B": 1, "H": 24, "L": 4158, "n_token_stages": 3, "lnc": 2},
+     {"kind": "block", "B": 1, "H": 24, "L": 4158, "n_token_stages": 3, "lnc": 2, "path": "fast", "mask_tail": 128},
      None, "ok, 251-265 s", "2026-12-08 M-T1(RSS는 재지 않음)"),
+    ("MOSS joint block, N 8793 (1456² + text 512)",
+     {"kind": "block", "B": 1, "H": 24, "L": 8793, "n_token_stages": 3, "lnc": 2, "path": "fast", "mask_tail": 128},
+     None, "점 없음", "재지 않음. 추정이 한도(36) 바로 아래라 default다"),
+    ("Anima block with cross attention (cross_half_fm), 1024² B2",
+     {"kind": "block", "B": 2, "H": 16, "L": 4096, "n_token_stages": 4, "lnc": 2, "path": "fast", "mask_tail": 0},
+     None, "점 없음", "재지 않음(Anima 블록 커널은 칩에서 컴파일되지만 RSS를 기록하지 않았다)"),
+    ("Anima block, unfused cross (key 640), B4",
+     {"kind": "block", "B": 4, "H": 16, "L": 4096, "n_token_stages": 5, "lnc": 2, "path": "fast", "mask_tail": 0,
+      "cross_ctx": 640},
+     None, "점 없음", "재지 않음. 추정이 한도를 넘어 stages로 간다"),
+    ("token stages other than attn_front_fm D 3072 (attn_back_fm, cross_half_fm, ffn_half_fm, ffn_glu_fm, D 2048)",
+     {"kind": "token", "T": 16512, "lnc": 2},
+     None, "점 없음", "재지 않음. 앞단 D 3072의 토큰당 값을 같이 쓴다"),
 )
 COMPILE_SIZE_SOURCE = (
-    "2026-12-08 L-T6: K2-T6의 attention2_fm 두 점(head 4·8, N 20480: 16 GB, 33 GB)으로 슬롯당 1.3e-3 GB, K1-T8의 앞단 "
-    "N 16512(2.9 GB, 코어당 8256토큰)로 토큰당 3.5e-4 GB, M의 결합 블록 N 8192 장벽 검사 컴파일(29 GB: 어텐션 16.0 + 토큰 "
-    "단계 셋 4.3 = 20.3 GB의 1.43배)로 생성기 배율 1.43. 한도 36 GB는 컴파일이 끝난 가장 큰 실측(33 GB, 15분)에 추정의 "
-    "어긋남(점마다 ±10% 안)만큼 여유를 둔 값이다(인스턴스 메모리 124 GB, 20 GB 이상 컴파일은 bigcompile 잠금으로 하나씩). "
-    "이 한도로 Anima 1024²·1536², MOSS 1024²(텍스트 4096까지)·1456²(텍스트 512까지)는 지금처럼 블록 하나 = 커널 하나이고, "
-    "MOSS 1456² + 텍스트 4096(12377토큰)과 2048²는 stages + head 묶음이다. 뒷단·ffn_glu의 토큰당 값과 2048² 결합 블록은 "
-    "재지 않았다(앞단과 같다고 둔다)")
+    "2026-12-08 L-T6 리뷰 반영: attention2_fm 한 호출은 K2-T6의 점 9개(N 16512·20480, head 4·8, 빠른·일반 경로, 마스크 "
+    "0·128·4096)로 단위 × kt³의 계수를 경로마다 맞췄다(빠른 5.1e-8, 일반 7.1e-8: 점마다 실측 이상, 가장 가까운 점은 "
+    "일반 경로 16512의 +0.6%). 토큰당 3.6e-4 GB는 K1-T8의 앞단 N 16512(2.9 GB, 코어당 8256토큰) 이상이 되게, 생성기 "
+    "배율 1.43은 M의 결합 블록 N 8192 장벽 검사 컴파일(29 GB: 어텐션 몫 16.0 + 토큰 단계 셋 4.4 = 20.4 GB의 1.43배 = "
+    "29.2 GB)로. 한도 36 GB는 컴파일이 끝난 가장 큰 단독 실측(33 GB, 15분)에 여유를 둔 값이다(인스턴스 메모리 124 GB, "
+    "20 GB 이상 컴파일은 bigcompile 잠금으로 하나씩). 이 한도로 Anima 1024²·1536², MOSS 1024²(텍스트 4096까지)·1456²"
+    "(텍스트 512까지)는 지금처럼 블록 하나 = 커널 하나이고, MOSS 1456² + 텍스트 4096(12377토큰)과 2048²는 stages + "
+    "head 묶음이다. 재지 않은 꼴은 COMPILE_POINTS의 \"점 없음\" 줄이다")
 
 
 # ---------------------------------------------------------------- 단계 일정 인자(측정으로 고른 값)

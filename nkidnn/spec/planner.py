@@ -35,9 +35,12 @@
    한도(measured.COMPILE_LIMIT_GB)를 넘으면 컴파일을 시도하지 않고 stages 칸으로 간다(이유 "size_estimate: ..."). 큰
    길이에서는 실패하는 컴파일 시도 자체가 호스트 메모리를 다 쓰기 때문이다. stages 칸에서는 셀프 어텐션을 head 묶음
    G개로 나눠 부른다(Segment.head_groups, 실행기가 run_stages의 call로 넘기는 stage_calls.head_group_call): G는 H의
-   약수이고 LNC 2면 묶음당 head가 짝수인 것 가운데, attention2_fm 한 호출의 추정이 measured.HEAD_GROUP_TARGET_GB(17 GB,
-   칩에서 확인된 head 4 @ N 20480의 크기) 이하인 가장 작은 값이다(묶음 1이면 지금과 호출열이 같다). 묶음을 잘게 해도 실행
-   비용은 작고 컴파일 시간·메모리는 묶음 크기에 비례하기 때문이다. rung 인자로 칸을 정해 부르면 크기로 바꾸지 않는다(시험용).
+   약수이고 LNC 2면 묶음당 head가 짝수인 것 가운데, 그 블록 경로(빠른·일반)의 attention2_fm 한 호출 추정이
+   measured.HEAD_GROUP_TARGET_GB(17 GB, 칩에서 확인된 head 4 @ N 20480의 크기) 이하인 가장 작은 값이다(묶음 1이면 지금과
+   호출열이 같다). 묶음을 잘게 해도 실행 비용은 작고 컴파일 시간·메모리는 묶음 크기에 비례하기 때문이다. 목표와 한도
+   사이는 허용하고 기록한다(size["attention_over_target"]). 가장 잘게 나눠도 단계 하나(어텐션 묶음이든 토큰 단계든)의 추정이
+   한도를 넘으면 맞는 칸이 없으므로 CompileSizeError를 낸다(무엇이 몇 GB로 추정됐고 한도가 얼마인지 적는다). rung 인자로
+   칸을 정해 부르면 크기로 바꾸지 않고, head_groups를 정해 주면 한도를 넘어도 기록만 한다(시험용).
 
 Anima·MOSS 1024²에서 폴백(규칙 3, 4)이 생기면 실패다(판정 12). 호출 쪽이 schedule.fallbacks를 보고 판정한다.
 """
@@ -141,20 +144,54 @@ class BlockSchedule:
 
 # ---------------------------------------------------------------- 컴파일 크기 추정(measured.COMPILE_SIZE)
 
+class CompileSizeError(ValueError):
+    """규칙 6: stages 칸에서 가장 잘게 나눠도 단계 하나의 컴파일 크기 추정이 한도(measured.COMPILE_LIMIT_GB)를 넘는다.
+    맞는 칸이 없으므로 계획 단계에서 멈춘다(컴파일을 시도하지 않는다)."""
+
+
 def _cdiv(a, b):
     return -(-int(a) // int(b))
 
 
+ATTN_PATHS = ("fast", "general")
+
+
+def attn_units(B, H, lq, lnc, size=None):
+    """attention2_fm 한 호출의 코어당 (head, query 블록) 단위: ceil(B·H·ceil(Lq/q_block) / LNC)."""
+    c = size or _measured.COMPILE_SIZE
+    return _cdiv(int(B) * int(H) * _cdiv(lq, c["q_block"]), max(1, int(lnc)))
+
+
 def attn_slots(B, H, lq, lk, lnc, size=None):
-    """attention2_fm 한 호출의 코어당 슬롯: ceil(B·H·ceil(Lq/q_block) / LNC) × ceil(Lk/k_tile)."""
+    """attention2_fm 한 호출의 코어당 슬롯: 코어당 단위 × ceil(Lk/k_tile)."""
     c = size or _measured.COMPILE_SIZE
-    units = int(B) * int(H) * _cdiv(lq, c["q_block"])
-    return _cdiv(units, max(1, int(lnc))) * _cdiv(lk, c["k_tile"])
+    return attn_units(B, H, lq, lnc, c) * _cdiv(lk, c["k_tile"])
 
 
-def attn_call_gb(B, H, lq, lk, lnc, size=None):
+def attn_coef(path, mask_tail=0, size=None):
+    """한 호출 추정의 계수: 빠른 경로이고 키 마스크 꼬리가 k_tile 이하면 attn_call_fast, 아니면 attn_call_general(빠른
+    경로의 긴 마스크 꼬리는 재지 않았다: 일반 경로 계수로 높게 잡는다)."""
     c = size or _measured.COMPILE_SIZE
-    return c["gb_per_attn_slot"] * attn_slots(B, H, lq, lk, lnc, c)
+    if path not in ATTN_PATHS:
+        raise ValueError(f"attention path must be one of {ATTN_PATHS}, got {path!r}")
+    if path == "fast" and int(mask_tail) <= c["k_tile"]:
+        return c["attn_call_fast"]
+    return c["attn_call_general"]
+
+
+def attn_call_gb(B, H, lq, lk, lnc, size=None, path="general", mask_tail=0):
+    """attention2_fm 한 호출(단독 컴파일: stages 칸의 단계, head 묶음 하나)의 컴파일 최대 RSS 추정(GB):
+    a_path × 코어당 단위 × ceil(Lk/k_tile)³ (measured.COMPILE_SIZE)."""
+    c = size or _measured.COMPILE_SIZE
+    kt = _cdiv(lk, c["k_tile"])
+    return attn_coef(path, mask_tail, c) * attn_units(B, H, lq, lnc, c) * kt ** 3
+
+
+def attn_program_gb(B, H, lq, lk, lnc, size=None, path="general", mask_tail=0):
+    """생성기 프로그램 안 attention2_fm의 몫(배율 전): max(슬롯 비례 몫, 한 호출 추정)."""
+    c = size or _measured.COMPILE_SIZE
+    return max(c["gb_per_attn_slot"] * attn_slots(B, H, lq, lk, lnc, c),
+               attn_call_gb(B, H, lq, lk, lnc, c, path, mask_tail))
 
 
 def token_call_gb(T, lnc, size=None):
@@ -162,31 +199,50 @@ def token_call_gb(T, lnc, size=None):
     return c["gb_per_token"] * _cdiv(T, max(1, int(lnc)))
 
 
-def stage_gb(kernel, h, inp, heads=None, size=None):
-    """단계 커널 한 호출의 컴파일 최대 RSS 추정(GB). heads: attention2_fm을 head 묶음으로 부를 때 묶음당 head 수."""
+def _attn_lk_mask(h, inp):
+    """attention2_fm 단계의 key 길이와 마스크 꼬리(셀프: 토큰과 inp.mask_tail, 크로스: context, 마스크 없음)."""
+    return (inp.tokens, int(inp.mask_tail)) if h.kind == "self" else (inp.n_ctx, 0)
+
+
+def stage_gb(kernel, h, inp, heads=None, size=None, path="general"):
+    """단계 커널 한 호출의 컴파일 최대 RSS 추정(GB). heads: attention2_fm을 head 묶음으로 부를 때 묶음당 head 수.
+    path: attention2_fm의 경로("fast" | "general". 모르면 높게 잡는 "general")."""
     if kernel == "attention2_fm":
-        lk = inp.tokens if h.kind == "self" else inp.n_ctx
-        return attn_call_gb(inp.batch, h.heads if heads is None else heads, inp.tokens, lk, inp.lnc, size)
+        lk, mt = _attn_lk_mask(h, inp)
+        return attn_call_gb(inp.batch, h.heads if heads is None else heads, inp.tokens, lk, inp.lnc, size, path, mt)
     return token_call_gb(inp.tokens * inp.batch, inp.lnc, size)
 
 
-def program_gb(halves, inp, size=None):
-    """생성기 프로그램 하나(절반들의 단계를 모두 담은 block_gen_fm 호출)의 컴파일 최대 RSS 추정(GB)."""
+def program_gb(halves, inp, size=None, self_path="general", cross_path="general"):
+    """생성기 프로그램 하나(절반들의 단계를 모두 담은 block_gen_fm 호출)의 컴파일 최대 RSS 추정(GB):
+    fused_factor × (어텐션 몫 + 토큰 단계들). self_path / cross_path: 셀프 / 비융합 크로스 attention2_fm의 경로."""
     c = size or _measured.COMPILE_SIZE
-    return c["fused_factor"] * sum(stage_gb(k, h, inp, size=c) for h in halves for k in half_stages(h))
+    tot = 0.0
+    for h in halves:
+        for k in half_stages(h):
+            if k == "attention2_fm":
+                lk, mt = _attn_lk_mask(h, inp)
+                tot += attn_program_gb(inp.batch, h.heads, inp.tokens, lk, inp.lnc, c,
+                                       self_path if h.kind == "self" else cross_path, mt)
+            else:
+                tot += token_call_gb(inp.tokens * inp.batch, inp.lnc, c)
+    return c["fused_factor"] * tot
 
 
 def point_gb(shape, size=None):
-    """measured.COMPILE_POINTS의 꼴 하나의 추정(GB). rules 게이트가 실측과 대조한다."""
+    """measured.COMPILE_POINTS의 꼴 하나의 추정(GB). rules 게이트가 실측과 대조한다(추정 >= 실측)."""
     c = size or _measured.COMPILE_SIZE
+    path, mt = shape.get("path", "general"), shape.get("mask_tail", 0)
     if shape["kind"] == "attention":
-        return attn_call_gb(shape["B"], shape["H"], shape["Lq"], shape["Lk"], shape["lnc"], c)
+        return attn_call_gb(shape["B"], shape["H"], shape["Lq"], shape["Lk"], shape["lnc"], c, path, mt)
     if shape["kind"] == "token":
         return token_call_gb(shape["T"], shape["lnc"], c)
     if shape["kind"] == "block":
-        T = shape["B"] * shape["L"]
-        return c["fused_factor"] * (attn_call_gb(shape["B"], shape["H"], shape["L"], shape["L"], shape["lnc"], c)
-                                    + shape["n_token_stages"] * token_call_gb(T, shape["lnc"], c))
+        B, H, L, lnc = shape["B"], shape["H"], shape["L"], shape["lnc"]
+        att = attn_program_gb(B, H, L, L, lnc, c, path, mt)
+        if shape.get("cross_ctx"):
+            att += attn_program_gb(B, H, L, shape["cross_ctx"], lnc, c, path, 0)
+        return c["fused_factor"] * (att + shape["n_token_stages"] * token_call_gb(B * L, lnc, c))
     raise ValueError(f"unknown compile point kind {shape['kind']!r}")
 
 
@@ -200,16 +256,17 @@ def head_group_choices(n_heads, lnc):
     return out
 
 
-def choose_head_groups(h, inp, target_gb, size=None):
-    """셀프 어텐션 절반 h를 stages로 부를 때의 head 묶음 수: 한 호출의 추정이 target_gb(measured.HEAD_GROUP_TARGET_GB) 이하인
-    가장 작은 G. 없으면 가장 큰 G(그래도 넘는다). -> (G, 묶음당 한 호출의 추정 GB)."""
+def choose_head_groups(h, inp, target_gb, size=None, path="general"):
+    """셀프 어텐션 절반 h를 stages로 부를 때의 head 묶음 수: 그 경로(path)의 한 호출 추정이 target_gb
+    (measured.HEAD_GROUP_TARGET_GB) 이하인 가장 작은 G. 없으면 가장 큰 G(가장 잘게. 그래도 넘는다).
+    -> (G, 묶음당 한 호출의 추정 GB)."""
     choices = head_group_choices(h.heads, inp.lnc)
     for g in choices:
-        gb = stage_gb("attention2_fm", h, inp, heads=h.heads // g, size=size)
+        gb = stage_gb("attention2_fm", h, inp, heads=h.heads // g, size=size, path=path)
         if gb <= target_gb:
             return g, gb
     g = choices[-1]
-    return g, stage_gb("attention2_fm", h, inp, heads=h.heads // g, size=size)
+    return g, stage_gb("attention2_fm", h, inp, heads=h.heads // g, size=size, path=path)
 
 
 # ---------------------------------------------------------------- 단계별 SBUF 미리 보기
@@ -402,9 +459,11 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
 
     # 컴파일 크기(규칙 6): 생성기 프로그램 하나라도 한도를 넘으면 컴파일하지 않고 stages로
     size = {"limit_gb": limit}
+    spath = "fast" if s_max is not None else "general"
+    cpath = "fast" if c_max is not None else "general"
     progs = [g for g in groups if not (g and g[0] == "compiler")]
     if rung != "stages" and progs:
-        est = max(program_gb([halves[i] for i in g], inp, table.COMPILE_SIZE) for g in progs)
+        est = max(program_gb([halves[i] for i in g], inp, table.COMPILE_SIZE, spath, cpath) for g in progs)
         size["program_gb"] = round(est, 2)
         if est > limit and not requested:
             why = (f"size_estimate: {rung} program {est:.1f} GB > limit {limit:g} GB "
@@ -428,17 +487,43 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
             size["head_groups_requested"] = n_groups
         elif selfs:
             target = float(table.HEAD_GROUP_TARGET_GB)
-            n_groups, gb = choose_head_groups(selfs[0], inp, target, table.COMPILE_SIZE)
+            n_groups, gb = choose_head_groups(selfs[0], inp, target, table.COMPILE_SIZE, spath)
             size["attention_call_gb"] = round(gb, 2)
+            size["attention_path"] = spath
             size["head_group_target_gb"] = target
             if gb > target:
+                # 목표와 한도 사이는 허용하고 기록한다(한도를 넘는 것은 아래에서 오류)
+                size["attention_over_target"] = True
                 notes.append(f"size_estimate: attention2_fm with {selfs[0].heads // n_groups} heads per group is still "
                              f"{gb:.1f} GB > target {target:g} GB")
-        stage_max = max((stage_gb(k, h, inp, heads=(h.heads // n_groups if k == "attention2_fm" and h.kind == "self"
-                                                    else None), size=table.COMPILE_SIZE)
-                         for i in kernel_halves for h in (halves[i],) for k in half_stages(h)), default=0.0)
+        ests = []                # (추정 GB, 절반 번호, 커널, 한 호출의 head 수, 경로)
+        for i in kernel_halves:
+            h = halves[i]
+            for k in half_stages(h):
+                path = (spath if h.kind == "self" else cpath) if k == "attention2_fm" else None
+                hh = (h.heads // n_groups if h.kind == "self" else h.heads) if k == "attention2_fm" else None
+                ests.append((stage_gb(k, h, inp, heads=hh, size=table.COMPILE_SIZE, path=path or "general"),
+                             i, k, hh, path))
+        worst = max(ests, default=None, key=lambda e: e[0])
+        stage_max = worst[0] if worst else 0.0
         size["stage_gb"] = round(stage_max, 2)
         size["head_groups"] = n_groups
+        if stage_max > limit:
+            gb, i, k, hh, path = worst
+            if k != "attention2_fm":
+                what = f"half {i} {k} (head groups do not split it)"
+            elif halves[i].kind == "self":
+                finest = head_group_choices(halves[i].heads, inp.lnc)[-1]
+                what = (f"half {i} {k} ({path} path, {hh} heads per call, {n_groups} head group(s); the finest "
+                        f"grouping of {halves[i].heads} heads at lnc {inp.lnc} is {finest} group(s))")
+            else:
+                what = f"half {i} {k} ({path} path, cross attention is not split into head groups)"
+            msg = (f"compile size: on the stages rung {what} is estimated at {gb:.1f} GB > limit {limit:g} GB "
+                   f"(measured.COMPILE_SIZE; tokens {inp.tokens}, batch {inp.batch}, lnc {inp.lnc}, mask tail "
+                   f"{inp.mask_tail})")
+            if head_groups is None:
+                raise CompileSizeError(msg + ". No rung fits under the limit; compiling is not attempted")
+            notes.append(msg + ", kept (head_groups requested)")
         if n_groups > 1 and selfs:
             notes.append(f"stages: self attention in {n_groups} head groups of {selfs[0].heads // n_groups}")
     elif head_groups is not None and int(head_groups) != 1:

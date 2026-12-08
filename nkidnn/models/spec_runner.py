@@ -38,8 +38,9 @@ NCC_IBIR229)로 멈추면 그 (명세, 형상)을 다음 칸으로 내리고 블
 컴파일 크기(planner 규칙 6): 큰 길이에서는 실패하는 컴파일 시도 자체가 호스트 메모리를 다 쓰므로, 계획기가 추정
 (measured.COMPILE_SIZE)이 한도를 넘는 블록을 처음부터 stages 칸 + 셀프 어텐션 head 묶음 G로 둔다. 실행기는 그 구간을
 run_stages(call=stage_calls.head_group_call)로 부르고(G 1이면 call 없이, 지금과 같은 호출열), 고른 칸·이유·G를
-size_events와 칸 표(source size_estimate: 기록만, 다음 실행도 계획기가 다시 계산한다)에 남긴다. size_limit_gb로 한도를
-바꿀 수 있다(시험용).
+size_events와 칸 표(source size_estimate: 내려가기 기록과 다른 파일, 기록만, 다음 실행도 계획기가 다시 계산한다)에
+남긴다. 가장 잘게 나눠도 단계 하나가 한도를 넘으면 계획기가 planner.CompileSizeError를 낸다(일정을 만들 때). size_limit_gb로
+한도를 바꿀 수 있다(시험용).
 """
 
 import dataclasses
@@ -146,32 +147,40 @@ class RungTable:
 
     source "descent": 실행 중 컴파일이 SBUF 할당 실패로 멈춰 내려간 칸. 다음 실행은 실패하는 컴파일 없이 그 칸으로 간다(get).
     source "size_estimate": 계획기가 컴파일 크기 추정으로 고른 칸(stages)과 head 묶음 수. 기록만 하고 get은 돌려주지
-    않는다: 추정식(measured.COMPILE_SIZE)은 커널 소스 해시에 들어가지 않으므로, 식이 바뀌면 계획기가 다시 계산해야 한다."""
+    않는다: 추정식(measured.COMPILE_SIZE)은 커널 소스 해시에 들어가지 않으므로, 식이 바뀌면 계획기가 다시 계산해야 한다.
+
+    출처마다 파일이 따로다(descent는 <해시>.json, 그 밖은 <해시>.<출처>.json): 같은 키에 크기 기록이 내려가기 기록을
+    덮어쓰면 get이 내려간 칸을 잃는다(리뷰 재현)."""
+
+    SOURCES = ("descent", "size_estimate")
 
     def __init__(self, root=None):
         self.root = os.path.expanduser(root or os.environ.get("NKIDNN_RUNG_DIR", "~/.cache/nkidnn/rungs"))
 
-    def _path(self, key):
+    def _path(self, key, source="descent"):
+        if source not in self.SOURCES:
+            raise ValueError(f"source must be one of {self.SOURCES}, got {source!r}")
         h = hashlib.sha256(repr((tuple(key), kernel_sources_hash())).encode()).hexdigest()
-        return os.path.join(self.root, h + ".json")
+        return os.path.join(self.root, h + (".json" if source == "descent" else f".{source}.json"))
 
-    def read(self, key):
-        """기록 전체(dict) 또는 None."""
+    def read(self, key, source="descent"):
+        """그 출처의 기록 전체(dict) 또는 None."""
         try:
-            with open(self._path(key)) as f:
+            with open(self._path(key, source)) as f:
                 return json.load(f)
         except (OSError, ValueError):
             return None
 
     def get(self, key):
-        d = self.read(key)
+        """내려간 칸(descent 기록만) -> (칸, 이유) 또는 None. 예전 판이 descent 파일에 남긴 크기 기록은 무시한다."""
+        d = self.read(key, "descent")
         if not d or d.get("source", "descent") != "descent" or "rung" not in d:
             return None
         return d["rung"], d.get("reason", "")
 
     def put(self, key, rung, reason, source="descent", **extra):
         os.makedirs(self.root, exist_ok=True)
-        path = self._path(key)
+        path = self._path(key, source)
         tmp = path + f".tmp{os.getpid()}"
         with open(tmp, "w") as f:
             json.dump({"rung": rung, "reason": reason, "source": source, "key": list(key), **extra,

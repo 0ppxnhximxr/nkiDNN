@@ -691,8 +691,10 @@ def cmd_hostgate(a):
                 오면 다시 검사한다.
       diag:*    diag_blocks를 준 진단 모드가 블록 28개를 다 돌리고 고른 블록만 진단 길(단계 커널)로 보낸다.
       kwargs:*  kernelized의 attention_fm·ffn_half_fm이 키워드 인자 이름을 검사한다(틀린 이름은 TypeError).
-      size:*    MOSS 꼴 N 16512: 계획기가 크기 추정으로 stages + head 묶음 2를 고르고, 생성기 컴파일을 부르지 않고, run_stages에
-                묶음 call을 넘기고, 디스크 표에 size_estimate 기록(get은 무시)을 남긴다. N 4224는 default."""
+      size:*    MOSS 꼴 N 16512: 계획기가 크기 추정으로 stages + 경로별 head 묶음(빠른 3, 일반 4)을 고르고, 생성기 컴파일을
+                부르지 않고, run_stages에 묶음 call을 넘기고, 디스크 표에 size_estimate 기록(get은 무시)을 남긴다. 크기
+                기록과 내려가기 기록은 같은 키에서 서로 덮지 않는다. N 4224는 default.
+      anima_size:*  Anima 1024²의 칸 선택이 그대로(배치 1 default, 배치 2는 아는 구성 표의 칸, size_events 없음)."""
     from torch import nn
 
     from nkidnn.kernels.attention import attention_fm as raw_attention_fm
@@ -903,6 +905,10 @@ def cmd_hostgate(a):
             def half_tensors(self, i, h, half_spec, mods, context_kv):
                 return {n: self.t[n] for n in glu_names[h]}
 
+        class MossGeneralFake(MossFake):
+            def self_score_max(self, i):
+                return None
+
         seen_calls = []
         orig_stages = srm.run_stages
 
@@ -917,20 +923,47 @@ def cmd_hostgate(a):
             calls.clear()
             r.run_blocks(torch.zeros(1, 16512), 1, None, None, None, n_ctx=0)
             sch = r.schedules(16512, 1, 0)
-            # head 6씩 4묶음(어텐션 호출 하나 16.6 GB <= 목표 17 GB)
-            ck("size:L16512_stages_g4", all(s.rung == "stages" and s.segments[0].head_groups == 4 for s in sch),
+            # 빠른 경로: head 8씩 3묶음(어텐션 호출 하나 14.5 GB <= 목표 17 GB)
+            ck("size:L16512_fast_stages_g3", all(s.rung == "stages" and s.segments[0].head_groups == 3 for s in sch),
                [(s.rung, s.segments[0].head_groups) for s in sch])
             ck("size:no_generator_compile_call", not calls, f"block_gen_fm calls {len(calls)}")
             ck("size:stage_call_has_groups", len(seen_calls) == 3
-               and all(getattr(c, "head_groups", None) == 4 for c in seen_calls),
+               and all(getattr(c, "head_groups", None) == 3 for c in seen_calls),
                [getattr(c, "head_groups", None) for c in seen_calls])
-            ck("size:events_recorded", len(r.size_events) == 3 and all(e["head_groups"] == 4 for e in r.size_events),
+            ck("size:events_recorded", len(r.size_events) == 3 and all(e["head_groups"] == 3 for e in r.size_events),
                r.size_events[:1])
-            rec = table.read(sch[0].key)
+            rec = table.read(sch[0].key, "size_estimate")
             ck("size:disk_record", rec is not None and rec.get("source") == "size_estimate"
-               and rec.get("head_groups") == 4 and rec.get("rung") == "stages"
+               and rec.get("head_groups") == 3 and rec.get("rung") == "stages"
                and str(rec.get("reason", "")).startswith("size_estimate"), rec)
-            ck("size:disk_record_not_a_descent", table.get(sch[0].key) is None, "get() must ignore size records")
+            ck("size:disk_record_not_a_descent", table.get(sch[0].key) is None and table.read(sch[0].key) is None,
+               "get() must ignore size records")
+            # 일반 경로(상수 None): 경로마다 묶음을 따로 고른다 -> head 6씩 4묶음
+            rg = srm.SpecRunner(MossGeneralFake(), barrier_check=False, rung_table=srm.RungTable(
+                tempfile.mkdtemp(prefix="nkidnn_rungs_hostgate_")))
+            rg.block_fn = fake_block
+            seen_calls.clear()
+            rg.run_blocks(torch.zeros(1, 16512), 1, None, None, None, n_ctx=0)
+            ck("size:L16512_general_stages_g4", all(s.rung == "stages" and s.segments[0].head_groups == 4
+                                                    for s in rg.schedules(16512, 1, 0))
+               and all(getattr(c, "head_groups", None) == 4 for c in seen_calls),
+               [(s.rung, s.segments[0].head_groups) for s in rg.schedules(16512, 1, 0)])
+            # 출처마다 따로 저장(리뷰 재현: 내려가기 기록 뒤에 크기 기록을 쓰면 get이 None이 됐다). 같은 키에 descent
+            # "split"을 두고 실행기가 크기로 stages를 고르게 하면, 크기 기록이 남고 get은 그대로 "split"이다
+            key16 = sch[0].key
+            t2 = srm.RungTable(tempfile.mkdtemp(prefix="nkidnn_rungs_hostgate_"))
+            t2.put(key16, "split", "test descent")
+            r2s = srm.SpecRunner(MossFake(), barrier_check=False, rung_table=t2)
+            s2 = r2s.schedules(16512, 1, 0)[0]
+            rec2 = t2.read(key16, "size_estimate")
+            ck("size:descent_kept_after_size_record", s2.rung == "stages"
+               and s2.size_info.get("rung_before_size") == "split" and t2.get(key16) == ("split", "test descent")
+               and rec2 is not None and rec2.get("rung") == "stages",
+               f"get {t2.get(key16)} size {None if rec2 is None else rec2.get('rung')}")
+            t2.put(key16, "relaxed", "test descent 2")          # 반대 순서: 크기 기록 뒤의 내려가기 기록
+            rec3 = t2.read(key16, "size_estimate")
+            ck("size:size_record_kept_after_descent", t2.get(key16) == ("relaxed", "test descent 2")
+               and rec3 is not None and rec3.get("head_groups") == 3, f"get {t2.get(key16)}")
             # 크기 한도 안(N 4224)이면 default, generator 호출, run_stages 안 탄다
             seen_calls.clear()
             calls.clear()
@@ -950,8 +983,48 @@ def cmd_hostgate(a):
         finally:
             srm.run_stages = orig_stages
 
+    def sec_anima_size():
+        """Anima 1024²(배치 1·2, bf16·fp32 잔차)의 칸 선택은 크기 추정식이 바뀌어도 그대로다: 통과(배치 1)는 default이고
+        블록 커널 28번(stages 안 탐), 배치 2는 이미 아는 구성 표의 칸(bf16 split, fp32 default), size_events 없음."""
+        import dataclasses as _dc
+
+        from nkidnn.spec import measured as _ms
+        from nkidnn.spec.planner import shape_key as _sk
+
+        class AnimaFp32(FakeWiring):
+            def __init__(self):
+                super().__init__()
+                self.spec = _dc.replace(self.spec, residual="fp32")
+        orig_stages = srm.run_stages
+        stage_runs = []
+
+        def fake_stages(x, spec, plan, **kw):
+            stage_runs.append(1)
+            return x
+        srm.run_stages = fake_stages
+        try:
+            for name, wiring in (("bf16", FakeWiring()), ("fp32", AnimaFp32())):
+                r = srm.SpecRunner(wiring, barrier_check=False)
+                r.block_fn = fake_block
+                calls.clear()
+                stage_runs.clear()
+                r.run_blocks(x_T, 1, None, None, None, n_ctx=512)
+                s1, s2 = r.schedules(L, 1, 512), r.schedules(L, 2, 512)
+                from nkidnn.spec.planner import PlanInput as _PI
+                k2 = _ms.known_rungs().get(_sk(wiring.spec, _PI(tokens=L, batch=2, lnc=2, n_ctx=512)))
+                want2 = k2[0] if k2 else "default"
+                ck(f"anima_size:{name}_B1_default_B2_{want2}_no_size_events",
+                   all(s.rung == "default" and s.single_kernel and not s.size_info.get("by_size") for s in s1)
+                   and all(s.rung == want2 and not s.size_info.get("by_size") for s in s2)
+                   and not r.size_events and len(calls) == 28 and not stage_runs,
+                   f"B1 rungs {sorted({s.rung for s in s1})} B2 rungs {sorted({s.rung for s in s2})} size_events "
+                   f"{len(r.size_events)} block calls {len(calls)} stage runs {len(stage_runs)} program_gb B1 "
+                   f"{s1[0].size_info.get('program_gb')} B2 {s2[0].size_info.get('program_gb')}")
+        finally:
+            srm.run_stages = orig_stages
+
     for sec_name, sec in (("mask", sec_mask), ("mask_private", sec_mask_private), ("diag", sec_diag),
-                          ("kwargs", sec_kwargs), ("size", sec_size)):
+                          ("kwargs", sec_kwargs), ("size", sec_size), ("anima_size", sec_anima_size)):
         try:
             sec()
         except Exception as e:  # noqa: BLE001 (시험이 예외로 멈추면 그 절을 실패로 적고 다음 절로)
