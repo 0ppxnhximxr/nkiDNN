@@ -7,14 +7,15 @@
 
 구성: "<bench front 문제>|G=3[|tail=128|pads=50/..][|rms]"(proj=qkv 셀프, v 토큰 우선).
     한 번에: 앞단 -> attention2_fm(head 전부) -> 뒷단
-    묶음:    앞단 -> split.head_group_views -> attention2_fm x G(묶음마다 heads = B*H/G) -> split.join_head_groups -> 뒷단
+    묶음:    앞단 -> head_group_views -> attention2_fm x G(묶음마다 heads = B*H/G) -> join_head_groups -> 뒷단
+             (nkidnn/spec/head_groups.py)
     어텐션은 일반 경로(score_max None)이고, key_mask·mask_tail은 두 경로에 같게 준다. 뒷단의 gate와 W_o는 seed 고정 난수다.
 판정: 이은 어텐션 출력과 뒷단 출력이 모두 한 번에 부른 경로와 바이트 동일이면 PASS.
     칩에서는 텐서가 neuron 장치에 있는 채로 뷰를 만든다(q·k 행 뷰, v 열 뷰를 커널에 그대로 넘긴다).
     시뮬레이터는 NumPy 뷰를 연속 배열로 바꿔 넘긴다(뷰의 의미는 같다. 칩의 뷰 동작은 칩에서 본다).
 --time(칩): 묶음 0의 attention2_fm 호출 시간을 v 열 뷰 그대로와 미리 .contiguous()로 만든 v로 번갈아 잰다(sync 포함,
     호스트 시간, 반복 중앙값). 런타임이 연속이 아닌 입력을 속으로 복사하는지 본다. join_head_groups 시간도 잰다.
-변이 RED: split.py를 고친 사본 트리로 --expect fail(묶음 순서 바꾸기, head 경계를 하나 밀기).
+변이 RED: nkidnn/spec/head_groups.py를 고친 사본 트리로 --expect fail(묶음 순서 바꾸기, head 경계를 하나 밀기).
 """
 
 import argparse
@@ -107,7 +108,7 @@ def chain(spec, mode, do_time, lnc):
     from nkidnn.bench.refs import bf
     from nkidnn.kernels.attention2 import attention2_fm
     from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm, attn_tile_weight
-    from nkidnn.kernels.split import head_group_views, join_head_groups
+    from nkidnn.spec.head_groups import head_group_views, join_head_groups
     prob, G, opts = parse_spec(spec)
     p = parse("front:" + prob)
     m = driver_module("front")
