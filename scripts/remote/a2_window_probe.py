@@ -17,7 +17,7 @@ lo20(score_max = C' - 20: 넘치게 한 틀린 변형), hi40(C' + 40: 밑넘치�
 입력(head마다 같은 구조, 결정적 seed). 각 head에 정규 직교 기저 e1, e2, 나머지를 두고
   키: k_j = e2 + 잡음(나머지 방향). 키 j0 하나만 e1 성분 1을 더 갖는다.
   보통 query: 잡음(나머지 방향)만. 점수는 표준편차 약 1.4.
-  특수 query(위치는 SPECIAL, GpSimd가 exp를 맡는 열(unit 안 492~511)과 Scalar Engine 열, 128-query 꼬리 unit을 섞는다):
+  특수 query(위치는 special_positions: GpSimd가 exp를 맡는 열(512열 unit은 492~511)과 Scalar Engine 열, 마지막 두 unit을 섞는다):
     upP{X}  q = c e1: 키 j0만 점수 C' + X(초과 X), 나머지 0. 분모 약 e^X.
     upA{X}  q = c e2: 모든 키가 점수 C' + X. 분모 = N e^X(분모 쪽 한계 88.72 - ln N를 직접 잰다).
     loF{L}  q = c e2: 모든 키가 같은 점수 L + C' - ln N. log 분모 = L. P = e^(L - ln N)이라 밑넘침이 L 약 -87 + ln N.
@@ -70,23 +70,47 @@ DEFAULT_INPUTS = (["normal"] + [f"upP{x}" for x in UP_PEAK] + [f"upA{x}" for x i
                   + [f"vB{v}_{x}" for v, x in V_BIG])
 
 
+def unit_layout(N, qb=512):
+    """attention2_fm 기본의 query unit (시작, 너비). N이 qb의 배수가 아니면 unit 수는 그대로 두고 query 128개 묶음을 고르게
+    나눈다(q_balance, K2-T8: 4224 = 6 x 512 + 3 x 384)."""
+    qb = min(qb, -(-N // 128) * 128)
+    nqb = -(-N // qb)
+    starts = [b * qb for b in range(nqb)]
+    widths = [min(qb, N - x) for x in starts]
+    if nqb >= 2 and N % qb != 0 and qb % 128 == 0:
+        per, extra = divmod(-(-N // 128), nqb)
+        counts = [per + 1] * extra + [per] * (nqb - extra)
+        starts = [sum(counts[:b]) * 128 for b in range(nqb)]
+        widths = [min(c * 128, N - x) for c, x in zip(counts, starts)]
+    return list(zip(starts, widths))
+
+
+def gp_of(w, gp_cols=20):
+    """attention2_fm A2Shape.gp_of: 256열 미만은 0, 512열 미만은 너비에 비례(반올림), 512열은 gp_cols."""
+    if w < 256:
+        return 0
+    return gp_cols if w >= 512 else max(1, (gp_cols * w + 256) // 512)
+
+
 def special_positions(N, n_valid):
-    """특수 query 위치: unit(512) 0·1의 Scalar Engine 열과 GpSimd 열(unit 안 492~511), 꼬리 unit, 끝."""
+    """특수 query 위치: unit 0·1의 Scalar Engine 열과 GpSimd 열(unit의 마지막 gp_of(너비)열), 마지막 두 unit의 앞·가운데와
+    GpSimd 열 처음·끝, 끝."""
     pos = [5, 100, 300, 495, 500, 511, 517, 900, 1020, 1023]
-    if N % 512:
-        t0 = N - N % 512
-        pos += [t0 + 3, t0 + (N % 512) // 2]
+    for u0, w in unit_layout(N)[-2:]:
+        pos += [u0 + 3, u0 + w // 2]
+        g = gp_of(w)
+        if g:
+            pos += [u0 + w - g - 1, u0 + w - g, u0 + w - 1]
     pos += [N // 2 + 7, n_valid - 1]
     return sorted({p for p in pos if 0 <= p < n_valid})
 
 
 def gp_columns(N):
-    """GpSimd가 exp를 맡는 query 위치(attention2_fm 기본: gp_cols 20, unit 너비 >= 256일 때 unit의 마지막 20열)."""
+    """GpSimd가 exp를 맡는 query 위치(attention2_fm 기본: gp_cols 20, unit의 마지막 gp_of(너비)열)."""
     cols = set()
-    for u0 in range(0, N, 512):
-        w = min(512, N - u0)
-        if w >= 256:
-            cols.update(range(u0 + w - 20, u0 + w))
+    for u0, w in unit_layout(N):
+        g = gp_of(w)
+        cols.update(range(u0 + w - g, u0 + w))
     return cols
 
 

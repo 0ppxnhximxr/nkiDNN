@@ -183,6 +183,20 @@ exp 오프셋을 실행 중 입력으로(score_bias, K2-T3. 기본은 꺼짐)
     커널 안에 "C >= 상한"을 가정한 clamp나 assert는 없다(C'를 올림하는 것뿐). 호스트 쪽의 attention.choose_score_max
     (창 59, C = 상한)와 attention.check_denominators(high=70)는 예전 약속을 따른다(위쪽 초과가 크면 log 분모가 70을 넘을 수
     있다).
+
+길이가 512·16의 배수가 아닐 때(K2-T8: MOSS 1024^2 = 4096 이미지 토큰 + 텍스트 버킷)
+    query: unit 수(cdiv(Tq, 512))는 그대로 두고 query 128개 묶음을 unit에 고르게 나눈다(q_balance). 4224는 예전 8 x 512 +
+        128에서 6 x 512 + 3 x 384. 128열 꼬리 unit은 GpSimd 몫이 없고 exp 명령이 작아 Scalar Engine이 묶었다. 512보다 좁은
+        unit의 GpSimd 몫은 너비에 비례한다(384열 15, 256열 10).
+    key: 나머지가 작으면(0 < key 타일 수 % 목표 < 목표/2) 블록 수를 몫으로 두고 고르게 키운다(33타일 17 + 16). 나머지가
+        크면 예전 그대로다(40타일은 16+16+8이 20+20보다 0.9% 빨랐다).
+    칩(head 24, 논리 코어 1, nrtpy device, 피크 대비): 4224 86.1 -> 91.8%, 4224 + 키 마스크 86.2 -> 91.8%, 4352 87.5 ->
+        91.9%, 4608 92.2 -> 93.3%, 일반 경로 4224 43.0 -> 45.5%. 4096, 5120, 6144, 8192와 Anima 꼴은 명령열이 그대로다.
+    남은 차이(4096^2는 94.4%): 384열 unit의 슬롯이 약 370~390 ns로 Tensor Engine 하한(335 ns)보다 길다(512열 unit은 443 ns로
+        하한). 세 엔진(Tensor, Scalar, GpSimd)이 모두 98% 안팎으로 바쁘고, 좁은 unit의 GpSimd 몫(9~15열)과 GpSimd 열을 읽는
+        MM2의 지연(+2 슬롯)을 바꾼 변형 다섯은 차이가 없었다(±0.05%). 명령당 고정 비용(Scalar Engine exp 약 51 ns, GpSimd
+        exp 약 400 ns)이 unit 너비와 함께 줄지 않는 것이 원인으로 보인다(추론, 프로파일에서 384열 exp [369 x 2]의 길이가
+        790 ns = 슬롯당 395 ns).
 """
 
 import math
@@ -300,8 +314,13 @@ class A2Shape:
         return self.kr_last if kt == self.nkt - 1 else self.P
 
     def gp_of(self, qbu):
-        """query 블록 너비 qbu에서 GpSimd가 맡는 열 수(작은 블록은 넘기지 않는다)."""
-        return self.gp_cols if (self.gp_cols > 0 and qbu >= 2 * self.STAT) else 0
+        """query 블록 너비 qbu에서 GpSimd가 맡는 열 수(작은 블록은 넘기지 않는다). 512보다 좁은 unit은 너비에 비례해 줄인다
+        (K2-T8: GpSimd exp는 명령당 고정 비용이 커서 384열 unit에 20열을 주면 GpSimd가 Tensor Engine보다 늦었다)."""
+        if self.gp_cols <= 0 or qbu < 2 * self.STAT:
+            return 0
+        if qbu >= self.MOV:
+            return self.gp_cols
+        return max(1, (self.gp_cols * qbu + self.MOV // 2) // self.MOV)
 
 
 class A2Unit:
@@ -788,7 +807,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                   n_kv=None, chunk_q=2048, kv_chunk=8, n_pg=None, copy_lag=1, gp_batch=2, kv_first=2,
                   seg_barrier=False, v_dma0="act", tail_te=True, k_first=True, direct_norm=True, oaug_pack=None,
                   te_tr=None, tr_defer=8, n_oaug=None, norm_gp=0, key_mask=None, mask_tail=None, mask_lead=6,
-                  score_bias=None, check_over=False):
+                  score_bias=None, check_over=False, q_balance=True):
     """attention_fm의 대체. 인자와 의미는 attention_fm과 같다(모듈 설명 참고). 반환 o_T [G*dh, Tq] bf16,
     check=True면 (o_T, den), den [G, Tq] fp32 = query별 분모 sum_k exp(scale*s - C')(빠른 경로) 또는
     sum_k exp(scale*s - m_q')(일반 경로, m_q'는 query별 최대값을 bf16으로 올린 값).
@@ -796,11 +815,15 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     score_max: 빠른 경로의 exp 오프셋 C(커널은 ln2 배수로 올린 C'를 쓴다). None이면 일반 경로(query별 정확한 최대값).
         이름과 달리 점수 상한일 필요가 없다. 약속: 모든 query에서 log 분모 = log sum_k exp(scale*s - C') >= -60이고
         scale*s - C' <= U = a2_window_limit(Tk, |v|max)(약 88.72 - ln Tk - ln |v|max). 모듈 끝 "빠른 경로의 약속" 참고.
+    q_balance: Tq가 q_block의 배수가 아니면 unit 수는 그대로 두고 query 128개 묶음을 unit에 고르게 나눈다(4224 = 6 x 512 +
+        3 x 384, 예전에는 8 x 512 + 128). 끄면 예전처럼 q_block씩 자르고 나머지가 꼬리 unit이 된다. kblock(None)은 key 타일
+        수가 목표의 배수에서 조금 넘칠 때(나머지 < 목표/2) 블록을 고르게 나눈다(33타일 = 17 + 16). 둘 다 K2-T8.
     check_over: check=True(빠른 경로, 컴파일 시점 score_max)와 같이 켜면 (o_T, den, over)를 낸다. over [G, Tq] fp32 =
         query별 scale*(최대 점수) - C'(위쪽 초과). 일반 경로의 q-major 최대값 계산을 빌려 쓰므로 그만큼 느리다(감시용).
         채운 키(k = 0)의 점수 0도 최대값에 들어간다(C' > 0이면 초과의 최댓값에는 영향이 없다). 끄면 명령열이 예전과 같다.
     seg_tiles: 코어당 key 타일 슬롯이 이보다 많으면 head 구간으로 나눠 구간 사이에 물리 코어 장벽을 둔다. None이면 나누지 않는다.
-    kblock: MM2를 i 우선으로 도는 key 블록 크기(key 타일 수). P^T 링 크기가 약 1.5*kblock 타일이다.
+    kblock: MM2를 i 우선으로 도는 key 블록 크기(key 타일 수). P^T 링 크기가 약 1.5*kblock 타일이다. None이면 목표(빠른 16,
+        일반 32). key 타일 수를 목표로 나눈 나머지가 0이 아니고 목표의 절반보다 작으면 블록 수를 몫으로 두고 고르게 키운다.
     gp_cols: query 512개 중 GpSimd가 exp를 맡는 열 수(0이면 끈다).
     egroup: exp 한 명령이 덮는 key 타일 수(None이면 빠른 경로 3, 일반 경로 2).
     exp_lag, gp_lag, mm2_cap: MM2 배정(A2Plan). n_kv: K/V 버퍼 벌 수(None이면 자동).
@@ -853,7 +876,14 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     nkt_ = _cdiv(Tk, 128)
     if kblock is None:
         # 일반 경로는 VectorE가 query별 최대값으로 바빠 O_aug 비우기·더하기를 줄인다(블록이 길면 unit당 비우기가 적다)
-        kblock = 32 if general else 16
+        # 목표 크기(빠른 16, 일반 32). 나머지가 작으면(0 < 나머지 < 목표/2) 블록 수를 몫으로 두고 key 타일을 고르게
+        # 나눈다(K2-T8). 33타일이 16+16+1이면 unit마다 key 블록이 하나 더 생겨 O_aug 비우기·더하기가 늘었다(N 4224에서
+        # VectorE 더하기 2배). 이제 17+16. 나머지가 크면 예전 그대로다: 40타일(N 5120)은 16+16+8이 20+20보다 0.9% 빨랐다.
+        kb_target = 32 if general else 16
+        kb_rem = nkt_ % kb_target
+        kblock = kb_target
+        if nkt_ > kb_target and 0 < kb_rem < kb_target // 2:
+            kblock = _cdiv(nkt_, nkt_ // kb_target)
     short = min(kblock, nkt_) < 8
     if te_tr is None:
         te_tr = short
@@ -900,6 +930,20 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     o_T = nl.ndarray((GD, Tq), dtype=q_T.dtype, buffer=nl.shared_hbm)
     dma_kw = dict(dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
     nqb = _cdiv(Tq, qb)
+    # query unit의 시작과 너비. Tq가 qb의 배수가 아니면 unit 수(nqb)는 그대로 두고 query 128개 묶음을 unit에 고르게 나눈다
+    # (K2-T8. 4224 = 6 x 512 + 3 x 384, 예전에는 8 x 512 + 128). 좁은 꼬리 unit은 Scalar Engine exp와 GpSimd exp의
+    # 명령당 고정 비용 때문에 Tensor Engine보다 늦다(128열 unit은 GpSimd 몫도 없다). 384열 unit은 세 엔진이 맞는다.
+    q_starts = [b * qb for b in range(nqb)]
+    q_widths = [min(qb, Tq - x) for x in q_starts]
+    P_ = nl.tile_size.pmax
+    if q_balance and nqb >= 2 and Tq % qb != 0 and qb % P_ == 0:
+        n_sub = _cdiv(Tq, P_)
+        per, extra = divmod(n_sub, nqb)
+        counts = [per + 1] * extra + [per] * (nqb - extra)
+        assert max(counts) * P_ <= qb and sum(counts) == n_sub
+        q_starts = [sum(counts[:b]) * P_ for b in range(nqb)]
+        q_widths = [min(c * P_, Tq - x) for c, x in zip(counts, q_starts)]
+        assert q_starts[-1] + q_widths[-1] == Tq and min(q_widths) >= 1
     n_prog = nl.num_programs()
     pid = nl.program_id(0)
     if check:
@@ -988,8 +1032,8 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         # Q·출력 묶음: 같은 head의 연속 unit, 최대 chunk_q개 query
         chunks = []       # (h, q_lo, q_hi, [unit 번호])
         for i, (h, b) in enumerate(work):
-            q0 = b * qb
-            q1 = min(Tq, q0 + qb)
+            q0 = q_starts[b]
+            q1 = q0 + q_widths[b]
             if chunks and chunks[-1][0] == h and q1 - chunks[-1][1] <= max(chunk_q, qb) and chunks[-1][2] == q0:
                 chunks[-1][2] = q1
                 chunks[-1][3].append(i)
@@ -1002,7 +1046,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
             # 기본 벌 수로 K/V 버퍼를 돌려 쓸 수 없으면(앞 head의 마지막 MM2가 다음 사용자의 첫 MM1 뒤에 온다) 늘린다.
             # head가 작고 많으면 생긴다(head 24, Tk <= 128에서 3벌이 "K/V buffer reuse" assert였다). 계획은 unit의
             # query 너비만 보므로 버퍼 없이 먼저 세운다. 기본값이 맞는 구성은 그대로다.
-            pplan = A2Plan([A2Unit(None, None, None, None, min(qb, Tq - work[i][1] * qb), work[i])
+            pplan = A2Plan([A2Unit(None, None, None, None, q_widths[work[i][1]], work[i])
                             for c_ in chunks for i in c_[3]], s)
             f_h, l_h = {}, {}
             for u, h in enumerate([c_[0] for c_ in chunks for _ in c_[3]]):
@@ -1025,8 +1069,8 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         for ci, (h, c0, c1, ids) in enumerate(chunks):
             for i in ids:
                 hh, b = work[i]
-                q0 = b * qb
-                qbu = min(qb, Tq - q0)
+                q0 = q_starts[b]
+                qbu = q_widths[b]
                 kv = head_order.index(h) % nkv
                 units.append(A2Unit(q_sb[ci % n_qc], k_sb[kv], v_sb[kv], o_sb[ci % n_qc], qbu, (h, q0),
                                     q_off=q0 - c0, o_off=q0 - c0))

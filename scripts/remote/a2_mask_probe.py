@@ -537,6 +537,21 @@ def run_base(args):
         info = dict(case="base", cfg=name, mode=args.mode, heads=G, tq=Tq, tk=Tk, fast=fast, extra=extra,
                     n_outputs=len(rn), bytes_equal=bool(eq), finite=fin, run_s=[tb, tn], sha=sha,
                     lnc=os.environ.get("NEURON_LOGICAL_NC_CONFIG"))
+        if not eq and args.base_diff:
+            # 비트가 바뀐 구성: 두 출력의 차이와, 둘 다 fp64 정확값 대비 상대 L2(BF16 모사 오차에 대한 비)를 적는다
+            ob, on = (from_kernel(x[0], G, dh, Tq) for x in (rb, rn))
+            info["old_new_rel_l2"] = float(np.linalg.norm(on - ob) / np.linalg.norm(ob))
+            e_old = e_new = e_emu = 0.0
+            nrm = 0.0
+            for g in range(G):
+                ref, emu = ref_head(q[g], k[g], v[g], scale)
+                nrm += float((ref ** 2).sum())
+                e_old += float(((ob[g] - ref) ** 2).sum())
+                e_new += float(((on[g] - ref) ** 2).sum())
+                e_emu += float(((emu - ref) ** 2).sum())
+            info["old_ratio_emu"] = round(math.sqrt(e_old / e_emu), 4)
+            info["new_ratio_emu"] = round(math.sqrt(e_new / e_emu), 4)
+            info["emu_rel_l2"] = math.sqrt(e_emu / nrm)
         info["pass"] = bool(eq and fin)
         ok_all = ok_all and info["pass"]
         print(json.dumps(info), flush=True)
@@ -562,6 +577,8 @@ def main():
     p.add_argument("--refs-only", action="store_true", help="기준값만 만들어 --cache에 저장하고 끝낸다(칩 안 씀)")
     p.add_argument("--base-file", default=None, help="--case base: 비교할 main의 attention2.py 경로")
     p.add_argument("--base-cfg", default="self,cross,gen,odd,short_gen,check,seg")
+    p.add_argument("--base-diff", action="store_true",
+                   help="--case base: 비트가 바뀐 구성의 두 출력 차이와 fp64 대비 오차(BF16 모사에 대한 비)를 적는다")
     p.add_argument("--kw", action="append", default=[], help="커널 추가 인자 key=value(모든 실행에 같이 넘긴다)")
     args = p.parse_args()
     kw = {}
