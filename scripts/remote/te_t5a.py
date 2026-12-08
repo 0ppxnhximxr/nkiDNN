@@ -8,8 +8,15 @@ cache  실행기를 cache_size=2, warm_ids=[기본 부정 프롬프트]로 올�
        - 프롬프트마다(버킷 커널을 먼저 적재한 뒤) 캐시를 끈 호출, 첫 호출(계산해 넣음), 적중 호출(5번 중앙값)의
          호스트 시간, 적중 출력과 첫 출력 == 새로 계산한 출력(바이트)
        - 크기 2를 넘겨 넣으면 가장 오래된 것이 밀려나는지(고정한 부정 프롬프트는 남는지)
-       - 돌려받은 텐서를 제자리에서 고치면 다음 호출이 다시 계산하는지(버전 번호 검사)
        - cache_size = 0으로 바꾼 경로가 같은 출력을 내고 캐시가 늘지 않는지
+       - 오염(contam과 같은 검사)
+contam (--mode contam, cache_size=4, warm_ids 없음. 고치기 전 실행기에서도 돈다: 변이 RED)
+       - 돌려받은 텐서를 네 경로로 고친 뒤(torch 제자리 add_, .data.mul_(0), int16 뷰의 numpy 쓰기,
+         torch.from_numpy(int16 뷰 numpy).zero_()) 다음 호출이 원래 값과 바이트 단위로 같은지. 첫 계산 출력을 고친
+         경우와 적중 출력을 고친 경우 둘 다.
+       - 커널 객체 키: 출력이 다른 두 gdn_kernel 감싸개(A: 그대로, B: × 0.5)를 번갈아 만들고 지우며 부를 때 B의
+         결과가 B로 새로 계산한 값과 같은지(id 재사용으로 A의 결과가 적중하면 안 된다).
+       결과: TE_OUT/t5a_contam<tag>.json
 proj   (--mode proj, 실행기 없이) 무작위 입력으로 층 입력 RMSNorm + 투영 두 경로를 대조한다: attn_front_fm
        (x_norm="rms", v만, 특징 우선)과 컴파일러 경로 RMSNorm + gemm_fm. 둘 다 CPU fp32 기준과의 상대 L2,
        서로의 차이, 호출 시간(동기화, 호스트). D 4096, F 12352(GDN)·10240(attention), 토큰 512·4096.
@@ -92,16 +99,7 @@ def cache_check(runner, prompts, warm_id, ids_list, n=5):
     res["eviction"] = {"oldest_evicted": evicted, "pinned_kept": runner.cache_hits == h + 1,
                        "entries": len(runner._cache)}
     log(f"eviction: {res['eviction']}")
-    # 돌려받은 텐서(캐시에 든 그 텐서)를 제자리에서 고치면 다음 호출은 적중하지 않고 다시 계산해야 한다
-    ids = prompts[ids_list[0]]["ids"]
-    runner.clear_cache()
-    first = runner.forward(ids)
-    first.add_(1.0)
-    h = runner.cache_hits
-    again = runner.forward(ids)
-    fresh = runner.forward(ids, use_cache=False)
-    res["inplace_guard"] = {"recomputed": runner.cache_hits == h, "equal_fresh": bool(torch.equal(again, fresh))}
-    log(f"in-place guard: {res['inplace_guard']}")
+    res["contamination"] = contamination(runner, prompts, ids_list[0])
     # 캐시를 끈 경로
     runner.cache_size = 0
     runner.clear_cache()
@@ -111,6 +109,91 @@ def cache_check(runner, prompts, warm_id, ids_list, n=5):
     res["disabled"] = {"bitwise_equal": bool(torch.equal(a, b)), "entries": len(runner._cache),
                        "equal_to_cached_run": bool(torch.equal(a, runner.forward(ids, use_cache=False)))}
     log(f"cache off: {res['disabled']}")
+    return res
+
+
+# 돌려받은 텐서를 고치는 경로들(T-T6 델타 리뷰어 재현 셋과 torch 제자리 연산)
+def _w_inplace(o):
+    o.add_(1.0)
+
+
+def _w_data(o):
+    o.data.mul_(0)
+
+
+def _w_numpy_view(o):
+    o.view(torch.int16).numpy()[...] = 0
+
+
+def _w_from_numpy(o):
+    torch.from_numpy(o.view(torch.int16).numpy()).zero_()
+
+
+WRITERS = [("torch_inplace_add", _w_inplace), ("data_mul_0", _w_data), ("int16_view_numpy_write", _w_numpy_view),
+           ("from_numpy_zero", _w_from_numpy)]
+
+
+def contamination(runner, prompts, pid):
+    """고치는 경로마다: 캐시를 비우고, 첫 계산 출력을 고친 뒤 다음 호출(적중)이 원래 값과 같은지, 그 적중 출력을
+    고친 뒤 다음 호출이 원래 값과 같은지. 원래 값은 캐시를 끈 계산이다."""
+    ids = prompts[pid]["ids"]
+    ref = runner.forward(ids, use_cache=False)
+    rows = []
+    for name, write in WRITERS:
+        runner.clear_cache()
+        first = runner.forward(ids)
+        write(first)
+        changed = not torch.equal(first, ref)
+        h = runner.cache_hits
+        second = runner.forward(ids)
+        hit2 = runner.cache_hits == h + 1
+        ok2 = bool(torch.equal(second, ref))
+        write(second)
+        h = runner.cache_hits
+        third = runner.forward(ids)
+        hit3 = runner.cache_hits == h + 1
+        ok3 = bool(torch.equal(third, ref))
+        r = {"path": name, "write_changed_output": changed, "after_first_write_equal": ok2, "second_was_hit": hit2,
+             "after_hit_write_equal": ok3, "third_was_hit": hit3, "pass": ok2 and ok3}
+        rows.append(r)
+        log(f"contamination [{name}] {pid}: write changed output {changed}; next call == original {ok2} (hit {hit2});"
+            f" after writing the hit output, next == original {ok3} (hit {hit3}) -> {'PASS' if r['pass'] else 'FAIL'}")
+    return {"id": pid, "rows": rows, "pass": all(r["pass"] for r in rows)}
+
+
+def kernel_ref_check(runner, prompts, pid, rounds=4):
+    """gdn_kernel 감싸개 A(그대로)와 B(출력 × 0.5)를 번갈아 만들고 지운다. B로 부른 결과는 B로 새로 계산한 값과
+    같아야 한다(키가 id만 쥐면 지운 A의 id를 B가 다시 받아 A의 결과가 적중할 수 있다)."""
+    ids = prompts[pid]["ids"]
+    orig = runner.gdn_kernel
+    size = runner.cache_size
+    runner.cache_size = max(size, 4)
+    rows = []
+    runner.clear_cache()
+    try:
+        for i in range(rounds):
+            a = lambda *x, **kw: orig(*x, **kw)  # noqa: E731
+            runner.gdn_kernel = a
+            id_a = id(a)
+            runner.forward(ids)
+            runner.gdn_kernel = orig
+            del a
+            b = lambda *x, **kw: orig(*x, **kw) * 0.5  # noqa: E731
+            runner.gdn_kernel = b
+            h = runner.cache_hits
+            ob = runner.forward(ids)
+            hit = runner.cache_hits == h + 1
+            fresh_b = runner.forward(ids, use_cache=False)
+            ok = bool(torch.equal(ob, fresh_b))
+            rows.append({"round": i, "b_reused_a_id": id(b) == id_a, "b_call_was_hit": hit, "b_equal_fresh_b": ok})
+            runner.gdn_kernel = orig
+            del b
+    finally:
+        runner.gdn_kernel = orig
+        runner.cache_size = size
+        runner.clear_cache()
+    res = {"id": pid, "rows": rows, "pass": all(r["b_equal_fresh_b"] for r in rows)}
+    log(f"kernel-object key {pid}: {rows} -> {'PASS' if res['pass'] else 'FAIL'}")
     return res
 
 
@@ -212,7 +295,8 @@ def proj_check(Ts=(512, 4096), Fs=(12352, 10240), D=4096, n=5):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", default="all", choices=("all", "proj"))
+    ap.add_argument("--mode", default="all", choices=("all", "proj", "contam"))
+    ap.add_argument("--tag", default="", help="contam: 결과 파일 이름에 붙인다")
     ap.add_argument("--warm", default="neg_empty", help="적재 때 고정할 프롬프트(prompts.json의 id)")
     ap.add_argument("--ids", default="p062,p512,p4096")
     ap.add_argument("--embed-src", default="p4096")
@@ -224,12 +308,23 @@ def main():
         return
     prompts = {r["id"]: r for r in json.loads((OUT / "prompts.json").read_text())["prompts"]}
     cfg, state = qt.load_weights(MODEL / "text_encoder", torch.bfloat16)
+    env = {"te_runner_sha256": __import__("hashlib").sha256(Path(tr.__file__).read_bytes()).hexdigest(),
+           "te_runner_path": str(tr.__file__), "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if a.mode == "contam":
+        runner = tr.TeRunner(MODEL / "text_encoder", cfg=cfg, state=state, cache_size=4)
+        pid = a.ids.split(",")[0]
+        res = {"env": env, "contamination": contamination(runner, prompts, pid),
+               "kernel_ref": kernel_ref_check(runner, prompts, pid)}
+        res["pass"] = res["contamination"]["pass"] and res["kernel_ref"]["pass"]
+        (OUT / f"t5a_contam{a.tag}.json").write_text(json.dumps(res, indent=1))
+        log(f"contam: {'PASS' if res['pass'] else 'FAIL'} (te_runner {env['te_runner_sha256'][:12]})")
+        return
     runner = tr.TeRunner(MODEL / "text_encoder", cfg=cfg, state=state, cache_size=2,
                          warm_ids=[prompts[a.warm]["ids"]])
     log(f"runner loaded in {runner.load_seconds:.1f}s, warm {runner.warm_seconds:.1f}s")
-    res = {"env": {"te_runner_sha256": __import__("hashlib").sha256(Path(tr.__file__).read_bytes()).hexdigest(),
-                   "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}
+    res = {"env": env}
     res["cache"] = cache_check(runner, prompts, a.warm, a.ids.split(","))
+    res["kernel_ref"] = kernel_ref_check(runner, prompts, a.ids.split(",")[0])
     res["embed"] = embed_probe(runner, prompts, a.embed_src, [int(b) for b in a.embed_buckets.split(",")])
     (OUT / "t5a.json").write_text(json.dumps(res, indent=1))
     log(f"wrote {OUT / 't5a.json'}")

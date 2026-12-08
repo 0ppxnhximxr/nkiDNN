@@ -217,6 +217,21 @@ GLUE = {
 # --------------------------------------------------------------------------- 실행기
 
 
+class _Ref:
+    """캐시 키 안의 객체 참조. 객체를 강하게 쥐고 동일성으로 비교한다: 키가 살아 있는 동안 그 객체도 살아 있으므로
+    id가 다른 객체에 다시 쓰여 예전 결과가 적중하는 일이 없다."""
+    __slots__ = ("obj",)
+
+    def __init__(self, obj):
+        self.obj = obj
+
+    def __hash__(self):
+        return id(self.obj)
+
+    def __eq__(self, other):
+        return isinstance(other, _Ref) and other.obj is self.obj
+
+
 class TeRunner:
     """언어 모델을 장치(논리 코어 하나)에 올리고 토큰 열 하나를 버킷 길이로 채워 돌린다.
 
@@ -229,8 +244,12 @@ class TeRunner:
     x_norm="rms", T-T5a에서 재 보고 채택하지 않았다: 128토큰에서 느리고 긴 프롬프트 품질 구간이 나빠졌다), "both"(두
     가중치 배치를 다 올리고 proj_norm_impl로 고른다. 같은 세션 번갈아 재기용, 처음은 compiler).
     cache_size: 결과 캐시(토큰 열과 버킷 -> last_hidden_state) 최근 몇 개. 0이면 끈다. 캐시는 forward를 기본
-    인자로 부를 때만 쓰고, 키에 경로 선택(gdn, proj_norm 등)과 커널 객체가 들어간다.
-    warm_ids: 적재 때 한 번 계산해 캐시에 고정해 둘 토큰 열들(예: 기본 부정 프롬프트). 밀려나지 않는다."""
+    인자로 부를 때만 쓰고, 키에 경로 선택(gdn, proj_norm 등)과 커널 객체(강한 참조)가 들어간다.
+    warm_ids: 적재 때 한 번 계산해 캐시에 고정해 둘 토큰 열들(예: 기본 부정 프롬프트). 밀려나지 않는다(pin).
+
+    캐시의 정책: 키에는 가중치가 없다. 올린 가중치(self.layers 등), 경로 함수(GLUE, runner._glue), gdn_kernel이 아닌
+    커널, nkilib 모듈 속성을 제자리에서 바꾸면 예전 결과가 적중한다. 그런 것을 바꾸면 clear_cache()를 부르거나
+    실행기를 다시 만든다(LoRA 등). 가중치를 다시 올리는 공개 경로는 없다(가중치는 __init__에서만 올린다)."""
 
     def __init__(self, path, device: str = "neuron", buckets: Sequence[int] = DEFAULT_BUCKETS,
                  compile_glue: bool = True, state: Optional[dict] = None, cfg: Optional[qt.Qwen35TextConfig] = None,
@@ -333,10 +352,7 @@ class TeRunner:
         vd = c.lin_v_heads * c.lin_v_dim
         self._gdn_rows = (2 * kd + vd, vd, c.lin_v_heads)        # qkv 행 수, z 행 수, a·b 행 수
         self._attn_rows = (c.heads * c.head_dim, c.kv_heads * c.head_dim)
-        for w_ids in (warm_ids or ()):
-            key = self._cache_key(torch.as_tensor(w_ids).reshape(-1), None)
-            t = self.forward(w_ids, use_cache=False)
-            self._pinned[key] = (t, t._version)
+        self.pin(warm_ids or ())
         self.warm_seconds = time.time() - t0 - self.load_seconds
 
     # ---------------------------------------------------------------- 도우미
@@ -363,9 +379,17 @@ class TeRunner:
     def _cache_key(self, ids: torch.Tensor, bucket: Optional[int]):
         T = bucket or bucket_for(ids.shape[0], self.buckets)
         return (T, tuple(int(t) for t in ids.tolist()), self.gdn_impl, self.gdn_conv, self.gdn_rstd,
-                self.proj_norm_impl, id(self.gdn_kernel))
+                self.proj_norm_impl, _Ref(self.gdn_kernel))
 
-    def clear_cache(self, pinned: bool = False):
+    def pin(self, ids_list):
+        """토큰 열마다 지금 경로로 계산해 캐시에 고정한다(밀려나지 않는다). 기본 버킷이다."""
+        for w_ids in ids_list:
+            key = self._cache_key(torch.as_tensor(w_ids).reshape(-1), None)
+            self._pinned[key] = self.forward(w_ids, use_cache=False)   # 호출자에게 준 적 없는 텐서다
+
+    def clear_cache(self, pinned: bool = True):
+        """캐시를 비운다. 가중치나 경로를 바꾼 뒤 부른다(고정한 항목도 비운다. 다시 고정하려면 pin).
+        pinned=False면 최근 항목만 비운다."""
         self._cache.clear()
         if pinned:
             self._pinned.clear()
@@ -376,7 +400,9 @@ class TeRunner:
         T-T5a 측정(4096토큰, 32 MiB): 새 출력 텐서는 첫 접촉 page fault만 약 15 ms였고, torch의 여러 스레드 색인은
         호스트가 붐비면(부하 평균 29, vCPU 12) 128토큰에서도 4~19 ms를 기다렸다. 한 스레드로 버퍼에 쓰면 128토큰
         0.05 ms, 512토큰 0.24 ms, 4096토큰 2.4~3.7 ms다(one_thread). 돌려준 버퍼는 다음 호출이 덮어쓴다. forward는
-        올리기가 끝난 뒤(내려받기에서 기다린다) 돌아오므로 괜찮다."""
+        올리기가 끝난 뒤(내려받기에서 기다린다) 돌아오므로 괜찮다.
+        inference_mode 안에서 부른다(forward가 그렇게 한다). 밖에서 직접 부르면 forward가 잡아 둔 버퍼(inference
+        텐서)에 제자리로 쓰게 되어 RuntimeError가 난다."""
         T = ids_p.shape[0]
         buf = self._embed_bufs.get(T)
         if buf is None:
@@ -460,10 +486,12 @@ class TeRunner:
                 pad_ids=0, neutral_pad: bool = True, capture: Optional[dict] = None, use_cache: bool = True):
         """ids [L] -> last_hidden_state [L, D] bf16(CPU).
 
-        결과 캐시: 나머지 인자가 기본값일 때만 쓴다(use_cache=False면 건너뛴다). 처음 계산한 출력은 그 텐서 자체를
-        캐시에 넣고(복사 없음), 적중하면 저장해 둔 텐서의 복사본을 돌려준다. 돌려받은 텐서를 torch 연산으로 제자리에서
-        고치면 버전 번호로 알아채고 그 항목을 버린다(.numpy() 뷰로 쓰는 것은 알아채지 못한다). 적중한 복사본은
-        새로 계산한 출력과 바이트 단위로 같다.
+        결과 캐시: 나머지 인자가 기본값일 때만 쓴다(use_cache=False면 건너뛴다). 캐시는 호출자에게 준 적 없는 자기
+        사본만 갖는다: 처음 계산한 출력은 복사해서 넣고, 적중하면 넣어 둔 것의 복사본을 돌려준다(둘 다 한 스레드
+        복사, 4096토큰에서 약 15 ms). 그래서 돌려받은 텐서를 어떤 경로로 고쳐도(.data, numpy 뷰 포함) 캐시는 그대로다.
+        적중한 출력은 새로 계산한 출력과 바이트 단위로 같다. 캐시가 알아채지 못하는 것은 가중치와 경로의 변경이다
+        (클래스 문서의 정책: clear_cache()).
+        돌려주는 출력은 inference 텐서가 아닌 보통 텐서다(inference_mode 밖에서도 제자리로 고칠 수 있다).
 
         bucket: 채울 길이(None이면 bucket_for). layer_outputs면 (출력, [임베딩, 층별 잔차] CPU fp32 [n, L, D]).
         timing(dict)을 주면 부품마다 동기화하고 호스트 시간을 더해 넣는다(동기화가 시간을 늘린다).
@@ -487,15 +515,10 @@ class TeRunner:
             if ent is None and key in self._cache:
                 self._cache.move_to_end(key)
                 ent = self._cache[key]
-            if ent is not None and ent[0]._version != ent[1]:
-                # 호출자가 돌려받은 텐서를 제자리에서 고쳤다(torch 연산은 버전 번호를 올린다): 버리고 다시 계산한다
-                self._cache.pop(key, None)
-                self._pinned.pop(key, None)
-                ent = None
             if ent is not None:
                 self.cache_hits += 1
                 with torch.inference_mode(False):            # 보통 텐서로 돌려준다(아래 내려받기와 같게)
-                    return one_thread(ent[0].clone)          # 붐비는 호스트에서 여러 스레드 복사는 7~11 ms를 기다렸다
+                    return one_thread(ent.clone)             # 붐비는 호스트에서 여러 스레드 복사는 7~11 ms를 기다렸다
 
         def tm(name, fn):
             if timing is None:
@@ -554,17 +577,15 @@ class TeRunner:
         y = tm("final_norm(compiler)", lambda: self.glue("final")(x, self.final_scale, c.eps))
 
         def download():
-            # inference_mode 밖에서 내려받아 보통 텐서로 만든다: 버전 번호가 있어야 캐시가 호출자의 제자리 수정을
-            # 알아챈다(inference 텐서는 버전 번호가 없다).
+            # inference_mode 밖에서 내려받아 보통 텐서로 돌려준다(호출자가 제자리로 고칠 수 있게. 캐시는 따로 복사한다)
             ys = y[:L]                                       # 뷰는 inference_mode 안에서 만든다
             with torch.inference_mode(False):
                 o = ys.cpu()
                 return o.clone() if o.is_inference() else o    # 장치가 CPU면 .cpu()가 복사하지 않는다
         out = tm("download(host)", download)
         if plain and self.cache_size > 0 and key not in self._pinned:
-            # 복사하지 않고 돌려줄 텐서 자체를 넣는다(4096토큰 32 MiB 복사는 새 메모리의 첫 접촉만 약 15 ms).
-            # 호출자가 그것을 torch 연산으로 제자리에서 고치면 버전 번호로 알아채고 버린다.
-            self._cache[key] = (out, out._version)
+            # 캐시는 자기 사본을 갖는다(돌려줄 out은 호출자 것이다). 4096토큰 32 MiB 복사는 새 메모리 첫 접촉으로 약 15 ms
+            self._cache[key] = one_thread(out.clone)
             while len(self._cache) > self.cache_size:
                 self._cache.popitem(last=False)
         return (out, torch.stack(outs)) if layer_outputs else out
