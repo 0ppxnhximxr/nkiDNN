@@ -18,8 +18,12 @@
           id 앞부분). 조건(C32, 42블록)·비조건(C32 빈 프롬프트, 블록 22 건너뜀)을 GPU 캡처의 FP32 출력과 비교하고 GPU BF16
           값을 나란히 적는다. --buckets g(> 0)면 텍스트를 g의 배수로 채우고 키 마스크를 켠다. --check-pad: 블록마다 채운
           토큰 열의 최대 절댓값과 유한성(키 마스크는 곱으로 0을 만들어 채운 토큰이 유한해야 한다).
-  compare --files a.pt b.pt                          두 pass 출력의 차이와 판정(버킷 대 정확한 길이: GPU BF16 대 FP32 차이의
-          0.1배 이하).
+          판정: 절대(<= 1.5 x GPU BF16), 기준 기록 대비 상대(비율 <= 1.15 x 기준, 같은 코드면 출력 sha256 동일), 칩
+          텍스트 경로 대 FP32 계약 계산(<= 0.5%). --save-baseline이면 기준 기록(moss_pass_baseline.json)에 쓴다.
+  compare --files a1 b1 [a2 b2 ...]                  버킷 경로(a)와 정확한 길이 경로(b) 출력 쌍의 판정: 경우마다 버킷 경로
+          비율 / 정확한 길이 경로 비율 <= 1.15. 여러 쌍을 한 표로.
+  wrong-chip [--variants ...] [--buckets 128]        코어 안: 칩 전용 배선(호스트 계약 계산이 거치지 않는 곳)에 일부러 심은
+          변이가 pass 판정(상대·바이트·텍스트 대조)에서 걸리는지.
   wrong   [--variants ug_swap rope_unrotated mod_swap]   코어 안: 완료 기준 5. 일부러 틀린 배선이 pass 판정에서 걸리는지.
   diag    --blocks ...                               코어 안: 블록 입력에서 앞단과 attention2_fm(check=True)을 따로 불러
           log 분모(최소, 최대)를 적는다(실행 중 상수 감시. 생성기 안에서는 check를 쓸 수 없다).
@@ -264,15 +268,33 @@ def cmd_warm_edges(a):
 
 # ---------------------------------------------------------------- 실제 가중치로 칩
 
-def chip_runner(constants="shared", buckets=None):
+TEXT_NAMES = ("n1", "wq", "wk", "wv", "qn", "kn", "wo", "bq", "bk", "bv", "bo", "w1", "w2", "n2s1p", "bu", "bg", "bd")
+
+
+def text_contract_copy(w):
+    """텍스트 경로의 FP32 계약 계산(moss_wiring.contract_text_fp32)에 필요한 배선 텐서의 CPU 사본(장치로 옮기기 전에
+    만든다). 칩 텍스트 경로를 직접 대조하는 기준이고, 장치 버퍼를 바꾸는 변이의 영향을 받지 않는다."""
+    import types
+    ns = types.SimpleNamespace(num_text_blocks=w.num_text_blocks, head_dim=w.head_dim, rope_base=w.rope_base,
+                               heads=w.heads, eps=w.eps, betas=w.betas,
+                               t_proj_w=w.t_proj_w.clone(), t_proj_b=w.t_proj_b.clone())
+    for j in range(w.num_text_blocks):
+        for n in TEXT_NAMES:
+            setattr(ns, f"t{j}_{n}", getattr(w, f"t{j}_{n}").clone())
+    return ns
+
+
+def chip_runner(constants="shared", buckets=None, text_copy=False):
+    """-> (실행기, 장치) 또는 text_copy=True면 (실행기, 장치, 텍스트 계약용 CPU 사본)."""
     from nkidnn.models.specs.moss_wiring import moss_runner
     dev = _neuron()
     w = mc.make_wiring("fp32", constants=constants, buckets=buckets or None)
+    tc = text_contract_copy(w) if text_copy else None
     t0 = time.time()
     w = w.to(dev)
     torch.neuron.synchronize()
     mc.log(f"wiring on {dev} in {time.time() - t0:.1f}s")
-    return moss_runner(w), dev
+    return (moss_runner(w), dev, tc) if text_copy else (moss_runner(w), dev)
 
 
 def _timed_blocks(runner, log_rows):
@@ -327,13 +349,84 @@ def _block_dump(runner, blocks, store):
 
 
 def _judge(got, cap, si, kind, cond):
+    """절대 판정: FP32 대비 오차가 GPU BF16의 1.5배 이하(커널 합격 기준). MOSS 통과는 실제 비율이 0.23~0.31이라 이것만으로는
+    오차가 몇 배 커져도 통과한다(M-T1·M-T2 리뷰). 그래서 pass 명령은 기록한 기준과의 상대 판정을 같이 한다(apply_baseline)."""
     f32 = cap["out"]["fp32_c32"][kind][si]
     b16 = cap["out"]["bf16_c32"][kind][si]
     e_trn = mc.rel_l2(got, f32)
     e_bf = mc.rel_l2(b16, f32)
+    ok = e_trn <= 1.5 * e_bf and bool(torch.isfinite(got).all())
     return {"cond": cond, "kind": kind, "step": cap["steps"][si], "trn2_vs_fp32": e_trn, "gpu_bf16_vs_fp32": e_bf,
-            "ratio": e_trn / e_bf, "pass": e_trn <= 1.5 * e_bf and bool(torch.isfinite(got).all()),
-            "trn2_vs_gpu_bf16": mc.rel_l2(got, b16)}
+            "ratio": e_trn / e_bf, "pass_abs": ok, "pass": ok, "trn2_vs_gpu_bf16": mc.rel_l2(got, b16)}
+
+
+# ---------------------------------------------------------------- 기준 기록과 상대 판정(M-T2c)
+
+BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moss_pass_baseline.json")
+REL_TOL = 1.15                 # 기준 비율에 대한 허용 배수(버킷 규칙과 같은 꼴)
+TEXT_TOL = 5e-3                # 칩 텍스트 경로 대 FP32 계약 계산(정상 0.08~0.16%, 텍스트 bias 변이 1.4% 이상)
+
+
+def out_sha256(t):
+    return mc.tensor_sha256(t)
+
+
+def case_key(mode, image, step, kind):
+    return f"{mode}|{image}|{step}|{kind}"
+
+
+def load_baseline(path=None):
+    import json
+    p = path or BASELINE
+    if not os.path.exists(p):
+        return {"cases": {}}
+    with open(p) as f:
+        return json.load(f)
+
+
+def apply_baseline(rows, outs, mode, base, code_hash):
+    """행마다 기준 기록과 비교한다: 비율이 기준의 REL_TOL배 이하(pass_rel), 같은 코드(kernels, spec, models)면 출력
+    sha256이 기준과 같다(bytes_equal). 기준이 없는 경우는 base_ratio None(상대 판정 없음)."""
+    for r in rows:
+        k = case_key(mode, r["image"], r["step"], r["kind"])
+        b = base["cases"].get(k)
+        sha = out_sha256(outs[f"{r['image']}|{r['step']}|{r['kind']}"])
+        r["sha256"] = sha
+        if b is None:
+            r.update(base_ratio=None, ratio_vs_base=None, pass_rel=None, bytes_equal=None)
+            continue
+        r["base_ratio"] = b["ratio"]
+        r["ratio_vs_base"] = r["ratio"] / b["ratio"]
+        r["pass_rel"] = r["ratio"] <= REL_TOL * b["ratio"]
+        r["bytes_equal"] = (sha == b["sha256"]) if b.get("code_hash") == code_hash else None
+        r["pass"] = bool(r["pass"] and r["pass_rel"] and r["bytes_equal"] is not False)
+
+
+def save_baseline(rows, mode, code_hash, path=None):
+    import json
+    p = path or BASELINE
+    base = load_baseline(p)
+    base["about"] = ("MOSS-Image 1024² 통과의 기준 기록(moss_trn2_pass.py pass --save-baseline). 경우마다 GPU BF16 대비 비율"
+                     "(ratio = Trn2의 FP32 대비 오차 / GPU BF16의 FP32 대비 오차), 출력 sha256, 그 출력을 낸 코드의 해시"
+                     "(nkidnn/kernels, spec, models/specs, models). 판정: 비율 <= 1.15 x 기준, 같은 코드면 sha256 동일.")
+    for r in rows:
+        base["cases"][case_key(mode, r["image"], r["step"], r["kind"])] = {
+            "ratio": r["ratio"], "sha256": r["sha256"], "code_hash": code_hash, "L": r["L"], "Lb": r["Lb"]}
+    base["cases"] = dict(sorted(base["cases"].items()))
+    with open(p, "w") as f:
+        json.dump(base, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    mc.log(f"baseline: {len(rows)} cases written to {p}")
+
+
+def text_check(ctx, emb, tc):
+    """칩 텍스트 경로(텍스트 임베딩 + 텍스트 블록 2개)의 유효 토큰 출력을 FP32 계약 계산과 직접 대조한다.
+    emb: [L, 4096] 텍스트 인코더 출력(유효 토큰). -> 상대 L2."""
+    from nkidnn.models.specs.moss_wiring import contract_text_fp32
+    L = ctx.bucket.valid
+    with torch.no_grad():
+        ref = contract_text_fp32(tc, emb.float(), length=ctx.bucket.length)[:, :L]
+    return mc.rel_l2(ctx.text_T[:, :L].float().cpu(), ref)
 
 
 def run_pass(runner, cap, ctxs, steps, outs=None, image=None):
@@ -355,10 +448,13 @@ def run_pass(runner, cap, ctxs, steps, outs=None, image=None):
     return rows
 
 
-def _contexts(w, cond_pid="p062"):
+def _contexts(w, cond_pid="p062", embs=None):
+    """조건(cond_pid)·비조건(빈 프롬프트) 텍스트 경로. embs: dict를 주면 텍스트 인코더 출력 [L, 4096]을 담는다."""
     c = {}
     for kind, pid in (("cond", cond_pid), ("uncond", "neg_empty")):
         emb, _ = mc.load_cond("c32", pid)
+        if embs is not None:
+            embs[kind] = emb
         t0 = time.time()
         c[kind] = w.prepare_context(emb[None])
         torch.neuron.synchronize()
@@ -366,10 +462,50 @@ def _contexts(w, cond_pid="p062"):
     return c
 
 
-def cmd_pass(a):
-    """통과 품질 표: 이미지(캡처)마다 스텝 x 조건·비조건. 조건 텍스트는 이미지 id의 앞(p062 등), C32. --buckets g면 버킷."""
-    runner, dev = chip_runner(a.constants, a.buckets)
+def judged_passes(runner, tc, images, steps, mode, base, code_hash, check_text=True, text_dumps=None):
+    """이미지마다 텍스트 경로(칩 대 FP32 계약 계산 대조)와 통과(절대 판정 + 기준 대비 상대 판정 + 바이트 대조).
+    text_dumps: dict를 주면 텍스트 경로 출력(유효 토큰)을 "<image>|text|<kind>"로 담는다.
+    -> (행 목록, 출력 dict, 텍스트 대조 dict, 텍스트 경로 시간 dict)."""
     w = runner.wiring
+    rows, outs, texts, text_s = [], {}, {}, {}
+    for image in images:
+        cap = mc.load_capture(image)
+        pid = image.split("_")[0]
+        t0 = time.time()
+        embs = {}
+        ctxs = _contexts(w, pid, embs)
+        text_s[image] = round(time.time() - t0, 1)
+        if text_dumps is not None:
+            for kind, c in ctxs.items():
+                text_dumps[f"{image}|text|{kind}"] = c.text_T[:, : c.bucket.valid].float().cpu().clone()
+        if check_text and tc is not None:
+            for kind, c in ctxs.items():
+                e = text_check(c, embs[kind], tc)
+                texts[f"{image}|{kind}"] = {"rel_l2": e, "pass": e <= TEXT_TOL, "L": c.bucket.valid, "Lb": c.bucket.length}
+                mc.log(f"text check {image} {kind}: {e:.3e}")
+        rr = run_pass(runner, cap, ctxs, steps, outs, image)
+        for r in rr:
+            t = texts.get(f"{image}|{r['kind']}")
+            r["text_rel_l2"] = None if t is None else t["rel_l2"]
+            r["pass_text"] = None if t is None else t["pass"]
+            if t is not None and not t["pass"]:
+                r["pass"] = False
+        rows += rr
+    apply_baseline(rows, outs, mode, base, code_hash)
+    return rows, outs, texts, text_s
+
+
+def pass_mode(buckets):
+    return "exact" if not buckets else f"b{int(buckets)}"
+
+
+def cmd_pass(a):
+    """통과 품질 표: 이미지(캡처)마다 스텝 x 조건·비조건. 조건 텍스트는 이미지 id의 앞(p062 등), C32. --buckets g면 버킷.
+
+    판정(행의 pass): 절대(FP32 대비 오차 <= 1.5 x GPU BF16, 유한), 기준 기록(--baseline, 기본 moss_pass_baseline.json)이
+    있는 경우 상대(비율 <= 1.15 x 기준)와 같은 코드면 출력 sha256 동일, 칩 텍스트 경로 대 FP32 계약 계산 <= 0.5%.
+    --save-baseline이면 이번 행을 기준 기록에 쓴다(판정 전 기록과 비교한 결과는 그대로 남는다)."""
+    runner, dev, tc = chip_runner(a.constants, a.buckets, text_copy=not a.no_text_check)
     timing, pads = [], []
     if a.block_timing:
         _timed_blocks(runner, timing)
@@ -378,25 +514,25 @@ def cmd_pass(a):
     dumps = {}
     if a.dump_blocks:
         _block_dump(runner, a.dump_blocks, dumps)
-    rows, outs, text_s = [], {}, {}
-    for image in a.images:
-        cap = mc.load_capture(image)
-        pid = image.split("_")[0]
-        t0 = time.time()
-        ctxs = _contexts(w, pid)
-        text_s[image] = round(time.time() - t0, 1)
-        if a.dump_blocks:
-            for kind, c in ctxs.items():
-                dumps[f"{image}|text|{kind}"] = c.text_T[:, : c.bucket.valid].float().cpu().clone()
-        rows += run_pass(runner, cap, ctxs, a.steps, outs, image)
+    mode = pass_mode(a.buckets)
+    code_hash = mc.kernel_files_hash()
+    base = load_baseline(a.baseline)
+    rows, outs, texts, text_s = judged_passes(runner, tc, a.images, a.steps, mode, base, code_hash,
+                                              check_text=not a.no_text_check,
+                                              text_dumps=dumps if a.dump_blocks else None)
     if a.dump_blocks:
         from pathlib import Path
         Path(a.dump_dir).mkdir(parents=True, exist_ok=True)
         torch.save(dumps, Path(a.dump_dir) / f"dump{a.tag}.pt")
+    if a.save_baseline:
+        save_baseline(rows, mode, code_hash, a.baseline)
     keys = sorted(runner._schedules)
-    res = {"constants": a.constants, "buckets": a.buckets, "rows": rows, "all_pass": all(r["pass"] for r in rows),
+    res = {"constants": a.constants, "buckets": a.buckets, "mode": mode, "rows": rows,
+           "all_pass": all(r["pass"] for r in rows), "text_checks": texts,
+           "rel_checked": sum(r["pass_rel"] is not None for r in rows),
+           "bytes_checked": sum(r["bytes_equal"] is not None for r in rows),
            "text_path_s": text_s, "block_seconds": timing, "summary": runner.summary(),
-           "kernel_files": mc.kernel_files_hash(),
+           "kernel_files": code_hash,
            "schedules": {str(k): {i: describe(s) for i, s in enumerate(runner._schedules[k])} for k in keys}}
     if a.check_pad:
         res["pad_watch"] = {"rows": pads, "all_finite": all(p["pad_finite"] for p in pads),
@@ -406,36 +542,58 @@ def cmd_pass(a):
     mc.write_json(R / f"pass{a.tag}.json", res)
     torch.save(outs, R / f"pass_out{a.tag}.pt")
     mc.log({"all_pass": res["all_pass"], "ratios": [round(r["ratio"], 3) for r in rows],
-            "max_ratio": max(r["ratio"] for r in rows)})
+            "max_ratio": max(r["ratio"] for r in rows), "rel_checked": res["rel_checked"],
+            "bytes_checked": res["bytes_checked"], "bytes_equal": sum(bool(r["bytes_equal"]) for r in rows),
+            "text": {k: round(v["rel_l2"], 6) for k, v in texts.items()}})
+
+
+def _out_path(p):
+    """compare의 파일 인자: 절대 경로가 아니면 결과 루트(~/nkidnn/out/moss) 기준."""
+    from pathlib import Path
+    p = Path(os.path.expanduser(p))
+    return p if p.is_absolute() else mc.OUT / p
 
 
 def cmd_compare(a):
-    """두 pass 출력 파일 사이의 차이(--files 경로 둘, 또는 --tags로 R/pass_out<태그>.pt). 키마다 rel L2, 바이트 동일,
-    그리고 같은 캡처의 GPU BF16 대 FP32 차이에 대한 비율(버킷 판정: 0.1 이하)."""
-    from pathlib import Path
-    fa, fb = (Path(f) for f in a.files) if a.files else (R / f"pass_out{t}.pt" for t in a.tags)
-    x = torch.load(fa, weights_only=True)
-    y = torch.load(fb, weights_only=True)
-    caps, res = {}, {"a": str(fa), "b": str(fb), "rows": {}}
-    for k in sorted(x):
-        if k not in y:
-            continue
-        image, s, kind = k.split("|")
-        if image not in caps:
-            caps[image] = mc.load_capture(image)
-        cap = caps[image]
-        si = cap["steps"].index(int(s))
-        gpu = mc.rel_l2(cap["out"]["bf16_c32"][kind][si], cap["out"]["fp32_c32"][kind][si])
-        d = mc.rel_l2(x[k], y[k])
-        res["rows"][k] = {"rel_l2": d, "identical": bool(torch.equal(x[k], y[k])), "gpu_bf16_vs_fp32": gpu,
-                          "ratio_to_gpu": d / gpu, "pass_0.1": d <= 0.1 * gpu}
-        mc.log(k, res["rows"][k])
-    rs = res["rows"].values()
-    res.update(n=len(res["rows"]), all_identical=all(r["identical"] for r in rs),
-               all_pass_0p1=all(r["pass_0.1"] for r in rs), max_ratio=max((r["ratio_to_gpu"] for r in rs), default=None))
-    name = a.name or f"compare_{fa.stem}_vs_{fb.stem}"
+    """pass 출력 파일 쌍(--files a1 b1 [a2 b2 ...], a는 버킷 경로, b는 정확한 길이 경로)을 버킷 규칙으로 판정한다.
+
+    경우(이미지|스텝|종류)마다 두 출력 각각의 비율(FP32 대비 오차 / GPU BF16의 FP32 대비 오차, 같은 캡처)을 구하고
+    버킷 경로 비율 / 정확한 길이 경로 비율 <= 1.15면 통과(주 세션이 채택한 규칙, 2026-12-08). 두 출력 사이의 상대 L2와
+    바이트 동일도 적는다(폐기한 "GPU BF16 대 FP32 차이의 0.1배" 기준은 쓰지 않는다: 수학적으로 같은 두 경로도 끝자리
+    차이가 42블록을 지나며 각 경로의 반올림 잡음 크기까지 자란다). 여러 쌍을 주면 한 표로 낸다(18경우 표:
+    m_t2/pass_out_b128.pt m_t2/pass_out_exact.pt m_t2/pass_out_b128_table.pt m_t1/pass_out_table.pt)."""
+    files = list(a.files) if a.files else [str(R / f"pass_out{t}.pt") for t in a.tags]
+    if len(files) % 2:
+        raise SystemExit("compare: --files takes pairs (bucket path, exact path)")
+    caps, res = {}, {"pairs": [], "rows": {}, "rule": f"ratio(bucket) / ratio(exact) <= {REL_TOL}"}
+    for fa, fb in zip(files[0::2], files[1::2]):
+        fa, fb = _out_path(fa), _out_path(fb)
+        res["pairs"].append([str(fa), str(fb)])
+        x = torch.load(fa, weights_only=True)
+        y = torch.load(fb, weights_only=True)
+        for k in sorted(x):
+            if k not in y:
+                continue
+            image, s, kind = k.split("|")
+            if image not in caps:
+                caps[image] = mc.load_capture(image)
+            cap = caps[image]
+            si = cap["steps"].index(int(s))
+            f32 = cap["out"]["fp32_c32"][kind][si]
+            gpu = mc.rel_l2(cap["out"]["bf16_c32"][kind][si], f32)
+            ra, rb = mc.rel_l2(x[k], f32) / gpu, mc.rel_l2(y[k], f32) / gpu
+            res["rows"][k] = {"ratio_bucket": ra, "ratio_exact": rb, "bucket_over_exact": ra / rb,
+                              "pass": ra / rb <= REL_TOL and bool(torch.isfinite(x[k]).all()),
+                              "rel_l2_between": mc.rel_l2(x[k], y[k]), "identical": bool(torch.equal(x[k], y[k])),
+                              "gpu_bf16_vs_fp32": gpu, "file_bucket": fa.name, "file_exact": fb.name}
+            mc.log(k, {kk: (round(v, 4) if isinstance(v, float) else v) for kk, v in res["rows"][k].items()})
+    rs = list(res["rows"].values())
+    q = [r["bucket_over_exact"] for r in rs]
+    res.update(n=len(rs), all_pass=all(r["pass"] for r in rs), all_identical=all(r["identical"] for r in rs),
+               bucket_over_exact_min=min(q, default=None), bucket_over_exact_max=max(q, default=None))
+    name = a.name or ("compare_" + "_".join(_out_path(f).stem for f in files[:2]))
     mc.write_json(R / f"{name}.json", res)
-    mc.log({k: v for k, v in res.items() if k != "rows"})
+    mc.log({k: v for k, v in res.items() if k not in ("rows", "pairs")})
 
 
 def block_gflop(N, D=D, hidden=HIDDEN):
@@ -523,23 +681,135 @@ def cmd_wrong_bucket(a):
             row = _judge(y, cap, si, "cond", "C32")
             row["ratio_vs_exact"] = row["ratio"] / ex
             row["vs_baseline"] = mc.rel_l2(y, base)
-        except Exception as e:  # noqa: BLE001 (NaN 검사 등으로 실패하면 그것도 걸린 것이다)
-            row = {"error": f"{type(e).__name__}: {str(e)[:300]}", "ratio_vs_exact": float("inf")}
+        except Exception as e:  # noqa: BLE001 (예외는 판정 실패와 따로 적는다)
+            row = {"error": f"{type(e).__name__}: {str(e)[:300]}", "ratio_vs_exact": None}
         finally:
             for attr in ("key_mask_cpu", "key_valid"):
                 if attr in w.__dict__:
                     delattr(w, attr)
             mw.rope_kernel_table = orig_rope
             w._rope_cache.clear()
-        row["caught"] = row["ratio_vs_exact"] > 1.15
+        # result: "caught"(판정 기준을 넘음) / "missed"(판정을 통과) / "error"(돌다가 예외: 판정으로 걸린 것이 아니다)
+        row["result"] = "error" if "error" in row else ("caught" if row["ratio_vs_exact"] > REL_TOL else "missed")
+        row["caught"] = row["result"] == "caught"
         res["variants"][name] = row
         mc.log(name, row)
     after = runner.forward_cpu(x, t, w.prepare_context(emb))
     res["after_restore_identical"] = bool(torch.equal(after, base))
-    res["all_caught"] = all(v["caught"] for v in res["variants"].values())
+    res["all_caught"] = all(v["result"] == "caught" for v in res["variants"].values())
+    res["errors"] = [k for k, v in res["variants"].items() if v["result"] == "error"]
     mc.write_json(R / f"wrong_bucket{a.tag}.json", res)
     mc.log({"all_caught": res["all_caught"], "after_restore_identical": res["after_restore_identical"],
             "baseline_ratio_vs_exact": res["baseline"]["ratio_vs_exact"]})
+
+
+CHIP_WRONGS = ("rope_text_plus1", "text_bu_bg", "text_bq_bk", "mask_last_valid")
+
+
+def _chip_mutation(name, w, buckets):
+    """칩 전용 배선(호스트 계약 계산이 거치지 않는 곳)을 일부러 틀리게 한다. -> 되돌리는 함수 목록.
+    rope_text_plus1: 결합 RoPE 표의 텍스트 좌표 f를 +1(rope()가 쓰는 moss_image.rope_coordinates). text_bu_bg,
+    text_bq_bk: 텍스트 블록 bias 버퍼를 서로 바꾼다(장치 텐서). mask_last_valid: 마지막 유효 텍스트 키를 마스크로 가린다
+    (결합 블록 키 마스크와 텍스트 블록 SDPA 마스크 둘 다. 버킷일 때만)."""
+    from nkidnn.models import moss_image as mi
+    undo = []
+    if name == "rope_text_plus1":
+        orig = mi.rope_coordinates
+
+        def coords(h, wd, L, device=None):
+            c = orig(h, wd, L, device)
+            if h * wd > 0:
+                c[h * wd:, 1] += 1
+            return c
+        mi.rope_coordinates = coords
+        undo.append(lambda: setattr(mi, "rope_coordinates", orig))
+    elif name in ("text_bu_bg", "text_bq_bk"):
+        n1, n2 = ("bu", "bg") if name == "text_bu_bg" else ("bq", "bk")
+        for j in range(w.num_text_blocks):
+            ta, tb = getattr(w, f"t{j}_{n1}"), getattr(w, f"t{j}_{n2}")
+            va, vb = ta.cpu().clone(), tb.cpu().clone()
+            ta.copy_(vb.to(ta.device))
+            tb.copy_(va.to(tb.device))
+            undo.append(lambda ta=ta, tb=tb, va=va, vb=vb: (ta.copy_(va.to(ta.device)), tb.copy_(vb.to(tb.device))))
+    elif name == "mask_last_valid":
+        if not buckets:
+            raise ValueError("mask_last_valid needs buckets (the exact-length path has no key mask)")
+        okm, okv = w.key_mask_cpu, w.key_valid
+
+        def km(hw, b):
+            m = okm(hw, b).clone()
+            m[0, hw + b.valid - 1] = 0.0
+            return m
+
+        def kv(grid):
+            m = okv(grid).clone()
+            H, W, L, Lb = (int(g) for g in grid)
+            m[H * W + L - 1] = False
+            return m
+        w.key_mask_cpu, w.key_valid = km, kv
+        undo.append(lambda: [delattr(w, n) for n in ("key_mask_cpu", "key_valid") if n in w.__dict__])
+    else:
+        raise ValueError(name)
+    w._rope_cache.clear()
+    undo.append(w._rope_cache.clear)
+    return undo
+
+
+def cmd_wrong_chip(a):
+    """칩 전용 배선 변이가 pass 판정(절대, 기준 대비 상대, 같은 코드면 바이트, 칩 텍스트 경로 대 FP32 계약 계산)에서
+    걸리는지(M-T2 리뷰 권고 1). 이미지 a.images[0], 스텝 a.steps, 조건·비조건. 변이마다 어느 판정이 걸었는지 적는다.
+    마지막에 변이를 모두 되돌린 실행이 처음 실행과 바이트 동일한지 본다."""
+    runner, dev, tc = chip_runner(a.constants, a.buckets, text_copy=True)
+    w = runner.wiring
+    mode = pass_mode(a.buckets)
+    code_hash = mc.kernel_files_hash()
+    base = load_baseline(a.baseline)
+    images = a.images[:1]
+    rows0, outs0, texts0, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash)
+    res = {"mode": mode, "image": images[0], "steps": a.steps, "baseline_run": _wrong_summary(rows0, texts0),
+           "variants": {}}
+    mc.log("baseline run", res["baseline_run"])
+    variants = [v for v in a.variants if v != "mask_last_valid" or a.buckets]
+    for name in variants:
+        undo = _chip_mutation(name, w, a.buckets)
+        try:
+            rows, outs, texts, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash)
+            row = _wrong_summary(rows, texts)
+            row["result"] = "caught" if row["caught_by"] else "missed"
+        except Exception as e:  # noqa: BLE001 (예외는 판정으로 걸린 것과 따로 적는다)
+            row = {"result": "error", "error": f"{type(e).__name__}: {str(e)[:300]}"}
+        finally:
+            for f in reversed(undo):
+                f()
+        res["variants"][name] = row
+        mc.log(name, row)
+    rows1, outs1, _, _ = judged_passes(runner, tc, images, a.steps, mode, base, code_hash)
+    res["after_restore_identical"] = all(torch.equal(outs1[k], outs0[k]) for k in outs0)
+    res["all_caught"] = all(v["result"] == "caught" for v in res["variants"].values())
+    res["caught_without_bytes"] = {k: [c for c in v.get("caught_by", []) if c != "bytes"]
+                                   for k, v in res["variants"].items()}
+    mc.write_json(R / f"wrong_chip{a.tag}.json", res)
+    mc.log({"all_caught": res["all_caught"], "after_restore_identical": res["after_restore_identical"],
+            "caught_without_bytes": res["caught_without_bytes"]})
+
+
+def _wrong_summary(rows, texts):
+    """변이 판정 요약: 경우마다의 비율과 기준 대비 배수, 걸린 판정의 종류."""
+    by = set()
+    for r in rows:
+        if not r["pass_abs"]:
+            by.add("abs")
+        if r["pass_rel"] is False:
+            by.add("rel")
+        if r["bytes_equal"] is False:
+            by.add("bytes")
+        if r["pass_text"] is False:
+            by.add("text")
+    rel = [r["ratio_vs_base"] for r in rows if r["ratio_vs_base"] is not None]
+    return {"caught_by": sorted(by), "ratios": [round(r["ratio"], 4) for r in rows],
+            "ratio_vs_base": [round(v, 3) for v in rel], "ratio_vs_base_max": max(rel, default=None),
+            "text_rel_l2": {k: v["rel_l2"] for k, v in texts.items()},
+            "cases": [f"{r['step']}|{r['kind']}" for r in rows]}
 
 
 def cmd_amplify(a):
@@ -870,11 +1140,15 @@ def cmd_time(a):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("cmd", choices=["bcheck", "warm", "warm-edges", "block-prep", "block", "pass", "wrong", "diag",
-                                    "compare", "cfg", "time", "growth", "wrong-bucket", "amplify", "neff"])
+                                    "compare", "cfg", "time", "growth", "wrong-bucket", "amplify", "neff",
+                                    "wrong-chip"])
     p.add_argument("--constants", default="shared", choices=["shared", "per_block"])
     p.add_argument("--images", nargs="*", default=[mc.CAPTURE_ID])
     p.add_argument("--tags", nargs=2, default=None)
-    p.add_argument("--files", nargs=2, default=None, help="compare: pass 출력 파일 경로 둘")
+    p.add_argument("--files", nargs="+", default=None, help="compare: pass 출력 파일 쌍(버킷 경로, 정확한 길이 경로)들")
+    p.add_argument("--baseline", default=None, help="pass: 기준 기록 json(기본 이 스크립트 옆 moss_pass_baseline.json)")
+    p.add_argument("--save-baseline", action="store_true", help="pass: 이번 행을 기준 기록에 쓴다")
+    p.add_argument("--no-text-check", action="store_true", help="pass: 칩 텍스트 경로 대 FP32 계약 계산 대조를 끈다")
     p.add_argument("--name", default=None, help="compare: 결과 파일 이름(확장자 없이)")
     p.add_argument("--outdir", default="m_t1", help="결과 폴더(~/nkidnn/out/moss/<outdir>)")
     p.add_argument("--buckets", type=int, default=0, help="텍스트 버킷 단위(0이면 정확한 길이)")
@@ -889,7 +1163,9 @@ def main():
     p.add_argument("--blocks", nargs="*", type=int, default=None)
     p.add_argument("--steps", nargs="*", type=int, default=[0, 25, 49])
     p.add_argument("--step", type=int, default=25)
-    p.add_argument("--variants", nargs="*", default=["ug_swap", "rope_unrotated", "mod_swap"])
+    p.add_argument("--variants", nargs="*", default=None,
+                   help="wrong: ug_swap rope_unrotated mod_swap / wrong-bucket: mask_off image_f_bucket / wrong-chip: "
+                        + " ".join(CHIP_WRONGS))
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--eps", nargs="*", type=float, default=[5e-7, 5e-6], help="amplify: x0에 얹는 상대 잡음 크기")
     p.add_argument("--tag", default="")
@@ -898,6 +1174,9 @@ def main():
     R = mc.OUT / a.outdir
     if a.cmd in ("block", "block-prep") and not a.blocks:
         a.blocks = [13, 40]
+    if a.variants is None:
+        a.variants = {"wrong": ["ug_swap", "rope_unrotated", "mod_swap"], "wrong-bucket": ["mask_off", "image_f_bucket"],
+                      "wrong-chip": list(CHIP_WRONGS)}.get(a.cmd, [])
     globals()["cmd_" + a.cmd.replace("-", "_")](a)
 
 
