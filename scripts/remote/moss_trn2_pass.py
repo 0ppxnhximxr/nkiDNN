@@ -123,9 +123,9 @@ class ZeroWiring:
         raise NotImplementedError("compiler halves are not warmed with zero tensors here (warm-edges does the text one)")
 
 
-def _runner(wiring):
+def _runner(wiring, size_limit_gb=None):
     from nkidnn.models.spec_runner import SpecRunner
-    return SpecRunner(wiring)
+    return SpecRunner(wiring, size_limit_gb=size_limit_gb)
 
 
 def describe(sched):
@@ -188,7 +188,7 @@ def cmd_warm(a):
     res = {"tokens": a.tokens[0], "blocks": {}, "constants": a.constants, "mask_tail": a.mask_tail}
     N = a.tokens[0]
     w = ZeroWiring(dev, a.constants, key_mask=bool(a.mask_tail))
-    r = _runner(w)
+    r = _runner(w, a.size_limit)
     key = (N, 1, 0, a.mask_tail)
     x = torch.zeros(D, N, dtype=torch.float32).to(dev)
     mods = w.mods()
@@ -1241,6 +1241,8 @@ def main():
     p.add_argument("--name", default=None, help="compare: 결과 파일 이름(확장자 없이)")
     p.add_argument("--outdir", default="m_t1", help="결과 폴더(~/nkidnn/out/moss/<outdir>)")
     p.add_argument("--buckets", type=int, default=0, help="텍스트 버킷 단위(0이면 정확한 길이)")
+    p.add_argument("--size-limit", type=float, default=None,
+                   help="warm: 계획기의 컴파일 크기 한도 GB(낮추면 결합 블록 대신 stages + head 묶음)")
     p.add_argument("--mask-tail", type=int, default=0, help="bcheck/warm/warm-edges: 키 마스크 꼬리(0이면 마스크 없음)")
     p.add_argument("--check-pad", action="store_true", help="pass: 채운 토큰 열의 유한성 감시")
     p.add_argument("--dump-blocks", nargs="*", type=int, default=None, help="pass: 이 블록들의 출력(유효 토큰)을 저장")

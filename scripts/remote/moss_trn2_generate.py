@@ -55,14 +55,16 @@ def ref_paths(image):
     return {"noise": d / "noise.pt", "fp32": d / "fp32_c32.pt", "bf16": d / "bf16_c32.pt", "traj": d / "traj_fp32_c32.pt"}
 
 
-def make_multi(buckets):
+def make_multi(buckets, size_limit_gb=None):
     import torch_neuronx  # noqa: F401
 
     from nkidnn.models.multicore import MultiCoreDiT
     from nkidnn.models.specs.moss_wiring import moss_runner
 
     def make_runner():
-        return moss_runner(mc.make_wiring("fp32", constants="shared", buckets=buckets or None))
+        # size_limit_gb: 계획기의 컴파일 크기 한도(None이면 기본값). 낮추면 결합 블록 대신 stages + head 묶음으로 간다
+        return moss_runner(mc.make_wiring("fp32", constants="shared", buckets=buckets or None),
+                           size_limit_gb=size_limit_gb)
     devs = [torch.device("neuron:0"), torch.device("neuron:1")]
     t0 = time.time()
     multi = MultiCoreDiT(make_runner, devs, dtype=torch.float32)
@@ -165,9 +167,22 @@ def gen_tag(a):
     return a.tag
 
 
+def _schedule_summary(multi):
+    """장치마다 실행기가 고른 칸과 head 묶음(일정 키별). 큰 길이에서 어느 칸으로 돌았는지 기록에 남긴다."""
+    out = []
+    for r in multi.runners:
+        for k in sorted(r._schedules):
+            rows = {}
+            for i, s in enumerate(r._schedules[k]):
+                key = f"{s.rung}/G{','.join(str(g.head_groups) for g in s.segments if g.kind != 'compiler')}"
+                rows.setdefault(key, []).append(i)
+            out.append({"key": list(k), "rungs": rows})
+    return out
+
+
 def cmd_gen(a):
     gen_tag(a)
-    multi = make_multi(tuple(a.bucket_list) if a.bucket_list else a.buckets)
+    multi = make_multi(tuple(a.bucket_list) if a.bucket_list else a.buckets, a.size_limit)
     w = multi.runners[0].wiring
     u_emb = mc.load_cond("c32", NEG)[0][None]
     (R / "latents").mkdir(parents=True, exist_ok=True)
@@ -214,6 +229,7 @@ def cmd_gen(a):
                "step_ms_last10_mean": sum(times[-10:]) / 10, "step_ms_all": [round(v, 2) for v in times],
                "text_path_s": text_s, "wall_s": wall, "loadavg_before": la0, "loadavg_after": la1,
                "run": "corerun.sh 1-2 (normal lock, not --perf: the chip is shared)",
+               "size_limit_gb": a.size_limit, "schedules": _schedule_summary(multi),
                "kernel_files": mc.kernel_files_hash()}
         if traj is not None:
             rows.append({"step": "final", "rel_l2": e_trn})
@@ -447,7 +463,12 @@ def main():
     p.add_argument("--force", action="store_true", help="judge --save-baseline: 코드가 바뀐 재기록에서 1.15배를 넘어도 쓴다")
     p.add_argument("--tag", default="")
     p.add_argument("--tags", nargs=2, default=None)
+    p.add_argument("--outdir", default="m_t3", help="결과 폴더(~/nkidnn/out/moss/<outdir>)")
+    p.add_argument("--size-limit", type=float, default=None,
+                   help="gen: 계획기의 컴파일 크기 한도 GB(낮추면 결합 블록 대신 stages + head 묶음. 1456² 이상에서 쓴다)")
     a = p.parse_args()
+    global R
+    R = mc.OUT / a.outdir
     {"gen": cmd_gen, "judge": cmd_judge, "same": cmd_same, "policy": cmd_policy, "record": cmd_record}[a.cmd](a)
 
 
