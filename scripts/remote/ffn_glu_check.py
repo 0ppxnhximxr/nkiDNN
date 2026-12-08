@@ -136,6 +136,25 @@ SUITES = {
         "pass ffn_glu:D=4096,H=12288,L=600,B=2,act=swiglu,mod=0",
         "pass ffn_glu:D=3072,H=8192,L=200,B=2,act=situ,ga=6.0,ua=15.0",
     ],
+    # K3-T4 긴 길이(코어당 블록이 많아 버퍼 구간을 나누는 길이). 시뮬레이터는 구간을 억지로 잘게(seg_blocks).
+    "long_sim": [
+        "pass ffn_glu:D=256,H=512,L=2100,act=situ,ga=6.0,ua=15.0,tok_block=128,seg_blocks=2",
+        "pass ffn_glu:D=384,H=640,L=750,B=2,act=swiglu,mod=0,bias=1,res=bf16,out=bf16,tok_block=128,seg_blocks=1",
+        "pass ffn_glu:D=256,H=512,L=367,B=3,act=situ,norm=layer,res=bf16,out=fp32,ga=6.0,ua=15.0,tok_block=128,"
+        "ln_chunk=64,seg_blocks=3",
+        "fail ffn_glu:D=256,H=512,L=2100,act=situ,ga=6.0,ua=15.0,tok_block=128,seg_blocks=2,wrong=swap",
+    ],
+    "long_chip": [
+        "pass ffn_glu:D=3072,H=8192,L=11264,act=situ,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=16512,act=situ,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=16512,act=situ,res=bf16,out=bf16,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=5632,B=2,act=situ,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=11264,act=situ,norm=layer,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=3072,H=8192,L=11264,act=situ,mod=0,bias=1,ga=6.0,ua=15.0",
+        "pass ffn_glu:D=4096,H=12288,L=8192,act=swiglu,mod=0,res=fp32",
+        "fail ffn_glu:D=3072,H=8192,L=16512,act=situ,ga=6.0,ua=15.0,wrong=swap",
+        "fail ffn_glu:D=3072,H=8192,L=11264,act=situ,ga=6.0,ua=15.0,wrong=gate",
+    ],
 }
 
 # 성능 측정 구성: 이름 -> 문제. SwiGLU 구성은 nkilib mlp SwiGLU 기준선과 같은 크기(D, H, 토큰)다.

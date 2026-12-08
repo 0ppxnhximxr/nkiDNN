@@ -40,6 +40,29 @@ x는 [D, T](특징이 partition 축, 토큰이 free 축)이다. 정규화 입력
   타일 합이 통계 행렬곱보다 늦어 블록 경계에서 Tensor Engine이 섰다.
 - 손으로 맞춘 지연 인자는 없다. 엔진 사이 순서는 컴파일러의 의존성 추적에 맡긴다. 컴파일러가 모르는 코어 간 의존
   (은닉 나누기의 교환 버퍼)만 장벽으로 묶고, 장벽 앞에 다른 코어 몫 타일이 모두 있는지 assert로 본다.
+- 가중치 링 두 개는 토큰 블록 구간마다 새로 잡는다(glu_seg_blocks). 아래 "긴 길이에서 무너지던 현상".
+
+긴 길이에서 무너지던 현상(K3-T4, 2026-12-08, Trn2 칩, 논리 코어 하나, nrtpy device, scripts/remote/ffn_long*.py)
+    예전 커널은 링을 커널 전체에서 한 벌만 썼다. MOSS 꼴(D 3072, H 8192, SiTU, RMSNorm, fp32 잔차)에서 코어당 블록
+    10개(토큰 10240)까지 98%이고 11개(11264)부터 40%로 떨어졌다(10.02 -> 26.94 ms, 16512 41.26 ms, 20480 48.84 ms).
+    - 원인은 첫 선형층 가중치 링 할당 하나다. 그 링만 구간마다 새로 잡으면 11264에서 11.02 ms(98.2%)이고, 정규화 입력 hn만
+      새로 잡으면 26.98 ms 그대로다(두 할당의 행렬곱 읽기 수는 같다).
+    - 느린 판의 프로파일: Tensor Engine이 소프트웨어 DGE 큐 세마포어(가중치 DMA 완료)를 기다리는 1 us 넘는 틈이 2723개
+      (합 10.5 ms, 빠른 판은 6개), 스로틀 0.5 한도 구간이 시간의 63%(빠른 판 0.3%). 가중치 미리 읽기가 행렬곱보다 앞서지
+      못한다. 명령 수는 거의 같다(Tensor Engine 명령 205,688개 대 205,683개).
+    - 문턱은 링 할당 하나의 (행렬곱 읽기 수 R, DMA 쓰기 수 W)로 갈린다. 길이 하나가 아니라 R과 W를 따로 움직여 쟀다
+      (블록당 R = 출력 타일 x 수축 타일, W = 출력 타일 x 수축 덩어리 수):
+        빠름: (30720, 2560) MOSS 블록 10개·H 4096 블록 20개·tok_block 256 블록 10개, (32768, 2048) D 2048 블록 16개,
+              (34816, 2176) D 2048 블록 17개, (33792, 1408)·(36864, 1536) w_chunk 24 블록 11·12개, (12288, 3072) w_chunk 4
+        느림: (33792, 2816) MOSS 블록 11개·tok_block 256 블록 11개, (32256, 2688) H 4096 블록 21개, (40960, 2560) D 2048
+              블록 20개, (27648, 3456)·(30720, 3840) w_chunk 8 블록 9·10개, (18432, 4608) w_chunk 4 블록 6개
+      R만으로도 W만으로도 갈리지 않는다(R 34816 빠름 / 32256 느림, W 2560 빠름 / 2560 느림). 컴파일 로그의 alloc_semaphores
+      "Max writers / Max Readers"가 이 링의 W, R이다. 문서로 확인한 규칙이 아니라서 잰 빠른 점(RING_FAST_POINTS) 안에
+      드는 블록 수만 한 링에 묶는다. 셀프 어텐션(attention2.py 모듈 설명 "긴 구간")도 같은 종류의 현상이다.
+      MOSS 앞단 attn_front_fm(q·k·v)은 토큰 20480에서 링이 (31104, 2592)이고 91.8%로 정상이다.
+    - 고친 뒤(조용한 칩, --perf, 세 바퀴 최소): 11264 26.94 -> 11.01 ms(98.2%), 16512 41.25 -> 16.13 ms(98.3%),
+      20480 48.83 -> 19.97 ms(98.5%). 링을 새로 잡아도 명령은 같고 출력은 같은 입력에서 바이트 단위로 같다. 블록이
+      문턱 아래인 구성(4096~10240, MOSS 결합 블록 4224~8793)은 IR이 그대로다.
 
 가중치 배치
     w_ug_t = glu_tile_weight(w_up, w_gate): [2H/128, 128, D/128, 128], 출력 타일 2j는 g_j, 2j+1은 u_j
@@ -241,6 +264,45 @@ def _tiles(n):
     return [(i * F_MOV, min(F_MOV, n - i * F_MOV)) for i in range(_cdiv(n, F_MOV))]
 
 
+# 가중치 링 할당 하나가 견디는 (행렬곱 읽기 수, DMA 쓰기 수). 이 점들 중 하나 이하(두 수 모두)면 칩에서 빠르다고 잰
+# 점이다(K3-T4, 2026-12-08, nrtpy device. 모듈 설명 "긴 길이에서 무너지던 현상"). 가장 가까운 느린 점은
+# (32256, 2688)(H 4096, 블록 21개), (40960, 2560)(D 2048, 블록 20개), (27648, 3456)(w_chunk 8, 블록 9개)다.
+# 컴파일러의 규칙을 문서로 확인하지 못해 잰 점만 쓴다(두 수 중 하나가 늘어서 빨라지는 일은 없다고 본다).
+RING_FAST_POINTS = ((36864, 1536), (34816, 2176), (30720, 2560), (12288, 3072))
+
+
+def glu_ring_counts(Dt, Ht_c, n_tiles, w_chunk):
+    """토큰 블록 하나가 가중치 링 할당 하나에 내는 (행렬곱 읽기 수, DMA 쓰기 수) -> (첫 선형층 링, 둘째 선형층 링)."""
+    return ((2 * Ht_c * Dt * n_tiles, 2 * Ht_c * _cdiv(Dt, w_chunk)),
+            (Dt * Ht_c * n_tiles, Dt * _cdiv(Ht_c, w_chunk)))
+
+
+def _ring_ok(reads, writes):
+    return any(reads <= r and writes <= w for r, w in RING_FAST_POINTS)
+
+
+def glu_seg_blocks(Dt, Ht_c, n_tiles, w_chunk, n_blocks):
+    """가중치 링 한 벌을 같이 쓸 블록 수의 최대값: 두 링 모두 (블록 수 x 블록당 수)가 RING_FAST_POINTS 안에 드는 가장 큰
+    수. 블록 하나도 넘치면 1(블록마다 새 링). n_blocks 이상이면 구간이 하나다(예전과 같은 명령열)."""
+    per = glu_ring_counts(Dt, Ht_c, n_tiles, w_chunk)
+    s = max(1, n_blocks)
+    while s > 1 and not all(_ring_ok(s * r, s * w) for r, w in per):
+        s -= 1
+    return s
+
+
+def _seg_index(n_blocks, seg_blocks):
+    """블록 n_blocks개를 seg_blocks개 이하의 같은 크기 구간으로 나눈다 -> 블록마다 구간 번호."""
+    if n_blocks <= 0:
+        return []
+    n_seg = _cdiv(n_blocks, max(1, int(seg_blocks)))
+    out = []
+    for s in range(n_seg):
+        lo, hi = (n_blocks * s) // n_seg, (n_blocks * (s + 1)) // n_seg
+        out += [s] * (hi - lo)
+    return out
+
+
 def _linear(w_hbm, ring, outs, ks, mov, tok_tiles, evac, before_out=None, w_dma=None):
     """출력 타일 o(outs 순서)마다 sum_{k in ks} w[o, :, k, :].T @ mov(k)를 PSUM에 쌓고 evac(o, accs)로 넘긴다.
 
@@ -289,7 +351,7 @@ def ffn_glu_fm(x_T, scale1p, shift, gate, w_ug_t, w_d_t, b_u=None, b_g=None, b_d
                act="swiglu", act_params=(), norm="rms", eps=1e-6, tok_block=None, ln_chunk=None, w_ring=None,
                ln_keep_d=None, out_dtype=None, plan=None, split="auto", w_dma=None, mod_dma=None, x_dma_split=4,
                ln_presum=True, ln_first_fp32=True, ln_first_fold=False, x_dma=None, io_dma=None, x_bufs=None,
-               w_chunk=W_CHUNK_TILES, xch_barrier=True, phase_stride=2):
+               w_chunk=W_CHUNK_TILES, xch_barrier=True, phase_stride=2, seg_blocks=None):
     """gate형 feed-forward 반쪽. 반환: 갱신된 residual [D, T], x_T와 같은 dtype(out_dtype으로 바꿀 수 있다).
 
     x_T:      [D, T] HBM bf16 또는 fp32. T = B * (샘플당 토큰), 샘플마다 토큰이 연속 구간이다. fp32면 정규화 통계와
@@ -311,6 +373,8 @@ def ffn_glu_fm(x_T, scale1p, shift, gate, w_ug_t, w_d_t, b_u=None, b_g=None, b_d
     w_chunk:  가중치 DMA 한 번에 싣는 수축 타일 수(기본 16 = bf16에서 partition당 4 KiB).
     phase_stride: 다음 블록 정규화 단계를 둘째 선형층의 출력 타일 몇 개마다 하나씩 끼울지(최대값. 단계가 많으면 줄인다).
     xch_barrier: 검증 전용. False면 split="hidden"의 코어 장벽을 빼서 틀린 결과가 나와야 한다(검증의 검증).
+    seg_blocks: 가중치 링 한 벌을 같이 쓰는 토큰 블록 수. None이면 glu_seg_blocks(코어당 블록이 많은 긴 길이에서만
+              나눈다). 검증용으로 작게 줄 수 있다(출력은 같아야 한다).
     w_dma, mod_dma, x_dma, io_dma: 가중치(튜플이면 덩어리마다 돌려 쓴다), 변조 벡터, 정규화용 x 적재, residual 재적재·출력·부분합 교환의 DMA 경로
               ("sync", "act", None=컴파일러 기본).
     ln_presum, ln_first_fp32: ffn_half_fm과 같다(둘째 블록부터 특징 타일을 VectorE에서 먼저 더함 / 첫 블록의 제곱합을
@@ -412,17 +476,25 @@ def ffn_glu_fm(x_T, scale1p, shift, gate, w_ug_t, w_d_t, b_u=None, b_g=None, b_d
         if b_d is not None:
             _load_vec_pk(bd_sb[0:P, 0:Dt], b_d, Dt, None, mod_dma)
 
-    # ---- 큰 버퍼는 한 번만 잡고 블록마다 다시 쓴다.
+    # ---- 큰 버퍼는 한 번만 잡고 블록마다 다시 쓴다. 가중치 링 둘만 구간(블록 몇 개)마다 새로 잡는다(glu_seg_blocks,
+    # 모듈 설명 "긴 길이에서 무너지던 현상"). 구간이 하나면 예전과 같은 명령열이다.
     a_sb = nl.ndarray((P, Ht_c, tok_block), dtype=bf16, buffer=nl.sbuf)
     hn_sb = nl.ndarray((P, Dt, tok_block), dtype=bf16, buffer=nl.sbuf)
     # 정규화 조각(norm.PhaseNorm, ffn 변종): x 덩어리 버퍼 x_bufs벌과 평균 뺀 값 버퍼를 여기서 잡는다(예전 자리 그대로).
     # fp32 잔차면 평균을 뺀 값을 x 덩어리에 제자리로 쓴다. shift가 없으면 VectorE 한 명령 정규화다.
     ln = PhaseNorm(x_T, D, T, tok_per_sample, eps, s1p_sb, shift_sb, ln_chunk, ln_keep_d, x_dma_split, x_kw,
                    kind=norm, ones=ones, ones32=ones32, x_bufs=x_bufs)
-    ug_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=w_ug_t.dtype, buffer=nl.sbuf)
-    d_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=w_d_t.dtype, buffer=nl.sbuf)
+
+    def new_rings():
+        return (nl.ndarray((P, w_ring, w_chunk, P), dtype=w_ug_t.dtype, buffer=nl.sbuf),
+                nl.ndarray((P, w_ring, w_chunk, P), dtype=w_d_t.dtype, buffer=nl.sbuf))
+
+    rings = {0: new_rings()}
     nslot = GLU_SLOTS[kind]
     glu_tmp = nl.ndarray((P, GLU_PAIRS_IN_FLIGHT * nslot, tok_block), dtype=fp32, buffer=nl.sbuf)
+    if seg_blocks is None:
+        seg_blocks = glu_seg_blocks(Dt, Ht_c, _cdiv(tok_block, F_MOV), w_chunk, len(blocks))
+    seg_of = _seg_index(len(blocks), seg_blocks)
 
     def phases_for(bi, fold, first):
         t0, tb = blocks[bi]
@@ -470,6 +542,9 @@ def ffn_glu_fm(x_T, scale1p, shift, gate, w_ug_t, w_d_t, b_u=None, b_g=None, b_d
     for bi, (t0, tb) in enumerate(blocks):
         tiles = _tiles(tb)
         segs = _segments(t0, tb, tok_per_sample)
+        if seg_of[bi] not in rings:
+            rings[seg_of[bi]] = new_rings()     # 새 구간의 첫 블록: 가중치 링 둘을 새로 잡는다
+        ug_ring, d_ring = rings[seg_of[bi]]
 
         # ---- 첫 선형층: 출력 타일 2j = g_j, 2j+1 = u_j. g_j를 꺼내며 gate 가지 활성, u_j를 꺼내며 곱까지.
         def evac1(o, accs, tiles=tiles):

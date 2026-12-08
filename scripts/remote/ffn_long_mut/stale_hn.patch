@@ -1,0 +1,12 @@
+--- a/nkidnn/kernels/ffn_glu.py
++++ b/nkidnn/kernels/ffn_glu.py
+@@ -638,7 +638,8 @@
+             continue
+ 
+         # ---- 둘째 선형층: out = x + gate * (W_d a + b_d). 다음 블록의 정규화를 사이사이 끼운다.
+-        nxt = phases_for(bi + 1, ln_presum, False) if bi + 1 < len(blocks) else []
++        nxt = (phases_for(bi + 1, ln_presum, False)
++               if bi + 1 < len(blocks) and seg_of[bi + 1] == seg_of[bi] else [])   # MUT stale_hn
+         xres = {}
+ 
+         # 다음 블록 정규화 단계를 출력 타일 phase_stride개마다 하나씩 흘린다. 단계 사이가 출력 타일 하나(MOSS 폭에서

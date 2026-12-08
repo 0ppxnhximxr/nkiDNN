@@ -1,0 +1,103 @@
+--- a/nkidnn/kernels/ffn_glu.py
++++ b/nkidnn/kernels/ffn_glu.py
+@@ -241,6 +241,18 @@
+     return [(i * F_MOV, min(F_MOV, n - i * F_MOV)) for i in range(_cdiv(n, F_MOV))]
+ 
+ 
++def _seg_index(n_blocks, seg_blocks):
++    """블록 n_blocks개를 seg_blocks개 이하의 같은 크기 구간으로 나눈다 -> 블록마다 구간 번호."""
++    if n_blocks <= 0:
++        return []
++    n_seg = _cdiv(n_blocks, max(1, int(seg_blocks)))
++    out = []
++    for s in range(n_seg):
++        lo, hi = (n_blocks * s) // n_seg, (n_blocks * (s + 1)) // n_seg
++        out += [s] * (hi - lo)
++    return out
++
++
+ def _linear(w_hbm, ring, outs, ks, mov, tok_tiles, evac, before_out=None, w_dma=None):
+     """출력 타일 o(outs 순서)마다 sum_{k in ks} w[o, :, k, :].T @ mov(k)를 PSUM에 쌓고 evac(o, accs)로 넘긴다.
+ 
+@@ -289,7 +301,8 @@
+                act="swiglu", act_params=(), norm="rms", eps=1e-6, tok_block=None, ln_chunk=None, w_ring=None,
+                ln_keep_d=None, out_dtype=None, plan=None, split="auto", w_dma=None, mod_dma=None, x_dma_split=4,
+                ln_presum=True, ln_first_fp32=True, ln_first_fold=False, x_dma=None, io_dma=None, x_bufs=None,
+-               w_chunk=W_CHUNK_TILES, xch_barrier=True, phase_stride=2):
++               w_chunk=W_CHUNK_TILES, xch_barrier=True, phase_stride=2, seg_blocks=None,
++               seg_fresh=("a", "hn", "x", "ug", "d", "tmp")):
+     """gate형 feed-forward 반쪽. 반환: 갱신된 residual [D, T], x_T와 같은 dtype(out_dtype으로 바꿀 수 있다).
+ 
+     x_T:      [D, T] HBM bf16 또는 fp32. T = B * (샘플당 토큰), 샘플마다 토큰이 연속 구간이다. fp32면 정규화 통계와
+@@ -412,21 +425,40 @@
+         if b_d is not None:
+             _load_vec_pk(bd_sb[0:P, 0:Dt], b_d, Dt, None, mod_dma)
+ 
+-    # ---- 큰 버퍼는 한 번만 잡고 블록마다 다시 쓴다.
+-    a_sb = nl.ndarray((P, Ht_c, tok_block), dtype=bf16, buffer=nl.sbuf)
+-    hn_sb = nl.ndarray((P, Dt, tok_block), dtype=bf16, buffer=nl.sbuf)
+-    # 정규화 조각(norm.PhaseNorm, ffn 변종): x 덩어리 버퍼 x_bufs벌과 평균 뺀 값 버퍼를 여기서 잡는다(예전 자리 그대로).
+-    # fp32 잔차면 평균을 뺀 값을 x 덩어리에 제자리로 쓴다. shift가 없으면 VectorE 한 명령 정규화다.
+-    ln = PhaseNorm(x_T, D, T, tok_per_sample, eps, s1p_sb, shift_sb, ln_chunk, ln_keep_d, x_dma_split, x_kw,
+-                   kind=norm, ones=ones, ones32=ones32, x_bufs=x_bufs)
+-    ug_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=w_ug_t.dtype, buffer=nl.sbuf)
+-    d_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=w_d_t.dtype, buffer=nl.sbuf)
++    # ---- 큰 버퍼는 구간(seg)마다 한 번 잡고 그 구간의 블록이 돌려 쓴다. 구간이 하나면 예전과 같은 명령열이다.
+     nslot = GLU_SLOTS[kind]
+-    glu_tmp = nl.ndarray((P, GLU_PAIRS_IN_FLIGHT * nslot, tok_block), dtype=fp32, buffer=nl.sbuf)
++    if seg_blocks is None:
++        seg_blocks = len(blocks) if len(blocks) > 0 else 1
++    seg_of = _seg_index(len(blocks), seg_blocks)
++    fresh = seg_fresh
++
++    def alloc_seg(prev=None):
++        """구간 하나의 버퍼(a, hn, 정규화 조각의 x 덩어리, 가중치 링 둘, 활성 임시값). prev가 있으면 fresh에 없는 것은
++        prev의 것을 그대로 쓴다(실험용)."""
++        sb = {}
++        sb["a"] = (nl.ndarray((P, Ht_c, tok_block), dtype=bf16, buffer=nl.sbuf)
++                   if prev is None or "a" in fresh else prev["a"])
++        sb["hn"] = (nl.ndarray((P, Dt, tok_block), dtype=bf16, buffer=nl.sbuf)
++                    if prev is None or "hn" in fresh else prev["hn"])
++        # 정규화 조각(norm.PhaseNorm, ffn 변종): x 덩어리 버퍼 x_bufs벌과 평균 뺀 값 버퍼를 여기서 잡는다(예전 자리
++        # 그대로). fp32 잔차면 평균을 뺀 값을 x 덩어리에 제자리로 쓴다. shift가 없으면 VectorE 한 명령 정규화다.
++        sb["ln"] = (PhaseNorm(x_T, D, T, tok_per_sample, eps, s1p_sb, shift_sb, ln_chunk, ln_keep_d, x_dma_split,
++                              x_kw, kind=norm, ones=ones, ones32=ones32, x_bufs=x_bufs)
++                    if prev is None or "x" in fresh else prev["ln"])
++        sb["ug"] = (nl.ndarray((P, w_ring, w_chunk, P), dtype=w_ug_t.dtype, buffer=nl.sbuf)
++                    if prev is None or "ug" in fresh else prev["ug"])
++        sb["d"] = (nl.ndarray((P, w_ring, w_chunk, P), dtype=w_d_t.dtype, buffer=nl.sbuf)
++                   if prev is None or "d" in fresh else prev["d"])
++        sb["tmp"] = (nl.ndarray((P, GLU_PAIRS_IN_FLIGHT * nslot, tok_block), dtype=fp32, buffer=nl.sbuf)
++                     if prev is None or "tmp" in fresh else prev["tmp"])
++        return sb
++
++    bufs = {0: alloc_seg()}
+ 
+     def phases_for(bi, fold, first):
+         t0, tb = blocks[bi]
+-        return ln.phases(hn_sb, t0, tb, fold=fold, first=first)
++        sb = bufs[seg_of[bi]]
++        return sb["ln"].phases(sb["hn"], t0, tb, fold=fold, first=first)
+ 
+     def run_all(phases):
+         for f in phases:
+@@ -470,6 +502,8 @@
+     for bi, (t0, tb) in enumerate(blocks):
+         tiles = _tiles(tb)
+         segs = _segments(t0, tb, tok_per_sample)
++        cur = bufs[seg_of[bi]]
++        a_sb, hn_sb, ug_ring, d_ring, glu_tmp = cur["a"], cur["hn"], cur["ug"], cur["d"], cur["tmp"]
+ 
+         # ---- 첫 선형층: 출력 타일 2j = g_j, 2j+1 = u_j. g_j를 꺼내며 gate 가지 활성, u_j를 꺼내며 곱까지.
+         def evac1(o, accs, tiles=tiles):
+@@ -563,6 +597,10 @@
+             continue
+ 
+         # ---- 둘째 선형층: out = x + gate * (W_d a + b_d). 다음 블록의 정규화를 사이사이 끼운다.
++        if bi + 1 < len(blocks) and seg_of[bi + 1] != seg_of[bi]:
++            # 다음 블록이 새 구간을 연다: 그 구간의 버퍼를 지금 잡는다(다음 블록의 정규화가 이 블록의 둘째 선형층 사이에서
++            # 새 hn에 쓴다).
++            bufs[seg_of[bi + 1]] = alloc_seg(cur)
+         nxt = phases_for(bi + 1, ln_presum, False) if bi + 1 < len(blocks) else []
+         xres = {}
+ 

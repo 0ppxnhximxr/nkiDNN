@@ -75,7 +75,8 @@ OPTS = (Key("tok_block", int, None), Key("ln_chunk", int, None), Key("w_ring", i
         Key("ln_first_fp32", bool, None), Key("split", str, None, ("auto", "tokens", "hidden")),
         Key("ln_first_fold", bool, None), Key("x_dma", str, None, ("sync", "act")),
         Key("io_dma", str, None, ("sync", "act")), Key("w_dma", str, None, ("sync", "act", "alt")),
-        Key("x_bufs", int, None, (1, 2)), Key("w_chunk", int, None), Key("phase_stride", int, None))
+        Key("x_bufs", int, None, (1, 2)), Key("w_chunk", int, None), Key("phase_stride", int, None),
+        Key("seg_blocks", int, None))
 WRONGS = {"gate": Wrong(1.25, float, "gate 벡터 x 인자"),
           "swap": Wrong(1, int, "u와 g 가중치를 뒤바꿔 넘김"),
           "beta": Wrong(24.0, float, "커널에 넘기는 beta_up(situ)"),

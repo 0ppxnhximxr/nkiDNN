@@ -1,0 +1,11 @@
+--- a/nkidnn/kernels/ffn_glu.py
++++ b/nkidnn/kernels/ffn_glu.py
+@@ -493,7 +493,7 @@
+     nslot = GLU_SLOTS[kind]
+     glu_tmp = nl.ndarray((P, GLU_PAIRS_IN_FLIGHT * nslot, tok_block), dtype=fp32, buffer=nl.sbuf)
+     if seg_blocks is None:
+-        seg_blocks = glu_seg_blocks(Dt, Ht_c, _cdiv(tok_block, F_MOV), w_chunk, len(blocks))
++        seg_blocks = max(1, len(blocks))   # MUT noseg
+     seg_of = _seg_index(len(blocks), seg_blocks)
+ 
+     def phases_for(bi, fold, first):

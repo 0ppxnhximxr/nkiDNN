@@ -1,0 +1,12 @@
+--- a/nkidnn/kernels/ffn_glu.py
++++ b/nkidnn/kernels/ffn_glu.py
+@@ -542,6 +542,9 @@
+     for bi, (t0, tb) in enumerate(blocks):
+         tiles = _tiles(tb)
+         segs = _segments(t0, tb, tok_per_sample)
++        if bi > 0 and seg_of[bi] != seg_of[bi - 1]:   # MUT skip_block
++            rings[seg_of[bi]] = new_rings()
++            continue
+         if seg_of[bi] not in rings:
+             rings[seg_of[bi]] = new_rings()     # 새 구간의 첫 블록: 가중치 링 둘을 새로 잡는다
+         ug_ring, d_ring = rings[seg_of[bi]]
