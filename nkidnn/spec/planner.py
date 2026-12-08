@@ -36,11 +36,12 @@
    길이에서는 실패하는 컴파일 시도 자체가 호스트 메모리를 다 쓰기 때문이다. stages 칸에서는 셀프 어텐션을 head 묶음
    G개로 나눠 부른다(Segment.head_groups, 실행기가 run_stages의 call로 넘기는 stage_calls.head_group_call): G는 H의
    약수이고 LNC 2면 묶음당 head가 짝수인 것 가운데, 그 블록 경로(빠른·일반)의 attention2_fm 한 호출 추정이
-   measured.HEAD_GROUP_TARGET_GB(17 GB, 칩에서 확인된 head 4 @ N 20480의 크기) 이하인 가장 작은 값이다(묶음 1이면 지금과
-   호출열이 같다). 묶음을 잘게 해도 실행 비용은 작고 컴파일 시간·메모리는 묶음 크기에 비례하기 때문이다. 목표와 한도
-   사이는 허용하고 기록한다(size["attention_over_target"]). 가장 잘게 나눠도 단계 하나(어텐션 묶음이든 토큰 단계든)의 추정이
-   한도를 넘으면 맞는 칸이 없으므로 CompileSizeError를 낸다(무엇이 몇 GB로 추정됐고 한도가 얼마인지 적는다). rung 인자로
-   칸을 정해 부르면 크기로 바꾸지 않고, head_groups를 정해 주면 한도를 넘어도 기록만 한다(시험용).
+   measured.HEAD_GROUP_TARGET_GB(20 GB: 칩에서 확인된 head 4 @ N 20480이 높게 잡은 식에서도 나오는 값) 이하인 가장 작은
+   값이다(묶음 1이면 지금과 호출열이 같다). 묶음을 잘게 해도 실행 비용은 작고 컴파일 시간·메모리는 묶음 크기에 비례하기
+   때문이다. 목표와 한도 사이는 허용하고 기록한다(size["attention_over_target"]). 가장 잘게 나눠도 단계 하나(어텐션
+   묶음이든 토큰 단계든)의 추정이 한도를 넘으면 맞는 칸이 없으므로 CompileSizeError를 낸다(무엇이 몇 GB로 추정됐고
+   한도가 얼마인지 적는다). rung 인자로 칸을 정해 부르면 크기로 바꾸지 않고, head_groups를 정해 주면 한도를 넘어도
+   기록만 한다(시험용).
 
 Anima·MOSS 1024²에서 폴백(규칙 3, 4)이 생기면 실패다(판정 12). 호출 쪽이 schedule.fallbacks를 보고 판정한다.
 """
@@ -168,30 +169,26 @@ def attn_slots(B, H, lq, lk, lnc, size=None):
     return attn_units(B, H, lq, lnc, c) * _cdiv(lk, c["k_tile"])
 
 
-def attn_coef(path, mask_tail=0, size=None):
-    """한 호출 추정의 계수: 빠른 경로이고 키 마스크 꼬리가 k_tile 이하면 attn_call_fast, 아니면 attn_call_general(빠른
-    경로의 긴 마스크 꼬리는 재지 않았다: 일반 경로 계수로 높게 잡는다)."""
+def attn_path_factor(path, mask_tail=0, size=None):
+    """경로 계수: 빠른 경로이고 키 마스크 꼬리가 k_tile 이하면 1, 아니면 general_factor(빠른 경로의 긴 마스크 꼬리는
+    재지 않았다: 일반 경로 계수로 높게 잡는다)."""
     c = size or _measured.COMPILE_SIZE
     if path not in ATTN_PATHS:
         raise ValueError(f"attention path must be one of {ATTN_PATHS}, got {path!r}")
     if path == "fast" and int(mask_tail) <= c["k_tile"]:
-        return c["attn_call_fast"]
-    return c["attn_call_general"]
+        return 1.0
+    return c["general_factor"]
 
 
 def attn_call_gb(B, H, lq, lk, lnc, size=None, path="general", mask_tail=0):
-    """attention2_fm 한 호출(단독 컴파일: stages 칸의 단계, head 묶음 하나)의 컴파일 최대 RSS 추정(GB):
-    a_path × 코어당 단위 × ceil(Lk/k_tile)³ (measured.COMPILE_SIZE)."""
+    """attention2_fm 한 호출의 컴파일 최대 RSS 추정(GB)(measured.COMPILE_SIZE): 경로 계수 × max(gb_per_attn_slot × 코어당
+    슬롯, attn_kt3 × 코어당 단위 × ceil(Lk/k_tile)³). stages 칸의 단계(head 묶음 하나)와 생성기 프로그램 안의 어텐션
+    몫이 같은 식이다."""
     c = size or _measured.COMPILE_SIZE
+    units = attn_units(B, H, lq, lnc, c)
     kt = _cdiv(lk, c["k_tile"])
-    return attn_coef(path, mask_tail, c) * attn_units(B, H, lq, lnc, c) * kt ** 3
-
-
-def attn_program_gb(B, H, lq, lk, lnc, size=None, path="general", mask_tail=0):
-    """생성기 프로그램 안 attention2_fm의 몫(배율 전): max(슬롯 비례 몫, 한 호출 추정)."""
-    c = size or _measured.COMPILE_SIZE
-    return max(c["gb_per_attn_slot"] * attn_slots(B, H, lq, lk, lnc, c),
-               attn_call_gb(B, H, lq, lk, lnc, c, path, mask_tail))
+    return attn_path_factor(path, mask_tail, c) * max(c["gb_per_attn_slot"] * units * kt,
+                                                      c["attn_kt3"] * units * kt ** 3)
 
 
 def token_call_gb(T, lnc, size=None):
@@ -222,8 +219,8 @@ def program_gb(halves, inp, size=None, self_path="general", cross_path="general"
         for k in half_stages(h):
             if k == "attention2_fm":
                 lk, mt = _attn_lk_mask(h, inp)
-                tot += attn_program_gb(inp.batch, h.heads, inp.tokens, lk, inp.lnc, c,
-                                       self_path if h.kind == "self" else cross_path, mt)
+                tot += attn_call_gb(inp.batch, h.heads, inp.tokens, lk, inp.lnc, c,
+                                    self_path if h.kind == "self" else cross_path, mt)
             else:
                 tot += token_call_gb(inp.tokens * inp.batch, inp.lnc, c)
     return c["fused_factor"] * tot
@@ -239,9 +236,9 @@ def point_gb(shape, size=None):
         return token_call_gb(shape["T"], shape["lnc"], c)
     if shape["kind"] == "block":
         B, H, L, lnc = shape["B"], shape["H"], shape["L"], shape["lnc"]
-        att = attn_program_gb(B, H, L, L, lnc, c, path, mt)
+        att = attn_call_gb(B, H, L, L, lnc, c, path, mt)
         if shape.get("cross_ctx"):
-            att += attn_program_gb(B, H, L, shape["cross_ctx"], lnc, c, path, 0)
+            att += attn_call_gb(B, H, L, shape["cross_ctx"], lnc, c, path, 0)
         return c["fused_factor"] * (att + shape["n_token_stages"] * token_call_gb(B * L, lnc, c))
     raise ValueError(f"unknown compile point kind {shape['kind']!r}")
 

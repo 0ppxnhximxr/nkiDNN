@@ -691,7 +691,7 @@ def cmd_hostgate(a):
                 오면 다시 검사한다.
       diag:*    diag_blocks를 준 진단 모드가 블록 28개를 다 돌리고 고른 블록만 진단 길(단계 커널)로 보낸다.
       kwargs:*  kernelized의 attention_fm·ffn_half_fm이 키워드 인자 이름을 검사한다(틀린 이름은 TypeError).
-      size:*    MOSS 꼴 N 16512: 계획기가 크기 추정으로 stages + 경로별 head 묶음(빠른 3, 일반 4)을 고르고, 생성기 컴파일을
+      size:*    MOSS 꼴 N 16512: 계획기가 크기 추정으로 stages + 경로별 head 묶음(빠른 4, 일반 6)을 고르고, 생성기 컴파일을
                 부르지 않고, run_stages에 묶음 call을 넘기고, 디스크 표에 size_estimate 기록(get은 무시)을 남긴다. 크기
                 기록과 내려가기 기록은 같은 키에서 서로 덮지 않는다. N 4224는 default.
       anima_size:*  Anima 1024²의 칸 선택이 그대로(배치 1 default, 배치 2는 아는 구성 표의 칸, size_events 없음)."""
@@ -923,30 +923,30 @@ def cmd_hostgate(a):
             calls.clear()
             r.run_blocks(torch.zeros(1, 16512), 1, None, None, None, n_ctx=0)
             sch = r.schedules(16512, 1, 0)
-            # 빠른 경로: head 8씩 3묶음(어텐션 호출 하나 14.5 GB <= 목표 17 GB)
-            ck("size:L16512_fast_stages_g3", all(s.rung == "stages" and s.segments[0].head_groups == 3 for s in sch),
+            # 빠른 경로: head 6씩 4묶음(어텐션 호출 하나 19.8 GB <= 목표 20 GB)
+            ck("size:L16512_fast_stages_g4", all(s.rung == "stages" and s.segments[0].head_groups == 4 for s in sch),
                [(s.rung, s.segments[0].head_groups) for s in sch])
             ck("size:no_generator_compile_call", not calls, f"block_gen_fm calls {len(calls)}")
             ck("size:stage_call_has_groups", len(seen_calls) == 3
-               and all(getattr(c, "head_groups", None) == 3 for c in seen_calls),
+               and all(getattr(c, "head_groups", None) == 4 for c in seen_calls),
                [getattr(c, "head_groups", None) for c in seen_calls])
-            ck("size:events_recorded", len(r.size_events) == 3 and all(e["head_groups"] == 3 for e in r.size_events),
+            ck("size:events_recorded", len(r.size_events) == 3 and all(e["head_groups"] == 4 for e in r.size_events),
                r.size_events[:1])
             rec = table.read(sch[0].key, "size_estimate")
             ck("size:disk_record", rec is not None and rec.get("source") == "size_estimate"
-               and rec.get("head_groups") == 3 and rec.get("rung") == "stages"
+               and rec.get("head_groups") == 4 and rec.get("rung") == "stages"
                and str(rec.get("reason", "")).startswith("size_estimate"), rec)
             ck("size:disk_record_not_a_descent", table.get(sch[0].key) is None and table.read(sch[0].key) is None,
                "get() must ignore size records")
-            # 일반 경로(상수 None): 경로마다 묶음을 따로 고른다 -> head 6씩 4묶음
+            # 일반 경로(상수 None): 경로마다 묶음을 따로 고른다 -> head 4씩 6묶음
             rg = srm.SpecRunner(MossGeneralFake(), barrier_check=False, rung_table=srm.RungTable(
                 tempfile.mkdtemp(prefix="nkidnn_rungs_hostgate_")))
             rg.block_fn = fake_block
             seen_calls.clear()
             rg.run_blocks(torch.zeros(1, 16512), 1, None, None, None, n_ctx=0)
-            ck("size:L16512_general_stages_g4", all(s.rung == "stages" and s.segments[0].head_groups == 4
+            ck("size:L16512_general_stages_g6", all(s.rung == "stages" and s.segments[0].head_groups == 6
                                                     for s in rg.schedules(16512, 1, 0))
-               and all(getattr(c, "head_groups", None) == 4 for c in seen_calls),
+               and all(getattr(c, "head_groups", None) == 6 for c in seen_calls),
                [(s.rung, s.segments[0].head_groups) for s in rg.schedules(16512, 1, 0)])
             # 출처마다 따로 저장(리뷰 재현: 내려가기 기록 뒤에 크기 기록을 쓰면 get이 None이 됐다). 같은 키에 descent
             # "split"을 두고 실행기가 크기로 stages를 고르게 하면, 크기 기록이 남고 get은 그대로 "split"이다
@@ -963,7 +963,7 @@ def cmd_hostgate(a):
             t2.put(key16, "relaxed", "test descent 2")          # 반대 순서: 크기 기록 뒤의 내려가기 기록
             rec3 = t2.read(key16, "size_estimate")
             ck("size:size_record_kept_after_descent", t2.get(key16) == ("relaxed", "test descent 2")
-               and rec3 is not None and rec3.get("head_groups") == 3, f"get {t2.get(key16)}")
+               and rec3 is not None and rec3.get("head_groups") == 4, f"get {t2.get(key16)}")
             # 크기 한도 안(N 4224)이면 default, generator 호출, run_stages 안 탄다
             seen_calls.clear()
             calls.clear()

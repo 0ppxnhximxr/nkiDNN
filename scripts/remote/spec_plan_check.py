@@ -257,14 +257,14 @@ def size_rules(ck):
         s = plan_block(joint, PlanInput(tokens=L, batch=1, mask_tail=128), 41.6, None)
         ck(f"size:moss_L{L}_default", s.rung == "default" and s.single_kernel and not s.size_info.get("by_size"),
            json.dumps(s.size_info))
-    # 2048²와 1456² + 텍스트 4096: 크기로 stages + head 묶음. 묶음은 그 경로의 어텐션 호출 하나 추정이 목표(17 GB) 이하인
-    # 가장 작은 수(빠른 경로 16512: head 8씩 3묶음, 20480: head 4씩 6묶음, 12377: 묶음 1. 일반 경로 16512: head 6씩
-    # 4묶음, 20480: head 2씩 12묶음, 12377: head 12씩 2묶음), 컴파일하지 않는다
+    # 2048²와 1456² + 텍스트 4096: 크기로 stages + head 묶음. 묶음은 그 경로의 어텐션 호출 하나 추정이 목표(20 GB) 이하인
+    # 가장 작은 수(빠른 경로 16512: head 6씩 4묶음, 20480: head 4씩 6묶음, 12377: head 8씩 3묶음. 일반 경로 16512: head
+    # 4씩 6묶음, 20480: head 2씩 12묶음, 12377: head 6씩 4묶음), 컴파일하지 않는다
     from nkidnn.spec.planner import stage_gb as _sgb
     tgt = measured.HEAD_GROUP_TARGET_GB
     ch = head_group_choices(24, 2)
-    for path, c, cases in (("fast", 41.6, ((16384 + 128, 3), (16384 + 4096, 6), (8281 + 4096, 1))),
-                           ("general", None, ((16384 + 128, 4), (16384 + 4096, 12), (8281 + 4096, 2)))):
+    for path, c, cases in (("fast", 41.6, ((16384 + 128, 4), (16384 + 4096, 6), (8281 + 4096, 3))),
+                           ("general", None, ((16384 + 128, 6), (16384 + 4096, 12), (8281 + 4096, 4)))):
         for L, want_g in cases:
             inp = PlanInput(tokens=L, batch=1, mask_tail=128)
             s = plan_block(joint, inp, c, None)
@@ -300,7 +300,7 @@ def size_rules(ck):
         except CompileSizeError as e:
             ck(f"size:error_{name}", "estimated at" in str(e) and f"limit {lim:g} GB" in str(e)
                and "attention2_fm" in str(e), str(e)[:300])
-    # 목표(17)와 한도(36) 사이는 허용하고 기록한다: head 2 @ 28672(묶음 1뿐, 약 32 GB)
+    # 목표(20)와 한도(36) 사이는 허용하고 기록한다: head 2 @ 28672(묶음 1뿐, 약 32 GB)
     try:
         s = plan_block(two, PlanInput(tokens=28672, batch=1, mask_tail=128), 41.6, None)
         info = s.size_info
