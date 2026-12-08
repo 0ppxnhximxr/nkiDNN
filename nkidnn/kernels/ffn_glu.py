@@ -26,10 +26,9 @@ x는 [D, T](특징이 partition 축, 토큰이 free 축)이다. 정규화 입력
     SwiGLU:        ScalarE silu(g + b_g)(silu_and_others), VectorE (u_psum + b_u) * s.
   정규화의 rstd는 GpSimd rsqrt로 구한다(ScalarE ln/exp를 쓰면 표가 바뀐다). 그래서 커널 전체가 활성 함수 표
   하나로 돈다(copy, square는 모든 표에 있다).
-- 정규화는 _norm_phases 하나에 모았다. LayerNorm 경로는 ffn_half_fm의 것과 같은 명령 순서다. RMSNorm은 평균을
-  빼지 않는다. K1의 정규화 조각(nkidnn/kernels/norm.py의 PhaseNorm)에는 이 커널이 쓰는 두 변종(x 덩어리 버퍼 둘을
-  돌려 쓰기, shift가 없을 때 VectorE 한 명령 정규화)이 아직 없어서 옮기지 않았다. 옮기면 IR이 달라진다. 두 변종이
-  norm.py에 들어간 뒤 IR 동일 조건으로 옮긴다.
+- 정규화는 K1의 정규화 조각(nkidnn/kernels/norm.py의 PhaseNorm, ffn 변종)이다. LayerNorm 경로는 ffn_half_fm의
+  것과 같은 명령 순서이고 RMSNorm은 평균을 빼지 않는다. 이 커널이 쓰는 두 변종(x 덩어리 버퍼 여러 벌 돌려 쓰기
+  x_bufs, shift가 없을 때 VectorE 한 명령 정규화)도 PhaseNorm에 있다. 예전 자체 구현(_norm_phases)과 IR이 같다.
 - 토큰 블록은 코어의 토큰을 같은 크기로 나눈다(4224/2 = 2112 -> 512 + 64가 아니라 422 x 5). 꼬리 블록이 작으면
   그 블록은 가중치 읽기에 묶인다.
 - 코어 나누기(split): 토큰이 많으면 토큰을 반씩(split.core_token_range, ffn_half_fm과 같은 경계). 토큰이 한 블록
@@ -57,6 +56,7 @@ import nki.lnc as lnc
 from nkidnn.kernels.budget import SBUF_BYTES_TRN2, sbuf_budget
 from nkidnn.kernels.ffn import (F_MOV, LN_CHUNK, P, W_CHUNK_TILES, _cdiv, _dma_kw, _load_vec_pk, _segments,
                                 ffn_tile_weight)
+from nkidnn.kernels.norm import PhaseNorm
 from nkidnn.kernels.split import core_token_range, core_token_ranges
 
 ACTS = ("swiglu", "situ")
@@ -164,7 +164,8 @@ def glu_plan(D, H, B, kind, norm="rms", tok_block=None, ln_chunk=None, w_ring=No
     - 블록이 하나면(single_block, 토큰이 적을 때) x 덩어리 버퍼 둘 > 큰 정규화 덩어리 > 깊은 링. 정규화 전체가 시작
       지연이다(D 4096, H 12288, 토큰 512: 버퍼 둘 1.062 ms, 하나 1.074 ms).
     - 평균 뺀 값 보관(LayerNorm)은 마지막.
-    아무것도 안 들어가면 마지막 후보와 그 바이트 수를 돌려준다(커널이 assert로 막는다).
+    아무것도 안 들어가면 마지막 후보와 그 바이트 수를 돌려준다(커널이 assert로 막는다). x 덩어리 버퍼를 둘 이상
+    지정했는데 정규화 덩어리가 모두 토큰 블록 하나를 덮으면(ln_chunk >= tok_block) 후보가 없으므로 assert로 멈춘다.
     한계: split="hidden"이면 커널이 토큰 블록을 토큰 수(64 단위 올림) 하나로 고정해 넘기므로 더 작은 블록으로 내려가지
     않는다. 큰 폭(Krea 크기 D 6144, H 16384, 토큰 512)에서 이 한 블록이 넘치는 조합(예: 일반 SiTU + bias + fp32 잔차,
     213,760 B > 212,984 B)은 다른 계획으로 넘어가지 않고 assert에서 멈춘다(1단계 범위 밖).
@@ -199,6 +200,9 @@ def glu_plan(D, H, B, kind, norm="rms", tok_block=None, ln_chunk=None, w_ring=No
                 last = (tb, lc, wr, keep, xb, need)
                 if need <= budget:
                     return last
+    assert last is not None, (
+        f"x_bufs={x_bufs} needs ln_chunk < tok_block (blocks {blocks}, ln_chunk {ln_chunk}): two or more x chunk "
+        "buffers only help when a token block has more than one norm chunk; use x_bufs=1 or a smaller ln_chunk")
     return last
 
 
@@ -276,158 +280,6 @@ def _linear(w_hbm, ring, outs, ks, mov, tok_tiles, evac, before_out=None, w_dma=
                                    accumulate=(k > k_lo))
             li += 1
         evac(o, accs)
-
-
-# ------------------------------------------------------------------------------------------------- 정규화
-
-def _norm_phases(norm, x_T, T, t0, tb, ln_chunk, x_bufs, d_bufs, hn_sb, s1p_sb, shift_sb, ones, ones32, eps, D,
-                 tok_per_sample, x32, x_kw, x_dma_split, fold, first):
-    """블록 [t0, t0+tb)의 정규화 + 변조를 hn_sb(bf16)에 쓰는 단계 목록(다른 일 사이에 끼워 넣을 수 있게 나눈다).
-
-    norm "layer": ffn_half_fm의 ln_phases와 같은 명령 순서(평균을 뺀 값을 제곱해 더하는 두 번 읽기).
-    norm "rms":   평균 없이 제곱합만. 나머지 순서는 같다.
-    hn = (x - mean?) * rstd * scale1p + shift 는 ScalarE copy(partition별 scale, bias)로 bf16에 쓴다.
-    통계: 1로 채운 [128, 128] stationary와의 행렬곱이 partition 합을 128개 행 모두에 낸다. first면 fp32 행렬곱,
-    fold면 VectorE가 특징 타일을 fp32로 먼저 더하고 bf16 hi + lo 두 조각만 행렬곱한다.
-    rstd는 GpSimd rsqrt(1 ULP)다. ScalarE rsqrt(4e4 ULP)와 ln/exp(표 교체)는 쓰지 않는다.
-    """
-    bf16, fp32 = nl.bfloat16, nl.float32
-    Dt = D // P
-    inv_d = 1.0 / D
-    layer = norm == "layer"
-    keep = d_bufs is not None
-    phases = []
-
-    def col_sum_bcast(dst_psum, parts, csz):
-        for k, part in enumerate(parts):
-            nisa.nc_matmul(dst=dst_psum[0:P, 0:csz], stationary=ones[0:P, 0:P], moving=part, accumulate=(k > 0))
-
-    def fold_hi_lo(acc, csz):
-        hi = nl.ndarray((P, ln_chunk), dtype=bf16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=hi[0:P, 0:csz], src=acc[0:P, 0:csz])
-        lo = nl.ndarray((P, ln_chunk), dtype=bf16, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=lo[0:P, 0:csz], data1=acc[0:P, 0:csz], data2=hi[0:P, 0:csz], op=nl.subtract)
-        return [hi[0:P, 0:csz], lo[0:P, 0:csz]]
-
-    # 아래 닫힘 함수들은 덩어리마다 새로 만든다. 서로를 부를 때도 기본 인자로 묶는다(이름은 호출 때 찾으므로
-    # 그대로 부르면 마지막 덩어리의 함수가 불린다).
-    for ci, c0 in enumerate(range(0, tb, ln_chunk)):
-        csz = min(ln_chunk, tb - c0)
-        st = {}
-        # x 덩어리 버퍼를 돌려 쓴다(둘이면 다음 덩어리 적재가 이번 덩어리 처리와 겹친다).
-        x_sb = x_bufs[ci % len(x_bufs)]
-        d_sb = None if d_bufs is None else d_bufs[ci % len(d_bufs)]
-
-        def centered(k, lo=0, hi=None, csz=csz, st=st, x_sb=x_sb, d_sb=d_sb):
-            """특징 타일 k의 토큰 [lo, hi)에서 (x - mean) fp32(layer) 또는 x 그 자체(rms)."""
-            hi = csz if hi is None else hi
-            if not layer:
-                return x_sb[0:P, k, lo:hi]
-            if keep:
-                return d_sb[0:P, k, lo:hi]
-            d = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-            nisa.scalar_tensor_tensor(dst=d[0:P, lo:hi], data=st["s1"][0:P, lo:hi], op0=nl.multiply,
-                                      operand0=-inv_d, op1=nl.add, operand1=x_sb[0:P, k, lo:hi])
-            return d[0:P, lo:hi]
-
-        def make_centered(k, csz=csz, st=st, centered=centered, x_sb=x_sb, d_sb=d_sb):
-            """layer이고 보관하면 d_sb에 (x - mean)을 쓴다. 그 밖에는 centered()와 같다."""
-            if layer and keep:
-                nisa.scalar_tensor_tensor(dst=d_sb[0:P, k, 0:csz], data=st["s1"][0:P, 0:csz], op0=nl.multiply,
-                                          operand0=-inv_d, op1=nl.add, operand1=x_sb[0:P, k, 0:csz])
-                return d_sb[0:P, k, 0:csz]
-            return centered(k)
-
-        def load(c0=c0, csz=csz, x_sb=x_sb):
-            ns = max(1, min(x_dma_split, Dt))
-            for g in range(ns):
-                k0, k1 = (Dt * g) // ns, (Dt * (g + 1)) // ns
-                nisa.dma_copy(dst=x_sb[0:P, k0:k1, 0:csz],
-                              src=x_T.ap(pattern=[[T, P], [P * T, k1 - k0], [1, csz]], offset=k0 * P * T + t0 + c0),
-                              **x_kw)
-
-        def stats1(csz=csz, st=st, make_centered=make_centered, x_sb=x_sb):
-            if layer:
-                s1 = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.psum)
-                if fold and Dt > 1:
-                    acc = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=acc[0:P, 0:csz], data1=x_sb[0:P, 0, 0:csz], data2=x_sb[0:P, 1, 0:csz],
-                                       op=nl.add)
-                    for k in range(2, Dt):
-                        nisa.tensor_tensor(dst=acc[0:P, 0:csz], data1=acc[0:P, 0:csz], data2=x_sb[0:P, k, 0:csz],
-                                           op=nl.add)
-                    col_sum_bcast(s1, fold_hi_lo(acc, csz), csz)
-                elif x32:
-                    for k in range(Dt):
-                        nisa.nc_matmul(dst=s1[0:P, 0:csz], stationary=ones32[0:P, 0:P], moving=x_sb[0:P, k, 0:csz],
-                                       accumulate=(k > 0), is_stationary_onezero=True)
-                else:
-                    col_sum_bcast(s1, [x_sb[0:P, k, 0:csz] for k in range(Dt)], csz)
-                st["s1"] = s1
-            if fold and Dt > 1:
-                acc2 = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                for k in range(Dt):
-                    d = make_centered(k)
-                    if k == 0:
-                        nisa.activation(dst=acc2[0:P, 0:csz], op=nl.square, data=d)
-                    else:
-                        sq = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                        nisa.activation(dst=sq[0:P, 0:csz], op=nl.square, data=d)
-                        nisa.tensor_tensor(dst=acc2[0:P, 0:csz], data1=acc2[0:P, 0:csz], data2=sq[0:P, 0:csz],
-                                           op=nl.add)
-                st["sq"] = fold_hi_lo(acc2, csz)
-                return
-            if first:
-                # 분산은 큰 채널 몇 개가 정한다. 제곱을 bf16으로 반올림하지 않고 fp32 행렬곱으로 더한다.
-                s2 = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.psum)
-                for k in range(Dt):
-                    d = make_centered(k)
-                    sq = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                    nisa.activation(dst=sq[0:P, 0:csz], op=nl.square, data=d)
-                    nisa.nc_matmul(dst=s2[0:P, 0:csz], stationary=ones32[0:P, 0:P], moving=sq[0:P, 0:csz],
-                                   accumulate=(k > 0), is_stationary_onezero=True)
-                st["s2"] = s2
-                return
-            sq_all = nl.ndarray((P, Dt, ln_chunk), dtype=bf16, buffer=nl.sbuf)
-            for k in range(Dt):
-                d = make_centered(k)
-                nisa.activation(dst=sq_all[0:P, k, 0:csz], op=nl.square, data=d)
-            st["sq"] = [sq_all[0:P, k, 0:csz] for k in range(Dt)]
-
-        def stats2(csz=csz, st=st):
-            if "s2" in st:
-                return
-            s2 = nl.ndarray((P, F_MOV), dtype=fp32, buffer=nl.psum)
-            col_sum_bcast(s2, st["sq"], csz)
-            st["s2"] = s2
-
-        def normalize(c0=c0, csz=csz, st=st, centered=centered):
-            s2 = st["s2"]
-            var = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=var[0:P, 0:csz], data=s2[0:P, 0:csz], op0=nl.multiply, operand0=inv_d,
-                               op1=nl.add, operand1=eps)
-            rstd = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=rstd[0:P, 0:csz], data=var[0:P, 0:csz], op0=nl.rsqrt, operand0=0.0,
-                               engine=nisa.engine.gpsimd)
-            segs = _segments(t0 + c0, csz, tok_per_sample)
-            for k in range(Dt):
-                if shift_sb is None:
-                    # shift가 없으면 VectorE 한 명령: hn = (x * s1p) * rstd (ScalarE를 쓰지 않는다)
-                    for off, n, b in segs:
-                        nisa.scalar_tensor_tensor(dst=hn_sb[0:P, k, c0 + off:c0 + off + n], data=centered(k, off, off + n),
-                                                  op0=nl.multiply, operand0=s1p_sb[0:P, b, k:k + 1],
-                                                  op1=nl.multiply, operand1=rstd[0:P, off:off + n])
-                    continue
-                d = centered(k)
-                xn = nl.ndarray((P, ln_chunk), dtype=fp32, buffer=nl.sbuf)
-                nisa.tensor_tensor(dst=xn[0:P, 0:csz], data1=d, data2=rstd[0:P, 0:csz], op=nl.multiply)
-                for off, n, b in segs:
-                    nisa.activation(dst=hn_sb[0:P, k, c0 + off:c0 + off + n], op=nl.copy,
-                                    data=xn[0:P, off:off + n], scale=s1p_sb[0:P, b, k:k + 1],
-                                    bias=shift_sb[0:P, b, k:k + 1])
-
-        phases += [load, stats1, stats2, normalize]
-    return phases
 
 
 # ------------------------------------------------------------------------------------------------- 커널
@@ -563,11 +415,10 @@ def ffn_glu_fm(x_T, scale1p, shift, gate, w_ug_t, w_d_t, b_u=None, b_g=None, b_d
     # ---- 큰 버퍼는 한 번만 잡고 블록마다 다시 쓴다.
     a_sb = nl.ndarray((P, Ht_c, tok_block), dtype=bf16, buffer=nl.sbuf)
     hn_sb = nl.ndarray((P, Dt, tok_block), dtype=bf16, buffer=nl.sbuf)
-    x_bufs = [nl.ndarray((P, Dt, ln_chunk), dtype=xdt, buffer=nl.sbuf) for _ in range(x_bufs)]
-    d_bufs = None
-    if norm == "layer" and ln_keep_d:
-        # fp32 잔차면 평균을 뺀 값을 x 덩어리에 제자리로 쓴다(ffn_half_fm과 같다).
-        d_bufs = x_bufs if x32 else [nl.ndarray((P, Dt, ln_chunk), dtype=fp32, buffer=nl.sbuf) for _ in x_bufs]
+    # 정규화 조각(norm.PhaseNorm, ffn 변종): x 덩어리 버퍼 x_bufs벌과 평균 뺀 값 버퍼를 여기서 잡는다(예전 자리 그대로).
+    # fp32 잔차면 평균을 뺀 값을 x 덩어리에 제자리로 쓴다. shift가 없으면 VectorE 한 명령 정규화다.
+    ln = PhaseNorm(x_T, D, T, tok_per_sample, eps, s1p_sb, shift_sb, ln_chunk, ln_keep_d, x_dma_split, x_kw,
+                   kind=norm, ones=ones, ones32=ones32, x_bufs=x_bufs)
     ug_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=w_ug_t.dtype, buffer=nl.sbuf)
     d_ring = nl.ndarray((P, w_ring, w_chunk, P), dtype=w_d_t.dtype, buffer=nl.sbuf)
     nslot = GLU_SLOTS[kind]
@@ -575,8 +426,7 @@ def ffn_glu_fm(x_T, scale1p, shift, gate, w_ug_t, w_d_t, b_u=None, b_g=None, b_d
 
     def phases_for(bi, fold, first):
         t0, tb = blocks[bi]
-        return _norm_phases(norm, x_T, T, t0, tb, ln_chunk, x_bufs, d_bufs, hn_sb, s1p_sb, shift_sb, ones, ones32,
-                            eps, D, tok_per_sample, x32, x_kw, x_dma_split, fold, first)
+        return ln.phases(hn_sb, t0, tb, fold=fold, first=first)
 
     def run_all(phases):
         for f in phases:
