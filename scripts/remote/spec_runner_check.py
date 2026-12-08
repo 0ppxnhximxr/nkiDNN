@@ -694,7 +694,8 @@ def cmd_hostgate(a):
       size:*    MOSS 꼴 N 16512: 계획기가 크기 추정으로 stages + 경로별 head 묶음(빠른 4, 일반 6)을 고르고, 생성기 컴파일을
                 부르지 않고, run_stages에 묶음 call을 넘기고, 디스크 표에 size_estimate 기록(get은 무시)을 남긴다. 크기
                 기록과 내려가기 기록은 같은 키에서 서로 덮지 않는다. N 4224는 default.
-      anima_size:*  Anima 1024²의 칸 선택이 그대로(배치 1 default, 배치 2는 아는 구성 표의 칸, size_events 없음)."""
+      anima_size:*  Anima 1024²의 칸 선택이 그대로(배치 1 default, 배치 2는 아는 구성 표의 칸, size_events 없음).
+      sig:*     실행기가 블록·단계 커널 함수에 서명을 달아 둔다(내용은 새로 만든 서명과 같다)."""
     from torch import nn
 
     from nkidnn.kernels.attention import attention_fm as raw_attention_fm
@@ -1023,8 +1024,33 @@ def cmd_hostgate(a):
         finally:
             srm.run_stages = orig_stages
 
+    def sec_sig():
+        """실행기가 블록·단계 커널 함수에 서명(__signature__)을 달아 두고(pin_kernel_signatures), 그 서명이 새로 만든
+        서명과 같은지(인자 이름·기본값 그대로)."""
+        import inspect
+
+        import nkidnn.kernels.block_gen as _bg
+        srm.SpecRunner(FakeWiring(), barrier_check=False)
+        bad = []
+        for n in srm.RUNNER_KERNELS:
+            f = getattr(_bg, n).func
+            pinned = f.__dict__.get("__signature__")
+            if pinned is None:
+                bad.append(f"{n}: not pinned")
+                continue
+            del f.__signature__
+            fresh = inspect.signature(f)
+            f.__signature__ = pinned
+            if pinned != fresh or list(pinned.parameters) != list(fresh.parameters):
+                bad.append(f"{n}: differs")
+        ck("sig:runner_kernels_pinned_same_content", not bad,
+           bad or f"{len(srm.RUNNER_KERNELS)} kernels, block_gen_fm "
+                  f"{len(inspect.signature(_bg.block_gen_fm.func).parameters)} parameters")
+        ck("sig:fake_kernel_skipped", srm.pin_kernel_signatures([lambda: None, object()]) == [])
+
     for sec_name, sec in (("mask", sec_mask), ("mask_private", sec_mask_private), ("diag", sec_diag),
-                          ("kwargs", sec_kwargs), ("size", sec_size), ("anima_size", sec_anima_size)):
+                          ("kwargs", sec_kwargs), ("size", sec_size), ("anima_size", sec_anima_size),
+                          ("sig", sec_sig)):
         try:
             sec()
         except Exception as e:  # noqa: BLE001 (시험이 예외로 멈추면 그 절을 실패로 적고 다음 절로)

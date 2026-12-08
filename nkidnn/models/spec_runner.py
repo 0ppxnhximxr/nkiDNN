@@ -87,6 +87,31 @@ class Pass:
 
 _COMPILE_LOCK = threading.Lock()      # torch.compile(backend="neuron")의 첫 호출을 스레드끼리 겹치지 않게
 
+# 실행기가 eager로 부르는 커널(블록 생성기와 stages 칸의 단계 커널). nkidnn.kernels.block_gen의 이름들
+RUNNER_KERNELS = ("block_gen_fm", "attn_front_fm", "attention2_fm", "attn_back_fm", "cross_half_fm", "ffn_half_fm",
+                  "ffn_glu_fm")
+
+
+def pin_kernel_signatures(kernels):
+    """커널 함수에 서명(__signature__)을 한 번 달아 둔다. NKI 0.8.0의 eager 호출(nki/framework/kernel.py
+    wrap_nki_to_torch_hop)은 부를 때마다 inspect.signature(kernel.func)를 새로 만들고, 그 비용이 인자 수에 비례한다
+    (block_gen_fm은 인자 56개). inspect.signature는 대상에 __signature__가 있으면 그것을 그대로 돌려주므로, 같은 내용의
+    서명을 미리 만들어 두면 그 일이 빠진다. 서명 내용이 같아 추적·IR·torch-neuronx 등록 번호·출력이 그대로다(칩 확인:
+    scripts/remote/spec_block_check.py dispatch-chip --signature). 커널 함수 객체에 다는 것이라 같은 프로세스의 다른
+    호출자에게도 같이 적용된다. 이미 달린 것, func가 없는 것(시험용 가짜)은 건너뛴다. -> 새로 단 커널 이름들."""
+    import inspect
+    done = []
+    for k in kernels:
+        f = getattr(k, "func", None)
+        if f is None or "__signature__" in getattr(f, "__dict__", {}):
+            continue
+        try:
+            f.__signature__ = inspect.signature(f)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        done.append(getattr(f, "__name__", "?"))
+    return done
+
 
 class _NoLock:
     def __enter__(self):
@@ -239,6 +264,9 @@ class SpecRunner(nn.Module):
         self.diag_blocks = None if diag_blocks is None else frozenset(int(b) for b in diag_blocks)
         self.diag_records = []              # 진단 모드: 블록 안 어텐션의 분모·점수 통계(diag_summary)
         self.block_fn = block_gen_fm        # 검증용으로 바꿔 끼울 수 있다(장벽 변이 등은 패치한 소스 사본으로 한다)
+        # eager 호출마다 NKI가 서명을 다시 만드는 비용(block_gen_fm 호출당 약 0.07 ms)을 없앤다(pin_kernel_signatures)
+        import nkidnn.kernels.block_gen as _bg
+        pin_kernel_signatures(getattr(_bg, n) for n in RUNNER_KERNELS)
 
     # ---- 프롬프트·타임스텝(배선에 맡긴다)
 

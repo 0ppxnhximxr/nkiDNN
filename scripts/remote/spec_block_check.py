@@ -890,6 +890,118 @@ def cmd_dispatch_chip(a):
     return 0
 
 
+def cmd_dispatch_sig(a):
+    """(칩, eager) 커널 함수에 __signature__를 달기 전(off)과 단 뒤(on)의 호출당 발행 시간: block_gen_fm(SpecRunner)과
+    dit_block_fused_fm(KernelDiT), Anima 1024² 같은 입력. 한 프로세스에서 라운드마다 순서를 바꿔(짝수 off -> on, 홀수
+    on -> off) 재고, 라운드별 중앙값의 차(off - on)를 낸다. 같이 확인: 출력 바이트(off, on, 다시 off),
+    torch-neuronx 등록 번호(register_kernel_to_torch가 돌려주는 값 = 디스패치 캐시 항목), 단 뒤 첫 호출 시간(다시
+    추적하면 수백 ms 이상). nkidnn.models.spec_runner.pin_kernel_signatures가 다는 것과 같은 서명이다."""
+    import inspect
+    import statistics
+
+    import torch
+    import torch_neuronx  # noqa: F401
+    import torch_neuronx._C as _C
+    import torch_neuronx.nki_hop as hop
+    ns = argparse.Namespace(shape="anima", B=1, res=a.res, cross="fused", seed=a.seed)
+    inp, spec = build(ns)
+    runs = {}
+    for v in ("gen", "ref"):
+        k, args, kw, _ = variant_call(v, inp, spec)
+        runs[v] = (k, {kk: _to_neuron(vv) for kk, vv in args.items()}, kw)
+    for v, (k, _, _) in runs.items():
+        if "__signature__" in k.func.__dict__:
+            raise RuntimeError(f"{v}: the kernel function already has __signature__ (run in a fresh process)")
+    sigs = {v: inspect.signature(k.func) for v, (k, _, _) in runs.items()}
+
+    def pin(on):
+        for v, (k, _, _) in runs.items():
+            if on:
+                k.func.__signature__ = sigs[v]
+            elif "__signature__" in k.func.__dict__:
+                del k.func.__signature__
+    reg_log, cpp = [], []
+    orig_reg, orig_cpp = hop.register_kernel_to_torch, _C._nki_dispatch_eager
+
+    def logged_reg(*p, **k):
+        r = orig_reg(*p, **k)
+        reg_log.append(r)
+        return r
+
+    def timed_cpp(*p, **k):
+        t0 = time.perf_counter()
+        r = orig_cpp(*p, **k)
+        cpp.append((time.perf_counter() - t0) * 1e6)
+        return r
+
+    def outputs():
+        o = {}
+        for v, (k, args, kw) in runs.items():
+            del reg_log[:]
+            y = _from_torch(k(**args, **kw))
+            o[v] = {"sha": hashlib.sha256(np.asarray(y).tobytes()).hexdigest()[:16], "registry": list(reg_log)}
+        return o
+    hop.register_kernel_to_torch, _C._nki_dispatch_eager = logged_reg, timed_cpp
+    rep = {"params": {v: len(s.parameters) for v, s in sigs.items()}}
+    samples = {(v, c): [] for v in runs for c in ("off", "on")}
+    rmed = {(v, c): [] for v in runs for c in ("off", "on")}
+    try:
+        for v, (k, args, kw) in runs.items():     # 컴파일·적재
+            k(**args, **kw)
+            torch.neuron.synchronize()
+        rep["out_off"] = outputs()
+        pin(True)
+        first = {}
+        for v, (k, args, kw) in runs.items():
+            t0 = time.perf_counter()
+            k(**args, **kw)
+            first[v] = round((time.perf_counter() - t0) * 1e3, 3)
+            torch.neuron.synchronize()
+        rep["first_call_after_pin_ms"] = first
+        rep["out_on"] = outputs()
+        for r in range(a.rounds):
+            for c in (("off", "on") if r % 2 == 0 else ("on", "off")):
+                pin(c == "on")
+                for v, (k, args, kw) in runs.items():
+                    tot = []
+                    for _ in range(a.calls):
+                        del cpp[:]
+                        t0 = time.perf_counter()
+                        k(**args, **kw)
+                        tot.append(((time.perf_counter() - t0) * 1e6, sum(cpp)))
+                    torch.neuron.synchronize()
+                    samples[(v, c)] += tot
+                    rmed[(v, c)].append(statistics.median(t for t, _ in tot))
+        pin(False)
+        rep["out_off_again"] = outputs()
+    finally:
+        pin(False)
+        hop.register_kernel_to_torch, _C._nki_dispatch_eager = orig_reg, orig_cpp
+    for v in runs:
+        d = [x - y for x, y in zip(rmed[(v, "off")], rmed[(v, "on")])]
+        row = {}
+        for c in ("off", "on"):
+            s = samples[(v, c)]
+            row[c] = {"total_us_median": round(statistics.median(t for t, _ in s), 1),
+                      "cpp_us_median": round(statistics.median(x for _, x in s), 1),
+                      "python_us_median": round(statistics.median(t - x for t, x in s), 1),
+                      "total_us_min": round(min(t for t, _ in s), 1), "n": len(s)}
+        row["saving_us_per_round"] = {"mean": round(statistics.mean(d), 1), "stdev": round(statistics.stdev(d), 1),
+                                      "median": round(statistics.median(d), 1), "positive": sum(x > 0 for x in d),
+                                      "rounds": len(d)}
+        rep[v] = row
+    rep["bytes_same"] = {v: rep["out_off"][v]["sha"] == rep["out_on"][v]["sha"] == rep["out_off_again"][v]["sha"]
+                         for v in runs}
+    rep["registry_same"] = {v: rep["out_off"][v]["registry"] == rep["out_on"][v]["registry"]
+                            == rep["out_off_again"][v]["registry"] for v in runs}
+    rep["load_avg"] = [round(x, 2) for x in os.getloadavg()]
+    print(json.dumps(rep), flush=True)
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump({**rep, "round_medians": {f"{v}_{c}": m for (v, c), m in rmed.items()}}, f, indent=1)
+    return 0 if all(rep["bytes_same"].values()) and all(rep["registry_same"].values()) else 1
+
+
 # ---------------------------------------------------------------- 컴파일 시점 코어 장벽 검사(인스턴스, 코어 안 씀)
 
 MUT_LINE = "        if si in barriers:\n"      # block_gen_fm이 장벽을 내는 줄(변이는 이 줄만 바꾼다)
@@ -1661,10 +1773,14 @@ def main():
     dch.add_argument("--seed", type=int, default=0)
     dch.add_argument("--out", default=None)
     dch.add_argument("--profile", type=int, default=0, help="N이면 block_gen_fm 호출 N번을 cProfile로 보고 상위 함수를 찍는다")
+    dch.add_argument("--signature", action="store_true",
+                     help="커널 함수에 __signature__를 달기 전후를 번갈아 잰다(cmd_dispatch_sig)")
     a = p.parse_args()
     if a.cmd == "hg-check":
         return cmd_hg_check(a)
     if a.cmd == "dispatch-chip":
+        if a.signature:
+            return cmd_dispatch_sig(a)
         return cmd_dispatch_profile(a) if a.profile else cmd_dispatch_chip(a)
     if a.cmd == "run":
         if not a.out:
