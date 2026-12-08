@@ -19,9 +19,12 @@ t=0.7 기준 입력(~/nkidnn/out/ref_128_b1.pt). 이미 만든 기준 출력: ~/
     compiler --force 블록:절반: 그 절반을 컴파일러 경로(배선의 half_function)로 보낸 통과. FP32 대비 오차와 커널 경로 대조
     descend  장벽 검사를 끄고 이미 아는 칸 표를 비운 채 default가 SBUF 할당 실패로 멈추는 블록(배치 1, 토큰 4160)을
              불러 사다리가 내려가는지(첫 호출 동기화가 try 안에서 실패를 잡는지)
-    diag     --level kernel|full --blocks: 진단 모드의 블록별 어텐션 통계(log 분모, lse, 최대 점수)
+    diag     --level kernel|full --blocks [--chain]: 진단 모드의 블록별 어텐션 통계(log 분모, lse, 최대 점수). 기본은 실제
+             통과(블록 28개)에서 고른 블록만 기록한다. --chain은 고른 블록만 이어 붙인 사슬(통과 값이 아니다)
     hostcost (코어 없음) 가짜 배선으로 SpecRunner의 블록당 호스트 장부 비용과 통과마다의 동기화 수
              (첫 통과에서 커널 종류마다 한 번, 둘째부터 0번이어야 한다)
+    hostgate (코어 없음) 실행기 계약의 호스트 시험: run_blocks의 key_mask 검사(0.5 값 등), 진단 모드의 블록 고르기,
+             kernelized 커널 호출의 키워드 인자 이름 검사
 
     NKIDNN_SRC=~/nkidnn/link/src bash ~/nkidnn/remote/corerun.sh 2 bash ~/nkidnn/remote/run.sh \\
         ~/nkidnn/link/remote/spec_runner_check.py pass --residual bf16
@@ -497,18 +500,25 @@ def cmd_descend(a):
 
 def cmd_diag(a):
     """진단 모드: 블록 안 어텐션의 check=True 출력(log 분모 최소·최대, 빠른 경로의 lse 최소)과 --level full이면 q·k로
-    계산한 정확한 최대 점수·lse 최소를 블록별로 모은다(속도 보장 없음, 단계 커널을 따로 부른다)."""
+    계산한 정확한 최대 점수·lse 최소를 블록별로 모은다(속도 보장 없음, 고른 블록은 단계 커널을 따로 부른다).
+
+    기본(mode "pass"): 실제 통과 하나(블록 28개 전부)를 돌리고 --blocks의 블록만 기록한다.
+    --chain(mode "chain"): 임베딩 출력에 --blocks의 블록만 차례로 이어 붙여 돈다. 실제 통과의 값이 아니다(블록 i의
+    입력이 블록 i-1의 출력이 아니다). 커널 동작을 빨리 볼 때만 쓴다."""
     import torch_neuronx  # noqa: F401
     sd = load_sd()
     x, t, ctx, _ = ref_input()
-    r = build("spec", sd, a.residual, "neuron", diagnostics=a.level)
+    picked = [int(b) for b in a.blocks.split(",")]
+    mode = "chain" if a.chain else "pass"
+    r = build("spec", sd, a.residual, "neuron", diagnostics=a.level, diag_blocks=None if a.chain else picked)
     with torch.inference_mode():
         kv = r.prepare_context(ctx.to("neuron", BF).contiguous())
         with torch.neuron.device(0):
             p = r.begin_pass(x, t, kv)
-            r.run_blocks(p.x_T, p.batch, p.mods, kv, p.grid, blocks=[int(b) for b in a.blocks.split(",")],
-                         n_ctx=p.n_ctx)
-    rows = r.diag_summary()
+            r.run_blocks(p.x_T, p.batch, p.mods, kv, p.grid, blocks=picked if a.chain else None, n_ctx=p.n_ctx)
+    rows = [{"mode": mode, **row} for row in r.diag_summary()]
+    if sorted({row["block"] for row in rows}) != sorted(set(picked)):
+        raise RuntimeError(f"diagnostics recorded blocks {sorted({row['block'] for row in rows})}, asked {picked}")
     for row in rows:
         print(json.dumps(row), flush=True)
     if a.out:
@@ -608,6 +618,154 @@ def cmd_hostcost(a):
     return 0 if res["pass"] else 1
 
 
+def cmd_hostgate(a):
+    """(코어 없음) 실행기 계약의 호스트 시험. 가짜 배선(CPU 장치, Anima 명세 블록 28개, 블록 커널은 x_T를 돌려주는 가짜).
+      mask:*    run_blocks가 받은 key_mask를 검사한다: 0.5 값(리뷰 재현), 꼬리 밖 0, 유효 키 없는 샘플, 꼬리 128타일 초과는
+                ValueError. 맞는 CPU 마스크는 통과. device_mask가 돌려준 마스크는 다시 검사하지 않고, 다른 mask_tail로
+                오면 다시 검사한다.
+      diag:*    diag_blocks를 준 진단 모드가 블록 28개를 다 돌리고 고른 블록만 진단 길(단계 커널)로 보낸다.
+      kwargs:*  kernelized의 attention_fm·ffn_half_fm이 키워드 인자 이름을 검사한다(틀린 이름은 TypeError)."""
+    from torch import nn
+
+    from nkidnn.kernels.attention import attention_fm as raw_attention_fm
+    from nkidnn.kernels.ffn import ffn_half_fm as raw_ffn_half_fm
+    from nkidnn.models import kernelized
+    from nkidnn.models import spec_runner as srm
+    from nkidnn.models.specs.anima import anima_block
+    names = (("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo"),
+             ("s1p", "shift", "gate", "wq", "qn", "wo", "kT", "v", "cb"), ("s1p", "shift", "gate", "w1", "w2"))
+    L = 4096
+    checks = []
+
+    def ck(name, ok, detail=""):
+        checks.append({"check": name, "ok": bool(ok), "detail": str(detail)[:200]})
+        print(f"{'PASS' if ok else 'FAIL'} {name}  {str(detail)[:160]}", flush=True)
+
+    class FakeWiring(nn.Module):
+        num_blocks = 28
+        lnc = 2
+        device = torch.device("cpu")
+
+        def __init__(self):
+            super().__init__()
+            self.t = {n: torch.zeros(4) for ns in names for n in ns}
+            self.spec = anima_block("bf16")
+
+        def block_spec(self, i):
+            return self.spec
+
+        def self_score_max(self, i):
+            return 5.545177444479562
+
+        def cross_score_max(self, i):
+            return 16.6
+
+        def n_ctx(self, context_kv):
+            return 512
+
+        def rope(self, grid):
+            return self.t["s1p"]
+
+        def half_tensors(self, i, h, half_spec, mods, context_kv):
+            return {n: self.t[n] for n in names[h]}
+
+    calls = []
+
+    def fake_block(x_T, spec, plan, **kw):
+        calls.append(1)
+        return x_T
+
+    def runner(**kw):
+        r = srm.SpecRunner(FakeWiring(), barrier_check=False, **kw)
+        r.block_fn = fake_block
+        return r
+
+    x_T = torch.zeros(1, L)
+    tail = 128
+    good = torch.ones(1, L)
+    good[0, L - 50:] = 0.0
+
+    def sec_mask():
+        r = runner()
+        for name, m, t_ in (("half_values", torch.full((1, L), 0.5), tail),      # 리뷰어 재현: 0.5가 조용히 통과했다
+                            ("zero_outside_tail", torch.cat([torch.zeros(1, 1), good[:, 1:]], 1), tail),
+                            ("no_valid_key", torch.zeros(1, L), 0),             # 꼬리 = 샘플 전체, 유효 키 0개
+                            ("tail_out_of_range", good, L + 128),
+                            ("float64", good.double(), tail)):
+            try:
+                r.run_blocks(x_T, 1, None, None, None, n_ctx=512, key_mask=m, mask_tail=t_)
+                ck(f"mask:reject_{name}", False, "accepted")
+            except ValueError as e:
+                ck(f"mask:reject_{name}", True, e)
+        n_check = [0]
+        orig_check = srm.check_key_mask
+
+        def counting_check(*args_, **kw_):
+            n_check[0] += 1
+            return orig_check(*args_, **kw_)
+        srm.check_key_mask = counting_check
+        try:
+            r = runner()
+            r.run_blocks(x_T, 1, None, None, None, n_ctx=512, key_mask=good, mask_tail=tail)
+            ck("mask:accept_valid_cpu", n_check[0] == 1, f"checks {n_check[0]}")
+            dm = r.device_mask(good.clone(), tail)
+            n0 = n_check[0]
+            r.run_blocks(x_T, 1, None, None, None, n_ctx=512, key_mask=dm, mask_tail=tail)
+            ck("mask:device_mask_not_rechecked", n_check[0] == n0, f"checks {n_check[0] - n0}")
+            r.run_blocks(x_T, 1, None, None, None, n_ctx=512, key_mask=dm, mask_tail=256)
+            ck("mask:other_tail_rechecked", n_check[0] == n0 + 1, f"checks {n_check[0] - n0}")
+        finally:
+            srm.check_key_mask = orig_check
+
+    def sec_diag():
+        seen = []
+        orig_stages = srm.run_stages
+
+        def fake_stages(x, spec, plan, diag=None, **kw):
+            return x
+        srm.run_stages = fake_stages
+        try:
+            r = runner(diagnostics="kernel", diag_blocks=[0, 23, 25])
+            r._diag_collect = lambda i, seg, recs, km: seen.append(i)
+            calls.clear()
+            r.run_blocks(x_T, 1, None, None, None, n_ctx=512)
+            ck("diag:picked_blocks_only", seen == [0, 23, 25], seen)
+            ck("diag:other_blocks_run", len(calls) == 25, f"block kernel calls {len(calls)}")
+            seen.clear()
+            r = runner(diagnostics="kernel")
+            r._diag_collect = lambda i, seg, recs, km: seen.append(i)
+            r.run_blocks(x_T, 1, None, None, None, n_ctx=512, blocks=[0, 23, 25])
+            ck("diag:chain_runs_only_listed", seen == [0, 23, 25], seen)
+        finally:
+            srm.run_stages = orig_stages
+
+    def sec_kwargs():
+        for name, fn, raw, n_pos in (("attention_fm", kernelized.attention_fm, raw_attention_fm, 4),
+                                     ("ffn_half_fm", kernelized.ffn_half_fm, raw_ffn_half_fm, 6)):
+            wrapped = getattr(fn, "kernel", None) is raw
+            ck(f"kwargs:{name}_wrapped", wrapped)
+            if not wrapped:
+                ck(f"kwargs:{name}_rejects_unknown", False, "not wrapped (the eager call would drop the argument)")
+                continue
+            try:
+                fn(*[torch.zeros(1)] * n_pos, not_an_argument=1)
+                ck(f"kwargs:{name}_rejects_unknown", False, "accepted")
+            except TypeError as e:
+                ck(f"kwargs:{name}_rejects_unknown", "not_an_argument" in str(e), e)
+
+    for sec_name, sec in (("mask", sec_mask), ("diag", sec_diag), ("kwargs", sec_kwargs)):
+        try:
+            sec()
+        except Exception as e:  # noqa: BLE001 (시험이 예외로 멈추면 그 절을 실패로 적고 다음 절로)
+            ck(f"{sec_name}:error", False, f"{type(e).__name__}: {e}")
+    failed = [c["check"] for c in checks if not c["ok"]]
+    print(json.dumps({"checks": len(checks), "failed": failed}))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(checks, f, indent=1)
+    return 0 if not failed else 1
+
+
 # ---------------------------------------------------------------- multi
 
 def cmd_multi(a):
@@ -699,14 +857,18 @@ def main():
     g.add_argument("--residual", choices=["bf16", "fp32"], default="bf16")
     g.add_argument("--level", choices=["kernel", "full"], default="full")
     g.add_argument("--blocks", default="0,23,25")
+    g.add_argument("--chain", action="store_true", help="실제 통과 대신 고른 블록만 이어 붙여 돈다(값이 통과와 다르다)")
     g.add_argument("--out", default=None)
     hc = sub.add_parser("hostcost")
     hc.add_argument("--residual", choices=["bf16", "fp32"], default="bf16")
     hc.add_argument("--passes", type=int, default=400)
     hc.add_argument("--out", default=None)
+    hg = sub.add_parser("hostgate")
+    hg.add_argument("--out", default=None)
     a = p.parse_args()
     return {"plans": cmd_plans, "warm": cmd_warm, "pass": cmd_pass, "multi": cmd_multi, "bcheck": cmd_bcheck,
-            "compiler": cmd_compiler, "descend": cmd_descend, "diag": cmd_diag, "hostcost": cmd_hostcost}[a.cmd](a)
+            "compiler": cmd_compiler, "descend": cmd_descend, "diag": cmd_diag, "hostcost": cmd_hostcost,
+            "hostgate": cmd_hostgate}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -177,7 +177,7 @@ class SpecRunner(nn.Module):
     kernel_edges = True          # MultiCoreDiT: forward_cpu 경로를 쓴다
 
     def __init__(self, wiring, barriers="split", check_finite=True, barrier_check=None, rung_table=None,
-                 force_compiler=None, diagnostics=None):
+                 force_compiler=None, diagnostics=None, diag_blocks=None):
         super().__init__()
         self.wiring = wiring
         self.barriers = barriers
@@ -194,6 +194,7 @@ class SpecRunner(nn.Module):
         self.last_schedule_key = None
         self.last_residual_dtype = None
         self._masks = {}                    # (마스크 바이트 해시, mask_tail, 장치) -> 장치 마스크(검사를 마친 것)
+        self._mask_ok = {}                  # id(장치 마스크) -> (마스크, mask_tail): device_mask가 검사하고 돌려준 것
         self.force_compiler = {int(k): tuple(v) for k, v in (force_compiler or {}).items()}   # 블록 -> 절반들(시험)
         self._compiled = {}                 # 컴파일러 경로 함수 -> torch.compile 결과
         self._compiled_ran = set()          # 한 번 돌린 것(첫 호출은 잠금 안에서: 백엔드 등록이 겹치지 않게)
@@ -204,6 +205,8 @@ class SpecRunner(nn.Module):
         if diagnostics not in (None, False, "kernel", "full"):
             raise ValueError("diagnostics must be None, 'kernel' or 'full'")
         self.diagnostics = diagnostics or None
+        # 진단을 기록할 블록(None이면 전부). 나머지 블록은 평소 경로로 돈다: 통과 전체를 돌리며 고른 블록만 본다
+        self.diag_blocks = None if diag_blocks is None else frozenset(int(b) for b in diag_blocks)
         self.diag_records = []              # 진단 모드: 블록 안 어텐션의 분모·점수 통계(diag_summary)
         self.block_fn = block_gen_fm        # 검증용으로 바꿔 끼울 수 있다(장벽 변이 등은 패치한 소스 사본으로 한다)
 
@@ -284,7 +287,17 @@ class SpecRunner(nn.Module):
             check_key_mask(t, mask_tail)
             hit = t.to(self.wiring.device)
             self._masks[key] = hit
+        self._mask_ok[id(hit)] = (hit, int(mask_tail))
         return hit
+
+    def _checked_mask(self, key_mask, mask_tail):
+        """run_blocks가 받은 마스크: device_mask가 같은 mask_tail로 검사해 돌려준 것이면 그대로, 아니면(배선이 직접 만든
+        CPU·장치 텐서, 다른 mask_tail) CPU로 내려 device_mask로 검사하고 올린 것. 계약을 어기면 ValueError."""
+        ok = self._mask_ok.get(id(key_mask))
+        if ok is not None and ok[0] is key_mask and ok[1] == int(mask_tail):
+            return key_mask
+        m = key_mask.detach().cpu() if isinstance(key_mask, torch.Tensor) else key_mask
+        return self.device_mask(m, mask_tail)
 
     # ---- 통과
 
@@ -371,7 +384,7 @@ class SpecRunner(nn.Module):
                 x_T = self._compiler_half(i, seg, x_T, mods, context_kv, grid)
                 continue
             kw = self._segment_kw(i, seg, mods, context_kv, grid, key_mask)
-            if self.diagnostics:
+            if self.diagnostics and (self.diag_blocks is None or i in self.diag_blocks):
                 # 진단 모드: 단계 커널을 따로 부르고 어텐션은 check=True로(속도 보장 없음. 꺼져 있으면 이 길을 안 탄다)
                 recs = []
                 x_T = run_stages(x_T, seg.spec, seg.plan, diag=recs, **kw)
@@ -456,11 +469,15 @@ class SpecRunner(nn.Module):
                    mask_tail=0, n_ctx=None):
         """장치의 잔차 x_T [D, B*L]를 블록들에 차례로 통과시킨다(블록 일정, 사다리, 장벽 검사, 폴백 기록이 붙는다).
 
-        blocks: 블록 번호들(None이면 전부), skip_blocks: 그중 건너뛸 것. key_mask: device_mask가 돌려준 장치 마스크(명세에
-        마스크가 켜진 절반이 있을 때), mask_tail: 계획의 꼬리 key 수. n_ctx: None이면 wiring.n_ctx(context_kv).
+        blocks: 블록 번호들(None이면 전부), skip_blocks: 그중 건너뛸 것. key_mask: [B, L] fp32 마스크(명세에 마스크가
+        켜진 절반이 있을 때). device_mask가 같은 mask_tail로 돌려준 장치 마스크면 그대로 쓰고, 그 밖의 마스크(CPU, 직접
+        만든 장치 텐서)는 여기서 계약을 검사하고 올린다(값 0/1, 꼬리 밖 모두 1, 샘플마다 유효 키 1개 이상. 어기면
+        ValueError). mask_tail: 계획의 꼬리 key 수. n_ctx: None이면 wiring.n_ctx(context_kv).
         통과(forward_cpu)와 프롬프트당 한 번 도는 블록(텍스트 블록 등)이 같이 쓴다. -> 블록을 지난 x_T."""
         w = self.wiring
         B = int(batch)
+        if key_mask is not None:
+            key_mask = self._checked_mask(key_mask, mask_tail)
         n_ctx = (w.n_ctx(context_kv) if hasattr(w, "n_ctx") else 0) if n_ctx is None else int(n_ctx)
         key = (int(x_T.shape[1]) // B, B, int(n_ctx), int(mask_tail))
         self.schedules(*key)
