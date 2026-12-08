@@ -197,6 +197,22 @@ exp 오프셋을 실행 중 입력으로(score_bias, K2-T3. 기본은 꺼짐)
         MM2의 지연(+2 슬롯)을 바꾼 변형 다섯은 차이가 없었다(±0.05%). 명령당 고정 비용(Scalar Engine exp 약 51 ns, GpSimd
         exp 약 400 ns)이 unit 너비와 함께 줄지 않는 것이 원인으로 보인다(추론, 프로파일에서 384열 exp [369 x 2]의 길이가
         790 ns = 슬롯당 395 ns).
+
+긴 시퀀스(K2-T6: MOSS 2048^2 = 16384 이미지 토큰 + 텍스트 128~4096)
+    SBUF: 코어당 key 타일 슬롯이 seg_tiles(4096)를 넘으면 head 구간으로 나누므로 N 16384 이상, head 24에서는 구간마다
+    코어당 head 하나다. 예전 기본(K/V 두 벌)은 두 번째 벌을 쓰지 않으면서 N 20480에서 K/V만 184 KB였다(빠른 경로
+    237 KB > 213 KB). 이제 벌 수를 코어가 구간에서 도는 head 수로 자른다(K/V 92 KB, 빠른 경로 145 KB, 일반 경로 172 KB).
+    일반 경로 + 키 마스크 4096은 마스크 버퍼(약 50 KB)까지 더해 223 KB라 Q·출력 묶음(chunk_q)을 512로 줄인다(210 KB).
+    컴파일 메모리: 이 커널은 명령을 모두 펼쳐 내므로 명령 수가 코어당 슬롯 수에 비례하고, neuronx-cc(walrus_driver)의
+    메모리도 그렇다(호스트 측정, 최대 RSS, 컴파일 시간): N 20480에서 head 4개 16 GB·3.5분(일반 경로 + 마스크 22 GB·
+    4.7분), head 8개 33 GB·15분, head 24개는 84 GB를 넘어 인스턴스(124 GB, 다른 작업과 같이 쓴다)에서 끝내지 못했다
+    (24분에 멈춤). head 24, N 8192는 19 GB·5.6분이다. 그래서 N 16384 이상은 head를 나눠 부른다(호출당 head 8개 이하).
+    head를 묶음으로 나눠 부를 때: unit(head 하나 x query 512개)의 계산은 어느 코어·구간에서 도는지와 무관하므로 출력이
+    같다(칩: 20480에서 head 8 한 번과 head 4 두 번이 바이트까지 같다). 두 코어는 work 목록(head x unit)을 반씩 나누므로
+    묶음의 head 수가 홀수여도 한쪽으로 쏠리지 않는다. 시간은 head 수에 비례하고(20480 head 8 = head 4의 2.0005배) 호출마다
+    시작부와 첫 K/V 적재(합쳐 약 30 us, 추정)가 더 든다.
+    칩(논리 코어 1, nrtpy device, 피크 대비): 20480 head 4 빠른 93.8%(마스크 4096도 93.8%), 일반 46.3%(마스크 4096 43.5%),
+    16512 빠른 93.6%(마스크 128 93.5%), 일반 + 마스크 128 46.0%, 16384 94.5%. 슬롯 시간 455 ns(4096^2 head 24 453 ns).
 """
 
 import math
@@ -234,6 +250,8 @@ def a2_score_bias(score_max):
 A2_LN_FP32_MAX = math.log(3.4028234663852886e38)
 A2_LN_BF16_MAX = math.log(3.3895313892515355e38)
 A2_LOGDEN_MIN = -60.0
+# chunk_q(None)의 시작값: 예전 기본값. SBUF가 모자라면 반씩 줄인다(K2-T6)
+A2_CHUNK_Q_MAX = 2048
 
 
 def a2_window_limit(tk, v_absmax=1.0):
@@ -804,7 +822,7 @@ def attention2_pipeline(units, s, bufs, plan, scale, score_max, hooks=None, afte
 @nki.jit
 def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layout="token", q_block=512,
                   check=False, seg_tiles=4096, kblock=None, gp_cols=None, egroup=None, exp_lag=4, gp_lag=4, mm2_cap=4,
-                  n_kv=None, chunk_q=2048, kv_chunk=8, n_pg=None, copy_lag=1, gp_batch=2, kv_first=2,
+                  n_kv=None, chunk_q=None, kv_chunk=8, n_pg=None, copy_lag=1, gp_batch=2, kv_first=2,
                   seg_barrier=False, v_dma0="act", tail_te=True, k_first=True, direct_norm=True, oaug_pack=None,
                   te_tr=None, tr_defer=8, n_oaug=None, norm_gp=0, key_mask=None, mask_tail=None, mask_lead=6,
                   score_bias=None, check_over=False, q_balance=True):
@@ -826,8 +844,10 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         일반 32). key 타일 수를 목표로 나눈 나머지가 0이 아니고 목표의 절반보다 작으면 블록 수를 몫으로 두고 고르게 키운다.
     gp_cols: query 512개 중 GpSimd가 exp를 맡는 열 수(0이면 끈다).
     egroup: exp 한 명령이 덮는 key 타일 수(None이면 빠른 경로 3, 일반 경로 2).
-    exp_lag, gp_lag, mm2_cap: MM2 배정(A2Plan). n_kv: K/V 버퍼 벌 수(None이면 자동).
-    chunk_q: Q·출력을 한 번에 옮기는 query 수(같은 head의 연속 unit 묶음). kv_chunk: 첫 head의 K/V를 나눠 싣는 타일 수.
+    exp_lag, gp_lag, mm2_cap: MM2 배정(A2Plan). n_kv: K/V 버퍼 벌 수(None이면 자동: 2 또는 3, 코어가 구간에서 도는 head
+        수를 넘지 않게 자르고, 돌려 쓸 수 없으면 늘린다).
+    chunk_q: Q·출력을 한 번에 옮기는 query 수(같은 head의 연속 unit 묶음). None이면 2048부터 SBUF에 들어갈 때까지 반씩
+        줄인다(들어가는 구성은 2048 그대로). kv_chunk: 첫 head의 K/V를 나눠 싣는 타일 수.
     n_pg: P^T 링 그룹 수(None이면 계획에서 필요한 만큼).
 
     키 마스크(모듈 끝 "키 마스크" 참고):
@@ -1030,32 +1050,55 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
             return
         head_order = list(dict.fromkeys(h for h, _ in work))
         # Q·출력 묶음: 같은 head의 연속 unit, 최대 chunk_q개 query
-        chunks = []       # (h, q_lo, q_hi, [unit 번호])
-        for i, (h, b) in enumerate(work):
-            q0 = q_starts[b]
-            q1 = q0 + q_widths[b]
-            if chunks and chunks[-1][0] == h and q1 - chunks[-1][1] <= max(chunk_q, qb) and chunks[-1][2] == q0:
-                chunks[-1][2] = q1
-                chunks[-1][3].append(i)
-            else:
-                chunks.append([h, q0, q1, [i]])
-        cmax = max(c[2] - c[1] for c in chunks)
+        def make_chunks(cq):
+            chunks = []       # (h, q_lo, q_hi, [unit 번호])
+            for i, (h, b) in enumerate(work):
+                q0 = q_starts[b]
+                q1 = q0 + q_widths[b]
+                if chunks and chunks[-1][0] == h and q1 - chunks[-1][1] <= max(cq, qb) and chunks[-1][2] == q0:
+                    chunks[-1][2] = q1
+                    chunks[-1][3].append(i)
+                else:
+                    chunks.append([h, q0, q1, [i]])
+            return chunks
+
         n_qc = 2
+        # 계획은 unit의 query 너비와 순서(work 순서, 묶음과 무관)만 보므로 버퍼 없이 먼저 세운다(실제 계획과 같다)
+        pplan = A2Plan([A2Unit(None, None, None, None, q_widths[b], (h, b)) for (h, b) in work], s)
         nkv = n_kv if n_kv is not None else (2 if len(work) // max(1, len(head_order)) * nkt >= 24 else 3)
         if n_kv is None:
+            # 코어가 이 구간에서 head 하나만 돌면 두 번째 벌은 쓰이지 않는다(K2-T6: N 20480, head 24는 구간마다 코어당
+            # head 하나라 K/V 두 벌 184 KB가 SBUF를 넘었다). 벌 수를 head 수로 자른다(남는 벌은 쓰이지 않았다: 버퍼 번호가
+            # head 순번 % 벌 수다). 코어당 head 수가 기본 벌 수 이상인 구성은 그대로다.
+            nkv = min(nkv, len(head_order))
             # 기본 벌 수로 K/V 버퍼를 돌려 쓸 수 없으면(앞 head의 마지막 MM2가 다음 사용자의 첫 MM1 뒤에 온다) 늘린다.
-            # head가 작고 많으면 생긴다(head 24, Tk <= 128에서 3벌이 "K/V buffer reuse" assert였다). 계획은 unit의
-            # query 너비만 보므로 버퍼 없이 먼저 세운다. 기본값이 맞는 구성은 그대로다.
-            pplan = A2Plan([A2Unit(None, None, None, None, q_widths[work[i][1]], work[i])
-                            for c_ in chunks for i in c_[3]], s)
+            # head가 작고 많으면 생긴다(head 24, Tk <= 128에서 3벌이 "K/V buffer reuse" assert였다). 기본값이 맞는
+            # 구성은 그대로다.
             f_h, l_h = {}, {}
-            for u, h in enumerate([c_[0] for c_ in chunks for _ in c_[3]]):
+            for u, (h, _) in enumerate(work):
                 f = pplan.unit_first[u]
                 f_h.setdefault(h, f)
                 l_h[h] = max(l_h.get(h, 0), pplan.unit_last_mm2[u], f + nkt - 1)
             while nkv < len(head_order) and any(l_h[head_order[j - nkv]] + 1 > f_h[head_order[j]]
                                                 for j in range(nkv, len(head_order))):
                 nkv += 1
+        need = pplan.ring_groups_needed()
+        npg = n_pg if n_pg is not None else need
+        npg = _cdiv(max(npg, 2), s.gp_batch) * s.gp_batch    # GpSimd 묶음이 링 경계를 넘지 않게
+        n_raw = 2 if nkt > 4 else 3
+        mb = a2_mask_bytes(m_B, m_nt, m_nk, m_nq, general) if masked else 0
+        budget = sbuf_budget()
+        # chunk_q None: 2048부터 반씩 줄여 SBUF에 들어가는 첫 값(K2-T6: N 20480 일반 경로 + 키 마스크 4096은 512).
+        # 들어가는 구성은 예전 기본값 2048 그대로다.
+        cq_try = [chunk_q] if chunk_q is not None else [A2_CHUNK_Q_MAX >> i for i in range(8)
+                                                        if (A2_CHUNK_Q_MAX >> i) >= min(qb, A2_CHUNK_Q_MAX)]
+        for cq in cq_try:
+            chunks = make_chunks(cq)
+            cmax = max(c[2] - c[1] for c in chunks)
+            sb = a2_sbuf_bytes(s, npg, n_raw, nkv, n_qc, cmax, qmax, extra=mb)
+            if sb <= budget:
+                break
+        assert sb <= budget, f"attention2 SBUF per partition ~{sb} B > {budget}; lower kblock, chunk_q or n_kv"
 
         q_sb = [nl.ndarray((dh, cmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_qc)]
         o_sb = [nl.ndarray((dh, cmax), dtype=q_T.dtype, buffer=nl.sbuf) for _ in range(n_qc)]
@@ -1076,14 +1119,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                                     q_off=q0 - c0, o_off=q0 - c0))
                 unit_chunk[len(units) - 1] = ci
         plan = A2Plan(units, s)
-        need = plan.ring_groups_needed()
-        npg = n_pg if n_pg is not None else need
-        npg = _cdiv(max(npg, 2), s.gp_batch) * s.gp_batch    # GpSimd 묶음이 링 경계를 넘지 않게
-        n_raw = 2 if nkt > 4 else 3
-        mb = a2_mask_bytes(m_B, m_nt, m_nk, m_nq, general) if masked else 0
-        sb = a2_sbuf_bytes(s, npg, n_raw, nkv, n_qc, cmax, qmax, extra=mb)
-        budget = sbuf_budget()
-        assert sb <= budget, f"attention2 SBUF per partition ~{sb} B > {budget}; lower kblock or chunk_q"
+        assert plan.ring_groups_needed() == need and plan.unit_first == pplan.unit_first
         gp_bias = None
         sb_tile = None
         if runtime_bias:

@@ -88,6 +88,11 @@ CASES = {
     "b4u": dict(img=1024, bucket=128, valid=[62, 10, 100, 34], paths=("fast", "general"), gain=0.5, detect=True,
                 reuse=True),
     "b2u": dict(img=1024, bucket=128, valid=[62, 10], paths=("fast", "general"), gain=0.5, detect=True, reuse=True),
+    # K2-T6: 긴 시퀀스(MOSS 2048^2 = 16384 이미지 토큰 + 텍스트). 코어마다 구간당 head 하나(K/V 한 벌).
+    # l20n은 채운 키가 없어(유효 = 버킷) 마스크 없는 커널을 N 20480에서 fp64와 바로 대조한다.
+    "l20": dict(img=16384, bucket=4096, valid=[2049], paths=("fast", "general")),
+    "l20n": dict(img=20352, bucket=128, valid=[128], paths=("fast", "general")),
+    "l16": dict(img=16384, bucket=128, valid=[62], paths=("fast", "general")),
 }
 for _c in ("adv", "adv100"):
     CASES[_c]["detect"] = True
@@ -144,8 +149,12 @@ def bf(x):
     return np.asarray(x, dtype=np.float32).astype(BF16).astype(np.float32)
 
 
-def ref_head(qh, kh, vh, scale):
-    """fp64 정확값과 BF16 모사. 입력 bf16 [n, dh]."""
+def ref_head(qh, kh, vh, scale, rows=4096):
+    """fp64 정확값과 BF16 모사. 입력 bf16 [n, dh]. query가 8192개를 넘으면 query rows개씩 나눠 계산한다(행마다 독립이라
+    값은 같다. N 20480의 점수 행렬 fp64는 3.4 GB다)."""
+    if qh.shape[0] > 8192:
+        parts = [ref_head(qh[a:a + rows], kh, vh, scale) for a in range(0, qh.shape[0], rows)]
+        return np.concatenate([r for r, _ in parts]), np.concatenate([e for _, e in parts])
     q64, k64, v64 = (x.astype(np.float64) for x in (qh, kh, vh))
     s = (q64 @ k64.T) * scale
     s -= s.max(-1, keepdims=True)

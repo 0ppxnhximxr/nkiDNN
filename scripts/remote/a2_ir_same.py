@@ -62,9 +62,84 @@ CFGS = {
     "h24_5120": (24, 1, 5120, 5120, True, None, {}),
     "h24_6144": (24, 1, 6144, 6144, True, None, {}),
     "h24_8192": (24, 1, 8192, 8192, True, None, {}),
+    # K2-T6: N 16384 이상(MOSS 2048^2)은 head 24 한 꼴을 두지 않는다. 컴파일 메모리가 코어당 슬롯 수에 비례해 head 24,
+    # N 20480은 84 GB를 넘었다. "p:<head>:<N>:<경로>:<꼬리>"로 head 8개 이하만 쓴다(예: p:8:16512:fast:128).
     "bias": (16, 1, 4096, 4096, True, None, {"score_bias": True}),
     "bias_mask": (24, 1, 4224, 4224, True, 128, {"score_bias": True}),
 }
+
+
+def cfg_of(name):
+    """CFGS의 이름 또는 "p:<head 수>:<N>:<fast|general>:<마스크 꼬리, 0이면 없음>"(셀프, 샘플 하나)."""
+    if name.startswith("p:"):
+        _, G, N, path, tail = name.split(":")
+        return int(G), 1, int(N), int(N), path == "fast", (int(tail) or None), {}
+    return CFGS[name]
+
+
+class MemWatch:
+    """컴파일 중 이 프로세스의 자손(neuronx-cc, walrus_driver) RSS 합의 최대값을 2초마다 잰다. 칩 인스턴스의 남은
+    메모리(MemAvailable)가 guard_gb 아래로 내려가면 자손을 끝내 다른 작업을 지킨다(K2-T6: N 20480, head 24 컴파일이
+    walrus_driver 하나로 84 GB를 넘었다)."""
+
+    def __init__(self, guard_gb=16.0):
+        import threading
+        self.guard_gb = guard_gb
+        self.peak_gb = 0.0
+        self.killed = False
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+
+    @staticmethod
+    def _children():
+        me = os.getpid()
+        par = {}
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open(f"/proc/{d}/stat") as f:
+                        par[int(d)] = int(f.read().rsplit(")", 1)[1].split()[1])
+                except (OSError, ValueError, IndexError):
+                    pass
+        out, todo = [], [me]
+        while todo:
+            x = todo.pop()
+            for c, pp in par.items():
+                if pp == x:
+                    out.append(c)
+                    todo.append(c)
+        return out
+
+    @staticmethod
+    def _rss_gb(pid):
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) / 1048576
+        except OSError:
+            pass
+        return 0.0
+
+    def _run(self):
+        import signal
+        while not self._stop.wait(2.0):
+            kids = self._children()
+            self.peak_gb = max(self.peak_gb, sum(self._rss_gb(c) for c in kids))
+            with open("/proc/meminfo") as f:
+                avail = next(int(l.split()[1]) for l in f if l.startswith("MemAvailable:")) / 1048576
+            if avail < self.guard_gb and kids:
+                self.killed = True
+                for c in kids:
+                    try:
+                        os.kill(c, signal.SIGTERM)
+                    except OSError:
+                        pass
+
+    def stop(self):
+        self._stop.set()
+        self._t.join()
 
 
 def inputs(G, B, Tq, Tk, tail, seed=0):
@@ -87,6 +162,8 @@ def main():
     p.add_argument("--old", required=True)
     p.add_argument("--art", required=True)
     p.add_argument("--cfg", default="self,cross,gen,moss,check,mask_fast,mask_gen")
+    p.add_argument("--new-only", action="store_true", help="새 판만 컴파일한다(비교 없음, 시간·최대 메모리만 적는다)")
+    p.add_argument("--mem-guard-gb", type=float, default=16.0, help="남은 메모리가 이보다 적으면 컴파일을 끝낸다")
     args = p.parse_args()
     spec = importlib.util.spec_from_file_location("a2old", os.path.expanduser(args.old))
     old = importlib.util.module_from_spec(spec)
@@ -95,7 +172,7 @@ def main():
     art = os.path.abspath(os.path.expanduser(args.art))
     ok_all = True
     for name in args.cfg.split(","):
-        G, B, Tq, Tk, fast, tail, extra = CFGS[name]
+        G, B, Tq, Tk, fast, tail, extra = cfg_of(name)
         data, kw = inputs(G, B, Tq, Tk, tail)
         kw.update(heads=G, score_max=(5 * 8 * math.log(2.0)) if fast else None)
         extra = dict(extra)
@@ -104,14 +181,32 @@ def main():
         kw.update(extra)
         info = dict(cfg=name, G=G, B=B, Tq=Tq, Tk=Tk, fast=fast, mask_tail=tail)
         dirs = {}
-        for tag, mod in (("old", old), ("new", new)):
-            d = os.path.join(art, f"{name}_{tag}")
+        tags = (("new", new),) if args.new_only else (("old", old), ("new", new))
+        for tag, mod in tags:
+            d = os.path.join(art, f"{name.replace(':', '_')}_{tag}")
             os.makedirs(d, exist_ok=True)
             os.environ["NKI_ARTIFACTS_DIR"] = d
             t0 = time.time()
-            compile_only(mod.attention2_fm, **data, **kw)
+            mw = MemWatch(args.mem_guard_gb)
+            try:
+                compile_only(mod.attention2_fm, **data, **kw)
+            except Exception as e:  # noqa: BLE001  (예전 판이 못 컴파일하는 꼴: K2-T6의 SBUF assert 등)
+                info[f"error_{tag}"] = f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
+            mw.stop()
             info[f"compile_s_{tag}"] = round(time.time() - t0, 1)
+            info[f"peak_rss_gb_{tag}"] = round(mw.peak_gb, 1)
+            if mw.killed:
+                info[f"mem_guard_{tag}"] = True
             dirs[tag] = d
+        if args.new_only and not any(k.startswith("error_") for k in info):
+            info.update(same=None, diff=[])
+            print(json.dumps(info), flush=True)
+            continue
+        if any(k.startswith("error_") for k in info):
+            info.update(same=False, diff=[])
+            ok_all = False
+            print(json.dumps(info), flush=True)
+            continue
         ca, cb = contents(dirs["old"]), contents(dirs["new"])
         diff = sorted(k for k in set(ca) | set(cb) if ca.get(k) != cb.get(k))
         info.update(files=len(ca), bins=len([k for k in ca if k.endswith(".bin")]), same=not diff, diff=diff[:20])

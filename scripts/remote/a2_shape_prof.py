@@ -75,6 +75,16 @@ def main():
         h["mean_ns"] = h["mean_ns"].round(1)
         r["matmul_by_ncols"] = h.sort_values("dur_ns", ascending=False).head(12).to_dict("records")
         r["te_wait_ns"] = int(te["evt_wait_time_ns"].fillna(0).sum()) if "evt_wait_time_ns" in cols else None
+        # 세마포어 대기: operands 앞의 "S[n] (엔진)>=k"(그 엔진의 세마포어를 기다린다). Tensor Engine이 자기 세마포어
+        # (S[5] (Tensor))를 기다리는 명령 수가 긴 구간 문제(모듈 설명 "긴 구간이 통째로 느려지는 현상")의 표시다.
+        ops = te["operands"].astype(str)
+        waits = ops.str.findall(r"S\[\d+\] \((\w+)\)>=")
+        cnt = {}
+        for ws in waits:
+            for w in set(ws):
+                cnt[w] = cnt.get(w, 0) + 1
+        r["te_sem_waits"] = dict(sorted(cnt.items(), key=lambda kv: -kv[1]))
+        r["te_waits_self"] = int(cnt.get("Tensor", 0))
         out[name] = r
         print(json.dumps({name: {k: v for k, v in r.items() if k != "columns"}}, default=str), flush=True)
     print(json.dumps({"columns": out[args.names[0]]["columns"]}))
