@@ -7,9 +7,9 @@
             단계 분할 규칙(토큰 커널끼리 같은 식, 어텐션은 다름, gate형 FFN은 모름 -> 앞뒤 장벽), 모든 구간의 장벽이
             분할이 바뀌는 경계를 덮는지, 허용 목록 밖의 계획 인자(layout, o_layout, out_dtype, ...) 거부, 인자 값 정규화.
     계획기 일정의 컴파일 시점 코어 장벽 검사는 인스턴스에서 spec_block_check.py barrier-check --variants plan으로 한다.
-    trace   MOSS 폭(D 3072, head 24)의 단계 커널을 추적해(compile to BIR, 실행 없음) SBUF assert가 없는지 본다:
+    trace   MOSS 폭(D 3072, head 24, gate형 은닉 8192)의 단계 커널을 추적해(compile to BIR, 실행 없음) SBUF assert가 없는지 본다:
             해상도 {1024², 1456², 2048²} x 텍스트 버킷 {128, 512, 4096}. 단계 인자는 계획기가 그 길이에 고른 것이다.
-            attention2_fm은 head를 줄여(SBUF는 head 수와 무관) 빠른·일반 경로 둘 다. gate형 FFN 커널은 아직 없어 빠진다.
+            attention2_fm은 head를 줄여(SBUF는 head 수와 무관) 빠른·일반 경로 둘 다. ffn_glu_fm(SiTU, RMSNorm)도.
 
   wsl.exe -d Ubuntu -- bash -lc "cd /mnt/d/Claude_Project/nkiDNN-wt/link && NKIDNN_SRC=. NEURON_LOGICAL_NC_CONFIG=2 \\
       bash scripts/sim.sh scripts/remote/spec_plan_check.py rules"
@@ -189,12 +189,51 @@ def cmd_rules(a):
             s = plan_block(probe, PlanInput(tokens=hw + b, batch=1), 41.6, None)
             ck(f"moss_width_{res_key}_b{b}:kernels_fit", s.single_kernel and not s.fallbacks,
                json.dumps(s.describe())[:200])
+    glu_rules(ck)
     review_rules(ck)
     print(json.dumps({"checks": len(ck.items), "failed": ck.failed}))
     if a.out:
         with open(os.path.expanduser(a.out), "w") as f:
             json.dump({"checks": ck.items, "plans": out}, f, indent=1)
     return 0 if not ck.failed else 1
+
+
+def glu_rules(ck):
+    """gate형 FFN(ffn_glu_fm): MOSS 폭에서 커널로 들어가고, 장벽은 그 형상의 분할(토큰 512 이하면 은닉 나누기)로 정한다."""
+    from nkidnn.kernels.ffn_glu import glu_split
+    from nkidnn.spec import measured
+    joint, text = moss_specs()
+    probe = dataclasses.replace(joint, halves=(dataclasses.replace(joint.halves[0], key_mask=False), joint.halves[1]))
+    for res_key, hw in MOSS_HW.items():
+        for b in BUCKETS:
+            s = plan_block(probe, PlanInput(tokens=hw + b, batch=1), 41.6, None)
+            st = [x.kernel for x in s.segments[0].plan.stages] if s.segments else []
+            ck(f"glu_moss_{res_key}_b{b}:single_kernel", s.single_kernel and not s.fallbacks and st[-1] == "ffn_glu_fm"
+               and s.segments[0].plan.barriers == (0, 1), json.dumps(s.describe())[:240])
+    # 텍스트 블록 꼴(토큰 = 버킷): 512 이하면 은닉 나누기 -> ffn_glu_fm 앞에도 장벽, 4096이면 토큰 나누기 -> 없음
+    t_probe = dataclasses.replace(text, halves=(dataclasses.replace(text.halves[0], key_mask=False, qkv_bias=False,
+                                                                    out_bias=False), text.halves[1]))
+    for b in BUCKETS:
+        s = plan_block(t_probe, PlanInput(tokens=b, batch=1), 41.6, None)
+        mode = glu_split(b, 3072, 8192, 2)
+        want = (0, 1, 2) if mode == "hidden" else (0, 1)
+        ck(f"glu_text_b{b}:{mode}_barriers", s.single_kernel and s.segments[0].plan.barriers == want,
+           f"{s.segments[0].plan.barriers if s.segments else None} want {want}")
+    # bias 있는 gate형 FFN은 커널로 간다(어텐션 bias는 아직 폴백)
+    s = plan_block(text, PlanInput(tokens=512, batch=1, mask_tail=128), 41.6, None)
+    ffn_seg = [g for g in s.segments if 1 in g.halves]
+    ck("glu_text_bias:ffn_kernel", ffn_seg and ffn_seg[0].kind == "kernel"
+       and all(f[1] == (0,) for f in s.fallbacks if f[0] == "compiler"), json.dumps(s.describe())[:300])
+    # 사다리 relaxed: ffn_glu_fm에 등록한 인자가 붙는다
+    s = plan_block(probe, PlanInput(tokens=4096 + 128, batch=1), 41.6, None, rung="relaxed")
+    st = {x.kernel: dict(x.params) for x in s.segments[0].plan.stages}
+    ck("glu_relaxed_params", s.rung == "relaxed" and st["ffn_glu_fm"] == measured.RELAX_PARAMS["ffn_glu_fm"], str(st))
+    # 너무 큰 gate형 FFN은 assert가 아니라 컴파일러 경로와 이유
+    huge = dataclasses.replace(probe, dim=12288, halves=(dataclasses.replace(probe.halves[0], heads=96, kv_heads=96),
+                                                         dataclasses.replace(probe.halves[1], hidden=65536)))
+    s = plan_block(huge, PlanInput(tokens=4096, batch=1), 41.6, None)
+    ck("glu_unfit:compiler_with_reason", any(f[0] == "compiler" and 1 in f[1] and "ffn_glu_fm" in f[2]
+                                             for f in s.fallbacks), json.dumps(s.describe()["fallbacks"])[:300])
 
 
 def review_rules(ck):
@@ -278,16 +317,17 @@ def cmd_trace(a):
 
     from nkidnn.kernels.attention2 import attention2_fm
     from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+    from nkidnn.kernels.ffn_glu import ffn_glu_fm
     bf = ml_dtypes.bfloat16
     D = F = 3072
+    Hg = 8192
     dh = 128
     ck = Checks()
     sizes = [(r, MOSS_HW[r] + b) for r in a.res.split(",") for b in BUCKETS]
     xdt = np.float32 if a.residual == "fp32" else bf
     joint, _ = moss_specs()
     probe = dataclasses.replace(joint, residual=a.residual, halves=(
-        dataclasses.replace(joint.halves[0], key_mask=False),
-        FfnHalf(norm="rms", norm_eps=1e-6, hidden=8192, kind="plain", act="silu", act_params=(), bias=False)))
+        dataclasses.replace(joint.halves[0], key_mask=False), joint.halves[1]))     # FFN은 gate형(ffn_glu_fm)
     for r, N in sizes:
         tag = f"{r}_N{N}"
         # 계획기가 이 길이에 고른 단계 인자(빠른 경로 상수 41.6 / 일반 경로)로 추적한다
@@ -306,6 +346,11 @@ def cmd_trace(a):
             "back": lambda: (attn_back_fm, dict(
                 x_T=np.zeros((D, N), xdt), o_T=np.zeros((F, N), bf), gate=np.zeros((1, D), np.float32),
                 wo_t=np.zeros((D // 128, 128, F // 128, 128), bf)), {}),
+            "glu": lambda: (ffn_glu_fm, dict(
+                x_T=np.zeros((D, N), xdt), scale1p=np.zeros((1, D), np.float32), shift=np.zeros((1, D), np.float32),
+                gate=np.zeros((1, D), np.float32), w_ug_t=np.zeros((2 * Hg // 128, 128, D // 128, 128), bf),
+                w_d_t=np.zeros((D // 128, 128, Hg // 128, 128), bf)),
+                dict(act="situ", act_params=(4.0, 25.0), norm="rms")),
         }
         for heads, path in ((a.heads, "fast"), (a.heads, "general")):
             shapes[f"attn_{path}"] = (lambda heads=heads, path=path: (attention2_fm, dict(
@@ -314,7 +359,7 @@ def cmd_trace(a):
         for name, make in shapes.items():
             kern, args, kw = make()
             args = {k: v for k, v in args.items() if v is not None}
-            pk = plan_kw.get({"front": "attn_front_fm", "back": "attn_back_fm"}.get(name, name), {})
+            pk = plan_kw.get({"front": "attn_front_fm", "back": "attn_back_fm", "glu": "ffn_glu_fm"}.get(name, name), {})
             kw = {**kw, **pk}
             if name == "front":
                 from nkidnn.kernels.attn_proj import attn_tile_v_weight_tm

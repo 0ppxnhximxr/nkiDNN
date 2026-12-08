@@ -9,7 +9,8 @@
    - 셀프 어텐션: attention2_fm. 상수(score_max)가 창(WINDOW) 안이면 빠른 경로, 넘거나 None이면 일반 경로.
    - 크로스 어텐션: 명세가 fused면 융합 커널(cross_half_fm). 프롬프트 K/V가 SBUF에 들어가지 않으면(cross_half_fits)
      세 커널(앞단 q만 -> attention2_fm -> 뒷단)로 바꾼다. 이것은 커널 경로라 폴백이 아니다(기록만 한다).
-   - FFN: plain이면 ffn_half_fm. gate형은 ffn_glu_fm(아직 없다).
+   - FFN: plain이면 ffn_half_fm. gate형(act silu -> swiglu, situ)은 ffn_glu_fm. SBUF는 커널이 추적 때 쓰는 것과
+     같은 조건(glu_split: 토큰 512 이하면 은닉 나누기, 코어 몫, 한 블록 여부)으로 glu_plan을 본다.
 2. 단계마다 일정 인자를 SBUF 계획 함수로 걸러 고른다. 커널의 기본값·자동 계획이 들어가면 인자를 주지 않는다(Anima는
    지금 KernelDiT와 같은 선택이어야 한다). 들어가지 않으면 계획 함수가 고르는 값을 인자로 준다(attn_back_fm의
    tok_block). 측정 자료(measured.STAGE_PARAMS)에 값이 있으면 그것을 쓴다. attention2_fm은 호스트 미리 보기가 없어
@@ -26,7 +27,8 @@
    칸은 rung 인자로 고르고, 없으면 rung_of(명세, PlanInput) 또는 이미 아는 구성의 표(measured.known_rungs: 명세 키와
    형상으로 찾는다)를 본다. 표에 없으면 default. 컴파일이 SBUF 할당 실패로 멈추면 실행기가 next_rung으로 내려가고
    기록한다(nkidnn/models/spec_runner.py). default가 아닌 칸은 폴백으로 기록한다(종류 = 칸 이름, 이유).
-5. 장벽: 기본은 분할이 바뀌거나 모르는 경계에만("split", block_gen.split_changes). "all"이면 모든 단계 경계(block.py와
+5. 장벽: 기본은 분할이 바뀌거나 모르는 경계에만("split", block_gen.split_changes, 이 형상의 T와 LNC로 정한다:
+   ffn_glu_fm은 토큰을 나누면 토큰 커널과 같은 경계라 앞뒤 장벽이 없고, 은닉을 나누면 앞뒤에 둔다). "all"이면 모든 단계 경계(block.py와
    같다). 컴파일 시점 코어 장벽 검사기(block_gen.barrier_check)가 최종 안전망이다(실행기가 처음 만드는 커널마다).
 
 Anima·MOSS 1024²에서 폴백(규칙 3, 4)이 생기면 실패다(판정 12). 호출 쪽이 schedule.fallbacks를 보고 판정한다.
@@ -36,11 +38,13 @@ import dataclasses
 
 from nkidnn.kernels.attn_proj import (BACK_TOK_BLOCKS, X32_BACK_W_RING, X32_FRONT, attn_back_plan,
                                       attn_back_sbuf_bytes, attn_front_plan)
-from nkidnn.kernels.block_gen import (MAX_HALVES, _unsupported, check_plan, half_stages, simple_plan,
+from nkidnn.kernels.block_gen import (MAX_HALVES, _unsupported, check_plan, glu_act, half_stages, simple_plan,
                                       split_changes)
 from nkidnn.kernels.budget import SBUF_BYTES_TRN2
 from nkidnn.kernels.cross_half import cross_half_fits
 from nkidnn.kernels.ffn import X32_W_RING, ffn_plan
+from nkidnn.kernels.ffn_glu import act_kind, glu_plan, glu_split
+from nkidnn.kernels.split import core_token_ranges
 from nkidnn.spec import measured as _measured
 from nkidnn.spec.blockspec import AttnHalf, BlockSpec, FfnHalf
 
@@ -151,7 +155,30 @@ def _attention2_params(path, key_len, table):
                 f"({rows[-1][1] if rows else 0}); using {kw}, unverified")
 
 
+def _glu_fits(spec, h, inp, budget, params=None):
+    """ffn_glu_fm: 커널이 추적 때 고르는 것과 같은 조건(glu_split, 코어 몫, 한 블록 여부)으로 glu_plan이 들어가는가.
+    params: 계획이 줄 일정 인자(tok_block, ln_chunk, w_ring, ln_keep_d, x_bufs)."""
+    xb = _x_bytes(spec)
+    p = dict(params or {})
+    T = inp.tokens * inp.batch
+    split = glu_split(T, spec.dim, h.hidden, inp.lnc)
+    hparts = inp.lnc if split == "hidden" else 1
+    per_core = T if split == "hidden" else core_token_ranges(T, inp.lnc)[0][1]
+    tb = p.get("tok_block")
+    if split == "hidden" and tb is None:
+        tb = -(-T // 64) * 64
+    kind, _ = act_kind(*glu_act(h))
+    got = glu_plan(spec.dim, h.hidden, inp.batch, kind, h.norm, tb, p.get("ln_chunk"), p.get("w_ring"),
+                   p.get("ln_keep_d"), budget, xb, True, xb, h.bias, hparts, p.get("x_bufs"),
+                   single_block=per_core <= 512)
+    tb, lc, wr, keep, xbufs, need = got
+    return need <= budget, (f"ffn_glu_fm split {split}, tok_block {tb} ln_chunk {lc} w_ring {wr} x_bufs {xbufs}: "
+                            f"{need} B")
+
+
 def _ffn_fits(spec, h, inp, budget):
+    if h.kind == "glu":
+        return _glu_fits(spec, h, inp, budget)
     xb = _x_bytes(spec)
     w_ring = X32_W_RING if xb == 4 else 4
     tb, _, keep, need = ffn_plan(spec.dim, h.hidden, inp.batch, None, None, w_ring, budget, xb, True, xb)
@@ -288,12 +315,14 @@ def plan_block(spec, inp, self_score_max=None, cross_score_max=None, barriers="s
             for kname in half_stages(h):
                 if kname in relax:
                     pr[(j, kname)] = {**pr.get((j, kname), {}), **relax[kname]}
-        plan = simple_plan(sub, score_max=sm, barriers=barriers, params=pr, mask_tail=inp.mask_tail)
-        check_plan(sub, plan)
+        T = inp.tokens * inp.batch
+        plan = simple_plan(sub, score_max=sm, barriers=barriers, params=pr, mask_tail=inp.mask_tail, n_tokens=T,
+                           n_cores=inp.lnc)
+        check_plan(sub, plan, T, inp.lnc)
         segments.append(Segment(kind="stages" if rung == "stages" else "kernel", halves=tuple(g), spec=sub, plan=plan))
     return BlockSchedule(segments=tuple(segments), fallbacks=tuple(fallbacks), notes=tuple(notes), rung=rung, key=key)
 
 
-def required_barriers(plan):
-    """계획에서 꼭 있어야 하는 장벽(나누는 축이 바뀌는 경계)."""
-    return split_changes(plan.stages)
+def required_barriers(plan, spec=None, n_tokens=None, n_cores=None):
+    """계획에서 꼭 있어야 하는 장벽(분할이 바뀌거나 모르는 경계. 형상을 주면 그 형상의 실제 분할로)."""
+    return split_changes(plan.stages, n_tokens, n_cores, spec)

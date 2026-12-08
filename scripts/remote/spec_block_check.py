@@ -22,7 +22,10 @@
            plan:<칸>은 사다리의 그 칸(예: plan:default --expect-fail default는 알려진 SBUF 할당 실패를 다시 확인한다)
   compile  --rungs relaxed,split --neff-root <폴더>: (코어 없음) 칸마다 생성기 구간을 컴파일만 해 NEFF를 남긴다
   rung-time --rungs relaxed,split --neff-root <폴더>: 칸마다 구간 NEFF 시간의 합을 번갈아 잰다(nrtpy device, --perf)
+  glu-chip [--configs B:res:bias,...]: 셀프 + ffn_glu_fm 블록의 gen·gen_all·seq·stages를 칩에서 바이트 대조
 sim-gate의 stages 변형은 사다리 마지막 칸(block_gen.run_stages: 단계 커널을 하나씩)이다.
+sim-gate와 barrier-check --block glu는 셀프 어텐션 + gate형 FFN(ffn_glu_fm) 블록도 본다(토큰 512 = 은닉 나누기,
+1024 = 토큰 나누기, bias, 변조 없음).
 
 시뮬레이터는 코어 사이의 경쟁을 흉내 내지 않는다(장벽을 뺀 변형도 시뮬레이터에서는 같은 바이트가 나왔다). 칩 출력도
 경쟁을 늘 드러내지는 않는다(앞 호출이 HBM에 남긴 값이 가린다: 장벽 하나를 뺀 변이가 L=4096에서는 같은 바이트였고
@@ -250,6 +253,78 @@ def run_seq(inp, spec, mode):
                 dict(act=hf.act, eps=hf.norm_eps, x_norm=hf.norm))
 
 
+# ---------------------------------------------------------------- gate형 FFN 블록(셀프 어텐션 + ffn_glu_fm)
+
+GLU_H = 1024           # small 폭의 gate형 은닉(H/128, D/128이 코어 수로 나뉘어야 은닉 나누기가 된다)
+
+
+def glu_spec(res, bias=False, act="situ"):
+    """MOSS 결합 블록 꼴의 작은 명세: 셀프 어텐션(RMSNorm) + gate형 FFN(RMSNorm, SiTU(4, 25) 또는 SwiGLU)."""
+    D, F, dh = SHAPES["small"][:3]
+    return BlockSpec(dim=D, residual=res, halves=(
+        AttnHalf(kind="self", heads=F // dh, kv_heads=F // dh, head_dim=dh, norm="rms", norm_eps=EPS, qk_norm="rms",
+                 qk_norm_eps=EPS, rope="split_half", qkv_bias=False, out_bias=False, key_mask=False,
+                 softmax_scale=None, fused=False),
+        FfnHalf(norm="rms", norm_eps=EPS, hidden=GLU_H, kind="glu", act=act,
+                act_params=(4.0, 25.0) if act == "situ" else (), bias=bias)))
+
+
+def glu_inputs(B, res, bias=False, mod=True, seed=0):
+    """glu_spec 블록의 입력: make_inputs("small")의 셀프 절반 + ffn_glu_fm 가중치(glu_kernel_args)."""
+    from nkidnn.kernels.ffn_glu import glu_kernel_args
+    inp = make_inputs("small", B, res, seed)
+    D = SHAPES["small"][0]
+    rng = np.random.default_rng(seed + 7)
+    wu, wg, wd = weight(rng, GLU_H, D), weight(rng, GLU_H, D), weight(rng, D, GLU_H)
+    b = {}
+    if bias:
+        b = dict(b_up=0.1 * rng.standard_normal(GLU_H), b_gate=0.1 * rng.standard_normal(GLU_H),
+                 b_down=0.1 * rng.standard_normal(D))
+    ga = glu_kernel_args(wu, wg, wd, **b)
+    t = inp["t"]["ff"]
+    inp["t"]["glu"] = {"s1p": t["s1p"], "shift": t["shift"] if mod else None, "gate": t["gate"] if mod else None,
+                       "w1": ga["w_ug_t"], "w2": ga["w_d_t"], "bu": ga.get("b_u"), "bg": ga.get("b_g"),
+                       "bd": ga.get("b_d")}
+    return inp
+
+
+def glu_gen_args(inp):
+    sa, g = inp["t"]["sa"], inp["t"]["glu"]
+    a = {"x_T": inp["x"], "rope_T": inp["rope"]}
+    for n in ("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo"):
+        a[f"h0_{n}"] = sa[n]
+    for n in ("s1p", "shift", "gate", "w1", "w2", "bu", "bg", "bd"):
+        if g[n] is not None:
+            a[f"h1_{n}"] = g[n]
+    return a
+
+
+def glu_seq(inp, spec, mode="sim"):
+    """단계 커널을 하나씩(셀프 앞단 -> attention2 -> 뒷단 -> ffn_glu_fm)."""
+    from nkidnn.kernels.attention2 import attention2_fm
+    from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
+    from nkidnn.kernels.block_gen import glu_act
+    from nkidnn.kernels.ffn_glu import ffn_glu_fm
+    sa, g = inp["t"]["sa"], inp["t"]["glu"]
+    hs, hf = spec.halves
+    q, k, v = call(attn_front_fm, mode, dict(x_T=inp["x"], scale1p=sa["s1p"], shift=sa["shift"], wq_t=sa["wq"],
+                                             wk_t=sa["wk"], wv_t=sa["wv"], q_norm_w=sa["qn"], k_norm_w=sa["kn"],
+                                             rope_T=inp["rope"]),
+                   dict(head_dim=hs.head_dim, eps=hs.norm_eps, norm_eps=hs.qk_norm_eps, x_norm=hs.norm))
+    o = call(attention2_fm, mode, dict(q_T=q, k_T=k, v=v), dict(heads=inp["B"] * hs.heads, score_max=inp["c_self"]))
+    x = call(attn_back_fm, mode, dict(x_T=inp["x"], o_T=o, gate=sa["gate"], wo_t=sa["wo"]), {})
+    act, ap = glu_act(hf)
+    return call(ffn_glu_fm, mode, dict(x_T=x, scale1p=g["s1p"], shift=g["shift"], gate=g["gate"], w_ug_t=g["w1"],
+                                       w_d_t=g["w2"], b_u=g["bu"], b_g=g["bg"], b_d=g["bd"]),
+                dict(act=act, act_params=ap, norm=hf.norm, eps=hf.norm_eps))
+
+
+def glu_plan_for(spec, inp, barriers="split", lnc=2):
+    from nkidnn.kernels.block_gen import simple_plan
+    T = inp["x"].shape[1]
+    return simple_plan(spec, score_max={0: inp["c_self"]}, barriers=barriers, n_tokens=T, n_cores=lnc)
+
+
 def stages_call(inp, spec, mode, plan=None, roles=ROLES):
     """block_gen.run_stages(사다리의 stages 칸): 단계 커널을 하나씩 부른다(시뮬레이터면 커널마다 nki.simulate)."""
     from nkidnn.kernels.block_gen import run_stages
@@ -449,6 +524,61 @@ def cmd_sim_gate(a):
         rec(f"{tag}:dtype", str(ys[base].dtype) == ("float32" if res == "fp32" else "bfloat16"), str(ys[base].dtype))
         print(f"  {tag}: {time.perf_counter() - t0:.1f} s", flush=True)
 
+    # gate형 FFN 블록(셀프 + ffn_glu_fm): 토큰 512(은닉 나누기)와 1024(토큰 나누기), bias, 변조 없음(shift·gate None)
+    from nkidnn.kernels.block_gen import run_stages
+    from nkidnn.kernels.ffn_glu import glu_split
+    sim = lambda k, *p, **kw: nki.simulate(k)(*p, **kw)   # noqa: E731
+    D_s, L_s = SHAPES["small"][0], SHAPES["small"][4]
+    for B, res, bias, mod, act in ((1, "bf16", False, True, "situ"), (2, "bf16", False, True, "situ"),
+                                   (1, "fp32", True, True, "silu"), (2, "fp32", True, False, "situ"),
+                                   (1, "bf16", False, False, "silu")):
+        spec_g = glu_spec(res, bias, act)
+        inp_g = glu_inputs(B, res, bias, mod, a.seed)
+        T = B * L_s
+        mode = glu_split(T, D_s, GLU_H, lnc)
+        tag = f"lnc{lnc}_glu_B{B}_{res}_{act}_bias{int(bias)}_mod{int(mod)}_{mode}"
+        t0 = time.perf_counter()
+        ys = {"seq": np.asarray(glu_seq(inp_g, spec_g))}
+        plans = {"gen": glu_plan_for(spec_g, inp_g, "split", lnc), "gen_all": glu_plan_for(spec_g, inp_g, "all", lnc)}
+        for v, pl in plans.items():
+            ys[v] = _sim_out(block_gen_fm, glu_gen_args(inp_g), {"spec": spec_g, "plan": pl})
+        ag = glu_gen_args(inp_g)
+        xg, rg = ag.pop("x_T"), ag.pop("rope_T")
+        ys["stages"] = np.asarray(run_stages(xg, spec_g, plans["gen"], rope_T=rg, call=sim, **ag))
+        want_bar = (0, 1, 2) if mode == "hidden" else (0, 1)
+        rec(f"{tag}:barriers", plans["gen"].barriers == want_bar, f"{plans['gen'].barriers} want {want_bar}")
+        for v, y in ys.items():
+            rec(f"{tag}:{v}_finite", np.isfinite(y.astype(np.float32)).all())
+        for v in ys:
+            if v != "seq":
+                rec(f"{tag}:{v}==seq", bytes_eq(ys[v], ys["seq"]),
+                    f"sha {hashlib.sha256(ys[v].tobytes()).hexdigest()[:12]} vs "
+                    f"{hashlib.sha256(ys['seq'].tobytes()).hexdigest()[:12]}")
+        print(f"  {tag}: {time.perf_counter() - t0:.1f} s", flush=True)
+
+    def g_expect(name, exc, spec_g, inp_g, plan=None, drop=()):
+        args_g = {k_: v_ for k_, v_ in glu_gen_args(inp_g).items() if k_ not in drop}
+        try:
+            _sim_out(block_gen_fm, args_g, {"spec": spec_g, "plan": plan or glu_plan_for(spec_g, inp_g, "split", lnc)})
+            rec(f"reject:{name}", False, "no exception")
+        except exc as e:
+            rec(f"reject:{name}", True, f"{type(e).__name__}: {str(e)[:140]}")
+        except Exception as e:  # noqa: BLE001
+            rec(f"reject:{name}", False, f"unexpected {type(e).__name__}: {str(e)[:200]}")
+
+    inp_b1 = glu_inputs(1, "bf16", False, True, a.seed)
+    g_expect("glu_gelu_not_supported", NotImplementedError, glu_spec("bf16", False, "gelu"), inp_b1)
+    g_expect("glu_bias_slots_missing", ValueError, glu_spec("bf16", True), inp_b1)
+    inp_bias = glu_inputs(1, "bf16", True, True, a.seed)
+    g_expect("glu_bias_slots_extra", ValueError, glu_spec("bf16", False), inp_bias)
+    g_expect("glu_hidden_vs_spec", ValueError, dataclasses.replace(glu_spec("bf16"), halves=(
+        glu_spec("bf16").halves[0], dataclasses.replace(glu_spec("bf16").halves[1], hidden=2 * GLU_H))), inp_b1)
+    if lnc > 1:
+        # 토큰 1024(토큰 나누기)로 만든 계획(ffn_glu_fm 앞 장벽 없음)을 토큰 512(은닉 나누기)에 쓰면 추적에서 멈춘다
+        inp_b2 = glu_inputs(2, "bf16", False, True, a.seed)
+        p1024 = glu_plan_for(glu_spec("bf16"), inp_b2, "split", lnc)
+        g_expect("glu_plan_for_other_T", ValueError, glu_spec("bf16"), inp_b1, plan=p1024)
+
     # LNC 1에서 기준 커널(장벽을 늘 낸다)은 돌지 않는다. 생성기는 장벽을 내지 않아 돈다(위)
     ns = argparse.Namespace(shape=a.shape, B=1, res="bf16", cross="fused", seed=a.seed)
     inp, spec = build(ns)
@@ -483,9 +613,6 @@ def cmd_sim_gate(a):
     expect("reserved_param", ValueError,
            plan=BlockPlan(stages=(StagePlan(half=0, kernel="attn_front_fm", params=(("eps", 1e-5),)),)
                           + plan.stages[1:], barriers=plan.barriers, mask_tail=0))
-    glu = dataclasses.replace(spec, halves=spec.halves[:2] + (dataclasses.replace(
-        spec.halves[2], kind="glu", act="silu"),))
-    expect("glu_not_yet", NotImplementedError, spec=glu, plan=simple_plan(glu, score_max=inp["c_self"]))
     masked = dataclasses.replace(spec, halves=(dataclasses.replace(spec.halves[0], key_mask=True),) + spec.halves[1:])
     expect("key_mask_not_yet", NotImplementedError, spec=masked, plan=plan)
     expect("x_dim_mismatch", AssertionError, spec=dataclasses.replace(spec, dim=spec.dim + 128))
@@ -612,13 +739,28 @@ def cmd_barrier_check(a):
     import subprocess
     import tempfile
 
-    from nkidnn.kernels.block_gen import split_changes
+    from nkidnn.kernels.block_gen import block_gen_fm, split_changes
+    from nkidnn.kernels.ffn_glu import glu_split
     lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
-    ns = argparse.Namespace(shape=a.shape, B=a.B, res=a.res, cross=a.cross, seed=a.seed)
-    inp, spec = build(ns)
+    glu = a.block == "glu"
+    if glu:
+        if a.shape != "small":
+            raise SystemExit("--block glu uses --shape small")
+        inp, spec = glu_inputs(a.B, a.res, a.bias, True, a.seed), glu_spec(a.res, a.bias)
+    else:
+        ns = argparse.Namespace(shape=a.shape, B=a.B, res=a.res, cross=a.cross, seed=a.seed)
+        inp, spec = build(ns)
     inp["shape"] = a.shape
-    base = {"shape": a.shape, "B": a.B, "res": a.res, "cross": a.cross, "lnc": lnc}
+    base = {"block": a.block, "shape": a.shape, "B": a.B, "res": a.res, "cross": a.cross, "lnc": lnc}
+    if glu:
+        base["glu_split"] = glu_split(inp["x"].shape[1], spec.dim, spec.halves[1].hidden, lnc)
     rows = []
+
+    def gen_call(v):
+        if not glu:
+            return variant_call(v, inp, spec)
+        plan = glu_plan_for(spec, inp, "split" if v == "gen" else "all", lnc)
+        return block_gen_fm, glu_gen_args(inp), {"spec": spec, "plan": plan}, plan
 
     def emit(row):
         row = {**base, **row}
@@ -632,14 +774,26 @@ def cmd_barrier_check(a):
 
     for v in a.variants.split(","):
         if v in ("gen", "gen_all", "ref"):
-            k, args, kw, plan = variant_call(v, inp, spec)
+            if glu and v == "ref":
+                raise SystemExit("--block glu has no ref variant")
+            k, args, kw, plan = gen_call(v)
             r = _check_one(k, {**args, **kw})
             emit({"variant": v, "barriers": list(plan.barriers) if plan is not None else "all(block.py)",
                   "expect": "OK", **r})
         elif v == "plan" or v.startswith("plan:"):
             # plan: 계획기가 고른 칸. plan:<칸>: 그 칸(예: plan:default는 알려진 실패를 다시 확인한다: 기대 --expect-fail)
             rung = v.split(":", 1)[1] if ":" in v else None
-            segs, sched = plan_segments(inp, spec, lnc, rung)
+            if glu:
+                from nkidnn.spec.planner import PlanInput, plan_block
+                sched = plan_block(spec, PlanInput(tokens=SHAPES["small"][4], batch=a.B, lnc=lnc), inp["c_self"], None,
+                                   rung=rung)
+                if not sched.single_kernel:
+                    raise SystemExit(f"--block glu plan expects one generator call, got {sched.describe()}")
+                seg = sched.segments[0]
+                segs = [("plan_seg0_h01", block_gen_fm, glu_gen_args(inp), {"spec": seg.spec, "plan": seg.plan},
+                         seg.plan)]
+            else:
+                segs, sched = plan_segments(inp, spec, lnc, rung)
             want = "FAILED" if (rung and rung in a.expect_fail.split(",")) else "OK"
             for name, k, args, kw, plan in segs:
                 r = _check_one(k, {**args, **kw})
@@ -650,14 +804,19 @@ def cmd_barrier_check(a):
                 emit(row)
         elif v.startswith("bar"):
             drop = tuple(int(c) for c in v[3:])
-            plan = variant_call("gen", inp, spec)[3]
-            need = set(split_changes(plan.stages))
+            plan = gen_call("gen")[3]
+            T = inp["x"].shape[1]
+            need = set(split_changes(plan.stages, T, lnc, spec))
             dep = cross_core_dependency(a.B, SHAPES[a.shape][4], lnc)
-            expect = "FAILED" if (need & set(drop)) and dep else "OK"
+            # 어텐션 경계(0, 1)는 샘플이 코어에 맞춰 나뉘면 의존이 없다. ffn_glu_fm이 은닉을 나누면(토큰 512 이하) 코어마다
+            # 모든 토큰을 읽으므로 그 앞 경계(2)는 늘 의존이 있다
+            dep_b = {b: (base.get("glu_split") == "hidden" if (glu and b == 2) else dep) for b in drop}
+            expect = "FAILED" if any(b in need and dep_b[b] for b in drop) else "OK"
             root = tempfile.mkdtemp(prefix="nkidnn_mut_")
             src = mutant_src(drop, root)
             cmd = [sys.executable, os.path.abspath(__file__), "barrier-check", "--shape", a.shape, "--B", str(a.B),
-                   "--res", a.res, "--cross", a.cross, "--seed", str(a.seed), "--variants", "gen"]
+                   "--res", a.res, "--cross", a.cross, "--seed", str(a.seed), "--variants", "gen",
+                   "--block", a.block] + (["--bias"] if a.bias else [])
             p = subprocess.run(cmd, env=dict(os.environ, NKIDNN_SRC=src), capture_output=True, text=True)
             got = [json.loads(ln[7:]) for ln in p.stdout.splitlines() if ln.startswith("RESULT ")]
             if not got:
@@ -666,7 +825,8 @@ def cmd_barrier_check(a):
                 continue
             g = got[0]
             emit({"variant": v, "dropped": list(drop), "barriers": [b for b in g["barriers"] if b not in drop],
-                  "expect": expect, "dropped_split_change": sorted(need & set(drop)), "cross_core_dependency": dep,
+                  "expect": expect, "dropped_split_change": sorted(need & set(drop)),
+                  "cross_core_dependency": {str(b): d for b, d in dep_b.items()},
                   **{k: g[k] for k in ("result", "code", "seconds", "msg") if k in g}})
             import shutil
             shutil.rmtree(root, ignore_errors=True)
@@ -679,6 +839,46 @@ def cmd_barrier_check(a):
         with open(os.path.expanduser(a.out), "a") as f:
             for r in rows:
                 f.write(json.dumps(r) + "\n")
+    return 0 if not bad else 1
+
+
+# ---------------------------------------------------------------- gate형 FFN 블록을 칩에서(nki.execute)
+
+def cmd_glu_chip(a):
+    """셀프 어텐션 + ffn_glu_fm 블록: 생성기(gen, gen_all), 단계 커널 따로(seq), run_stages(stages)를 칩에서 돌려
+    바이트를 대조한다. 구성: 토큰 512(은닉 나누기)·1024(토큰 나누기) x bf16·fp32 x bias. 종료 코드 0이면 모두 같다."""
+    from nkidnn.kernels.block_gen import block_gen_fm, run_stages
+    from nkidnn.kernels.ffn_glu import glu_split
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
+    ex = lambda k, *p, **kw: nki.execute(k, *p, **kw)   # noqa: E731
+    rows, bad = [], []
+    for cfg in a.configs.split(","):
+        B, res, bias = cfg.split(":")
+        B, bias = int(B), bias == "bias"
+        spec = glu_spec(res, bias)
+        inp = glu_inputs(B, res, bias, True, a.seed)
+        T = inp["x"].shape[1]
+        ys = {"seq": np.asarray(glu_seq(inp, spec, "chip"))}
+        for v, bv in (("gen", "split"), ("gen_all", "all")):
+            plan = glu_plan_for(spec, inp, bv, lnc)
+            ys[v] = np.asarray(nki.execute(block_gen_fm, **glu_gen_args(inp), spec=spec, plan=plan))
+        ag = glu_gen_args(inp)
+        xg, rg = ag.pop("x_T"), ag.pop("rope_T")
+        ys["stages"] = np.asarray(run_stages(xg, spec, glu_plan_for(spec, inp, "split", lnc), rope_T=rg, call=ex, **ag))
+        row = {"B": B, "res": res, "bias": bias, "T": T, "glu_split": glu_split(T, spec.dim, GLU_H, lnc),
+               "barriers": list(glu_plan_for(spec, inp, "split", lnc).barriers),
+               "sha": {v: hashlib.sha256(np.ascontiguousarray(y).tobytes()).hexdigest()[:16] for v, y in ys.items()},
+               "finite": all(bool(np.isfinite(y.astype(np.float32)).all()) for y in ys.values())}
+        row["bytes_equal"] = len(set(row["sha"].values())) == 1
+        rows.append(row)
+        if not (row["bytes_equal"] and row["finite"]):
+            bad.append(cfg)
+        print(json.dumps(row), flush=True)
+    print(json.dumps({"summary": {"lnc": lnc, "configs": len(rows), "failed": bad}}), flush=True)
+    if a.out:
+        os.makedirs(os.path.dirname(os.path.abspath(os.path.expanduser(a.out))), exist_ok=True)
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(rows, f, indent=1)
     return 0 if not bad else 1
 
 
@@ -815,6 +1015,9 @@ def main():
                    help="gen, gen_all, ref, plan(계획기 일정의 구간마다), bar<경계 번호들>(장벽을 뺀 변이, 예: bar0, bar01)")
     b.add_argument("--out", default=None, help="결과 JSON 줄을 덧붙일 파일")
     b.add_argument("--expect-fail", default="", help="plan:<칸>에서 SBUF 할당 실패를 기대하는 칸들(예: default)")
+    b.add_argument("--block", choices=["anima", "glu"], default="anima",
+                   help="glu: 셀프 어텐션 + gate형 FFN(ffn_glu_fm) 작은 블록(--shape small)")
+    b.add_argument("--bias", action="store_true", help="--block glu: gate형 FFN bias")
     cp = sub.add_parser("compile")
     cp.add_argument("--shape", choices=sorted(SHAPES), default="anima")
     cp.add_argument("--B", type=int, default=2)
@@ -822,6 +1025,10 @@ def main():
     cp.add_argument("--seed", type=int, default=0)
     cp.add_argument("--rungs", default="relaxed,split")
     cp.add_argument("--neff-root", required=True)
+    gc = sub.add_parser("glu-chip")
+    gc.add_argument("--configs", default="1:bf16:nobias,2:bf16:nobias,1:fp32:bias,2:fp32:bias")
+    gc.add_argument("--seed", type=int, default=0)
+    gc.add_argument("--out", default=None)
     rt = sub.add_parser("rung-time")
     rt.add_argument("--shape", choices=sorted(SHAPES), default="anima")
     rt.add_argument("--B", type=int, default=2)
@@ -848,6 +1055,8 @@ def main():
         return cmd_compile(a)
     if a.cmd == "rung-time":
         return cmd_rung_time(a)
+    if a.cmd == "glu-chip":
+        return cmd_glu_chip(a)
     return cmd_time(a)
 
 

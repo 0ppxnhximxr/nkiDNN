@@ -49,8 +49,13 @@ check_slots):
         h{i}_cb = cross_score_bias(C) [1] fp32
     크로스(비융합): h{i}_kT, h{i}_v (위와 같은 배치), attention2_fm 상수는 params의 score_max
     FFN(plain): h{i}_w1, h{i}_w2 = ffn_tile_weight(layer1/layer2.weight)
+    FFN(glu, ffn_glu_fm): h{i}_w1 = glu_tile_weight(w_up, w_gate) [2H/128, 128, D/128, 128], h{i}_w2 =
+        ffn_tile_weight(w_down) (ffn_glu.glu_kernel_args의 w_ug_t, w_d_t). bias=True면 h{i}_bu, h{i}_bg [H],
+        h{i}_bd [D] fp32(b_u, b_g, b_d). 변조가 없는 블록(텍스트 블록 등)은 h{i}_shift, h{i}_gate를 None으로 둔다(이
+        절반 종류에서만 선택 자리). 활성: 명세 act "situ"(act_params 둘) -> situ, "silu" -> swiglu. 정규화 "rms"/"layer".
 
-아직 커널이 없는 명세 값(qkv_bias, out_bias, key_mask, FFN bias, glu)은 NotImplementedError다.
+아직 커널이 없는 명세 값(qkv_bias, out_bias, key_mask, plain FFN의 bias, silu·situ 밖의 gate형 활성)은
+NotImplementedError다.
 """
 
 import nki
@@ -61,11 +66,13 @@ from nkidnn.kernels.attention2 import attention2_fm
 from nkidnn.kernels.attn_proj import attn_back_fm, attn_front_fm
 from nkidnn.kernels.cross_half import cross_half_fm
 from nkidnn.kernels.ffn import ffn_half_fm
+from nkidnn.kernels.ffn_glu import ffn_glu_fm, glu_split
 from nkidnn.kernels.split import core_token_ranges
 from nkidnn.spec.blockspec import AttnHalf, BlockPlan, BlockSpec, FfnHalf, StagePlan
 
 MAX_HALVES = 3
-SLOT_NAMES = ("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo", "kT", "v", "cb", "w1", "w2")
+SLOT_NAMES = ("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo", "kT", "v", "cb", "w1", "w2", "bu", "bg",
+              "bd")
 
 # 단계 커널이 LNC 코어 사이에 일을 나누는 방법(stage_split). 이웃한 두 단계의 값이 같으면(그리고 None이 아니면) 뒤
 # 단계의 각 코어는 앞 단계가 같은 코어에서 쓴 HBM만 읽으므로 장벽이 필요 없다. 다르거나 모르면 장벽을 둔다.
@@ -73,14 +80,17 @@ SLOT_NAMES = ("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo", "kT", 
 # 그래서 분할은 그 함수가 주는 구간(core_token_ranges)이고, T를 모를 때도 같은 함수라는 표시로 서로 같다. 일정 인자
 # (tok_block, first_block 등)는 이 분할을 바꾸지 않는다(블록은 코어 구간 안에서 나뉜다). attention2_fm은 (샘플·head,
 # query 블록) unit의 연속 구간을 코어마다 준다(토큰 구간과 다른 축).
-# 토큰이 아닌 축을 나누는 커널은 이 함수 밖이다: ffn_glu_fm(gate형 FFN)은 토큰이 적으면 은닉 타일을 나눈다(split="hidden").
-# 그 커널이 고른 분할을 알려 줄 때까지 모르는 것(None)으로 둔다: 앞뒤에 늘 장벽.
+# 토큰이 아닌 축을 나누는 커널은 이 함수 밖이다: ffn_glu_fm(gate형 FFN)은 ffn_glu.glu_split이 정한다. 토큰이 512를
+# 넘으면 "tokens"(core_token_ranges, 토큰 커널과 같은 경계), 512 이하면 "hidden": 코어마다 모든 토큰을 읽어 정규화하고
+# 은닉 타일 절반의 부분합을 HBM으로 바꾼 뒤 자기 몫 출력 특징 타일만 쓴다(입력도 출력도 토큰 구간과 다르다).
+# 그래서 ffn_glu_fm의 분할은 토큰 수(와 D, H, 코어 수)를 알아야 정해진다. 모르면 None(앞뒤 장벽).
 TOKEN_KERNELS = ("attn_front_fm", "attn_back_fm", "cross_half_fm", "ffn_half_fm")
 TOKEN_SPLIT = ("token", "split.core_token_ranges")
 HEAD_UNIT_SPLIT = ("head_qblock", "contiguous range of (sample*head, query block) units per core")
+GLU_HIDDEN_SPLIT = ("glu_hidden", "every core reads all tokens; core c writes output feature tiles [c*D/n, (c+1)*D/n)")
 
 # 생성기가 명세에서 정하는 인자: 계획의 params에 둘 수 없다
-RESERVED_PARAMS = ("head_dim", "eps", "norm_eps", "x_norm", "act", "softmax_scale", "heads")
+RESERVED_PARAMS = ("head_dim", "eps", "norm_eps", "x_norm", "act", "softmax_scale", "heads", "act_params", "norm")
 
 # 계획(StagePlan.params)이 커널에 넘길 수 있는 일정 인자. 단계 사이의 배치나 dtype을 바꾸는 인자(layout, v_layout,
 # o_layout, out_dtype, pin_plan, check 등)와 명세에서 정하는 인자는 없다. 여기 없는 이름은 check_plan이 거부한다.
@@ -100,6 +110,9 @@ ALLOWED_PARAMS = {
                       "evac_lag", "xr_ahead", "ln_a_frac", "ln_b_frac", "io_slots", "xr_early", "xr_first"),
     "ffn_half_fm": ("tok_block", "w_ring", "w_dma", "mod_dma", "ln_keep_d", "x_dma_split", "ln_presum",
                     "ln_first_fp32", "x_dma", "io_dma"),
+    # split(코어 분할), plan(계획 통째), out_dtype, xch_barrier(검증 전용)는 둘 수 없다
+    "ffn_glu_fm": ("tok_block", "ln_chunk", "w_ring", "ln_keep_d", "x_bufs", "w_dma", "mod_dma", "x_dma_split",
+                   "ln_presum", "ln_first_fp32", "ln_first_fold", "x_dma", "io_dma", "w_chunk", "phase_stride"),
 }
 
 _ATTN_STAGES = ("attn_front_fm", "attention2_fm", "attn_back_fm")
@@ -123,31 +136,44 @@ def expected_stages(spec):
     return [(i, k) for i, h in enumerate(spec.halves) for k in half_stages(h)]
 
 
-def stage_split(kernel, params=(), n_tokens=None, n_cores=None):
+def stage_split(kernel, params=(), n_tokens=None, n_cores=None, dims=None):
     """단계가 실제로 쓰는 분할. 토큰 커널: n_tokens·n_cores를 주면 ("token", split.core_token_ranges(n_tokens,
-    n_cores)), 아니면 TOKEN_SPLIT(같은 함수라는 표시). attention2_fm: HEAD_UNIT_SPLIT. 모르면 None.
-    params는 지금 분할을 바꾸지 않는다(위 설명)."""
+    n_cores)), 아니면 TOKEN_SPLIT(같은 함수라는 표시). attention2_fm: HEAD_UNIT_SPLIT. ffn_glu_fm: n_tokens·n_cores와
+    dims=(D, H)를 알면 glu_split이 고른 것(tokens면 토큰 커널과 같은 구간, hidden이면 GLU_HIDDEN_SPLIT), 모르면 None.
+    params는 지금 분할을 바꾸지 않는다(ffn_glu_fm의 split 인자는 계획에 둘 수 없다)."""
     if kernel in TOKEN_KERNELS:
         if n_tokens is None:
             return TOKEN_SPLIT
         return ("token", tuple(core_token_ranges(n_tokens, n_cores)))
     if kernel == "attention2_fm":
         return HEAD_UNIT_SPLIT
+    if kernel == "ffn_glu_fm" and n_tokens is not None and dims is not None:
+        if glu_split(int(n_tokens), int(dims[0]), int(dims[1]), int(n_cores)) == "tokens":
+            return ("token", tuple(core_token_ranges(n_tokens, n_cores)))
+        return GLU_HIDDEN_SPLIT
     return None
 
 
-def split_changes(stages, n_tokens=None, n_cores=None):
+def split_changes(stages, n_tokens=None, n_cores=None, spec=None):
     """장벽이 꼭 있어야 하는 단계 경계(그 번호의 단계 뒤): 이웃한 두 단계의 분할이 다르거나 하나라도 모를 때.
 
-    stages: StagePlan들 또는 커널 이름들. n_tokens, n_cores: 주면 토큰 분할을 실제 구간으로 비교한다."""
-    splits = [stage_split(s.kernel if isinstance(s, StagePlan) else s, s.params if isinstance(s, StagePlan) else (),
-                          n_tokens, n_cores) for s in stages]
+    stages: StagePlan들 또는 커널 이름들. n_tokens(모든 샘플의 토큰 수 T), n_cores: 주면 실제 구간으로 비교한다.
+    spec: StagePlan의 절반에서 ffn_glu_fm의 (D, H)를 읽는다."""
+    def one(s):
+        if not isinstance(s, StagePlan):
+            return stage_split(s, (), n_tokens, n_cores)
+        dims = None
+        if spec is not None and s.kernel == "ffn_glu_fm":
+            dims = (spec.dim, spec.halves[s.half].hidden)
+        return stage_split(s.kernel, s.params, n_tokens, n_cores, dims)
+    splits = [one(s) for s in stages]
     return tuple(i for i in range(len(splits) - 1)
                  if splits[i] is None or splits[i + 1] is None or splits[i] != splits[i + 1])
 
 
-def check_plan(spec, plan):
-    """계획이 명세와 맞는지 본다. 어기면 ValueError/TypeError. 장벽은 LNC 2 기준(축이 바뀌는 경계를 모두 포함)."""
+def check_plan(spec, plan, n_tokens=None, n_cores=None, barriers=True):
+    """계획이 명세와 맞는지 본다. 어기면 ValueError/TypeError. 장벽은 분할이 바뀌거나 모르는 경계를 모두 포함해야
+    한다(n_tokens, n_cores를 주면 그 형상의 실제 분할로, 아니면 형상과 무관하게 정해지는 것과 모르는 것으로)."""
     if type(spec) is not BlockSpec:
         raise TypeError(f"spec must be BlockSpec, got {type(spec).__name__}")
     if type(plan) is not BlockPlan:
@@ -167,10 +193,11 @@ def check_plan(spec, plan):
         if bad:
             raise ValueError(f"stage {i} ({s.kernel}): params {bad} are not schedule parameters the plan may set "
                              f"(allowed: {allowed})")
-    need = split_changes(plan.stages)
+    need = split_changes(plan.stages, n_tokens, n_cores, spec) if barriers else ()
     missing = [b for b in need if b not in plan.barriers]
     if missing:
-        raise ValueError(f"plan.barriers {plan.barriers} misses split-axis changes after stages {missing}")
+        raise ValueError(f"plan.barriers {plan.barriers} misses split-axis changes after stages {missing}"
+                         + (f" (T={n_tokens}, {n_cores} cores)" if n_tokens is not None else ""))
 
 
 # 실수(float)여야 하는 일정 인자. 정수로 줘도 float로 바꿔 같은 값이 같은 repr(같은 캐시 키)이 되게 한다.
@@ -188,12 +215,13 @@ def canon_param(name, v):
     return v
 
 
-def simple_plan(spec, score_max=None, barriers="split", params=None, mask_tail=0):
+def simple_plan(spec, score_max=None, barriers="split", params=None, mask_tail=0, n_tokens=None, n_cores=None):
     """일정 인자를 커널 기본값으로 둔 계획. 계획기(nkidnn/spec/planner.py)가 생기기 전의 기본형.
 
     score_max: attention2_fm 상수. float 하나(모든 어텐션 단계), {절반 번호: float 또는 None}, 또는 None(일반 경로).
-    barriers:  "split"(축이 바뀌는 경계만) 또는 "all"(모든 경계, block.py와 같다).
+    barriers:  "split"(분할이 바뀌는 경계만) 또는 "all"(모든 경계, block.py와 같다).
     params:    {(절반 번호, 커널 이름): {이름: 값}} 추가 일정 인자.
+    n_tokens, n_cores: 주면 그 형상의 실제 분할로 장벽을 정한다(ffn_glu_fm이 토큰을 나눌 때 앞뒤 장벽을 뺀다).
     """
     stages = []
     for half, kernel in expected_stages(spec):
@@ -203,9 +231,8 @@ def simple_plan(spec, score_max=None, barriers="split", params=None, mask_tail=0
             if c is not None:
                 kw["score_max"] = canon_param("score_max", c)
         stages.append(StagePlan(half=half, kernel=kernel, params=tuple(kw.items())))
-    kernels = [s.kernel for s in stages]
     if barriers == "split":
-        bar = split_changes(kernels)
+        bar = split_changes(stages, n_tokens, n_cores, spec)
     elif barriers == "all":
         bar = tuple(range(len(stages) - 1))
     else:
@@ -214,8 +241,10 @@ def simple_plan(spec, score_max=None, barriers="split", params=None, mask_tail=0
 
 
 def half_slots(h):
-    """절반 하나가 쓰는 텐서 자리(SLOT_NAMES의 부분집합)."""
+    """절반 하나가 꼭 받는 텐서 자리(SLOT_NAMES의 부분집합). 선택 자리는 half_optional_slots."""
     mod = ("s1p", "shift", "gate")
+    if type(h) is FfnHalf and h.kind == "glu":
+        return ("s1p", "w1", "w2") + (("bu", "bg", "bd") if h.bias else ())
     if type(h) is AttnHalf:
         qk = ("qn",) if h.qk_norm == "rms" else ()
         if h.kind == "self":
@@ -228,14 +257,22 @@ def half_slots(h):
     raise TypeError(f"unknown half {type(h).__name__}")
 
 
+def half_optional_slots(h):
+    """주지 않아도 되는 자리: gate형 FFN의 shift, gate(변조가 없는 블록)."""
+    if type(h) is FfnHalf and h.kind == "glu":
+        return ("shift", "gate")
+    return ()
+
+
 def check_slots(spec, given, rope_given):
     """준 텐서 자리가 명세와 맞는지: 절반이 쓰는 자리는 모두 있고, 쓰지 않는 자리는 비어 있어야 한다(배선 실수를 잡는다).
 
     given: {(절반 번호, 자리 이름)} 텐서를 준 자리. rope_given: rope_T를 줬는지.
     """
     want = {(i, n) for i, h in enumerate(spec.halves) for n in half_slots(h)}
+    optional = {(i, n) for i, h in enumerate(spec.halves) for n in half_optional_slots(h)}
     missing = sorted(want - given)
-    extra = sorted(given - want)
+    extra = sorted(given - want - optional)
     if missing:
         raise ValueError(f"block_gen_fm: missing tensors for the spec: {[f'h{i}_{n}' for i, n in missing]}")
     if extra:
@@ -253,7 +290,8 @@ def check_shapes(spec, x_shape, slots, rope_shape):
     D, T = x_shape
     if D != spec.dim:
         raise ValueError(f"block_gen_fm: x_T has {D} features, spec.dim = {spec.dim}")
-    batches = {tuple(slots[i][n])[0] for i in range(len(spec.halves)) for n in ("s1p", "shift", "gate")}
+    batches = {tuple(slots[i][n])[0] for i in range(len(spec.halves)) for n in ("s1p", "shift", "gate")
+               if slots[i].get(n) is not None}
     if len(batches) != 1:
         raise ValueError(f"block_gen_fm: the halves' modulation vectors disagree on the sample count: {sorted(batches)}")
     B = batches.pop()
@@ -268,7 +306,8 @@ def check_shapes(spec, x_shape, slots, rope_shape):
 
     for i, h in enumerate(spec.halves):
         for n in ("s1p", "shift", "gate"):
-            want(i, n, (B, D))
+            if slots[i].get(n) is not None:
+                want(i, n, (B, D))
         if type(h) is AttnHalf:
             F = h.heads * h.head_dim
             want(i, "wq", (F // P, P, D // P, P))
@@ -291,6 +330,13 @@ def check_shapes(spec, x_shape, slots, rope_shape):
                 want(i, "v", (kt[1], B * F))
                 if h.fused:
                     want(i, "cb", (1,))
+        elif h.kind == "glu":
+            want(i, "w1", (2 * h.hidden // P, P, D // P, P))
+            want(i, "w2", (D // P, P, h.hidden // P, P))
+            if h.bias:
+                want(i, "bu", (h.hidden,))
+                want(i, "bg", (h.hidden,))
+                want(i, "bd", (D,))
         else:
             want(i, "w1", (h.hidden // P, P, D // P, P))
             want(i, "w2", (D // P, P, h.hidden // P, P))
@@ -309,10 +355,19 @@ def _unsupported(h):
             return "key mask (attention2_fm mask, K2-T2)"
     if type(h) is FfnHalf:
         if h.kind == "glu":
-            return "gate-type FFN kernel ffn_glu_fm (K3-T2)"
+            if h.act not in ("situ", "silu"):
+                return f"gate-type FFN with act {h.act!r} (ffn_glu_fm has situ and swiglu)"
+            if h.norm not in ("rms", "layer"):
+                return f"gate-type FFN with norm {h.norm!r}"
+            return None
         if h.bias:
-            return "FFN bias in the block generator"
+            return "FFN bias in ffn_half_fm"
     return None
+
+
+def glu_act(h):
+    """명세의 gate형 활성 -> ffn_glu_fm의 (act, act_params)."""
+    return ("situ", tuple(h.act_params)) if h.act == "situ" else ("swiglu", ())
 
 
 # ---------------------------------------------------------------- 생성기
@@ -321,18 +376,24 @@ def _unsupported(h):
 def block_gen_fm(x_T, spec, plan, rope_T=None,
                  h0_s1p=None, h0_shift=None, h0_gate=None, h0_wq=None, h0_wk=None, h0_wv=None, h0_qn=None,
                  h0_kn=None, h0_wo=None, h0_kT=None, h0_v=None, h0_cb=None, h0_w1=None, h0_w2=None,
+                 h0_bu=None, h0_bg=None, h0_bd=None,
                  h1_s1p=None, h1_shift=None, h1_gate=None, h1_wq=None, h1_wk=None, h1_wv=None, h1_qn=None,
                  h1_kn=None, h1_wo=None, h1_kT=None, h1_v=None, h1_cb=None, h1_w1=None, h1_w2=None,
+                 h1_bu=None, h1_bg=None, h1_bd=None,
                  h2_s1p=None, h2_shift=None, h2_gate=None, h2_wq=None, h2_wk=None, h2_wv=None, h2_qn=None,
-                 h2_kn=None, h2_wo=None, h2_kT=None, h2_v=None, h2_cb=None, h2_w1=None, h2_w2=None):
+                 h2_kn=None, h2_wo=None, h2_kT=None, h2_v=None, h2_cb=None, h2_w1=None, h2_w2=None,
+                 h2_bu=None, h2_bg=None, h2_bd=None):
     """블록 하나. x_T [D, B*L](bf16 또는 fp32, spec.residual과 같아야 한다) -> 같은 모양·dtype. 모듈 설명 참고."""
     args = dict(locals())
-    check_plan(spec, plan)
+    D, T = x_T.shape
+    n_cores = nl.num_programs()
+    # 분할 전제 검사를 겸한다: 이 T와 코어 수에서 실제 분할(split.core_token_ranges, ffn_glu.glu_split)이 바뀌는
+    # 경계에 장벽이 있는가
+    check_plan(spec, plan, T, n_cores)
     for h in spec.halves:
         why = _unsupported(h)
         if why is not None:
             raise NotImplementedError(f"block_gen_fm: {why} is not supported yet")
-    D, T = x_T.shape
     assert D == spec.dim, f"x_T has {D} features, spec.dim = {spec.dim}"
     want = nl.float32 if spec.residual == "fp32" else nl.bfloat16
     assert x_T.dtype == want, f"x_T dtype {x_T.dtype} does not match spec.residual={spec.residual!r}"
@@ -340,17 +401,10 @@ def block_gen_fm(x_T, spec, plan, rope_T=None,
     check_slots(spec, {(i, n) for i in range(MAX_HALVES) for n in SLOT_NAMES if slots[i][n] is not None},
                 rope_T is not None)
     check_shapes(spec, tuple(x_T.shape),
-                 {i: {n: tuple(slots[i][n].shape) for n in half_slots(h)} for i, h in enumerate(spec.halves)},
+                 {i: {n: tuple(slots[i][n].shape) for n in half_slots(h) + half_optional_slots(h)
+                      if slots[i][n] is not None} for i, h in enumerate(spec.halves)},
                  tuple(rope_T.shape) if rope_T is not None else None)
 
-    n_cores = nl.num_programs()
-    if n_cores > 1:
-        # 분할 전제 검사: 이 T와 코어 수에서 실제 분할(split.core_token_ranges 등)이 바뀌는 경계에 장벽이 있는가
-        need = split_changes(plan.stages, T, n_cores)
-        missing = [b for b in need if b not in plan.barriers]
-        if missing:
-            raise ValueError(f"block_gen_fm: no core barrier after stages {missing}, where the split changes "
-                             f"(T={T}, {n_cores} cores)")
     barriers = plan.barriers if n_cores > 1 else ()
     st_ = {"x": x_T, "q": None, "k": None, "v": None, "o": None}
     for si, st in enumerate(plan.stages):
@@ -404,6 +458,10 @@ def _stage(st, h, s, rope_T, cur, call):
     elif st.kernel == "ffn_half_fm":
         x = k_(ffn_half_fm, x, s["s1p"], s["shift"], s["gate"], s["w1"], s["w2"], act=h.act, eps=h.norm_eps,
                x_norm=h.norm, **kw)
+    elif st.kernel == "ffn_glu_fm":
+        act, act_params = glu_act(h)
+        x = k_(ffn_glu_fm, x, s["s1p"], s["shift"], s["gate"], s["w1"], s["w2"], b_u=s["bu"], b_g=s["bg"],
+               b_d=s["bd"], act=act, act_params=act_params, norm=h.norm, eps=h.norm_eps, **kw)
     else:
         raise NotImplementedError(f"block_gen_fm: stage kernel {st.kernel}")
     cur["x"] = x
@@ -414,7 +472,7 @@ def run_stages(x_T, spec, plan, rope_T=None, call=None, **slots_kw):
     """계획 사다리의 마지막 칸: 블록의 단계 커널을 하나씩 따로 부른다(커널마다 NEFF 하나, 장벽 없음: 호출 사이에서
     실행이 끝난다). 인자는 block_gen_fm과 같다(h<i>_<자리>). 호스트에서 부르는 보통 파이썬 함수다(torch 텐서면
     TorchNeuron 경로, call=lambda k, *a, **kw: nki.simulate(k)(*a, **kw)면 시뮬레이터)."""
-    check_plan(spec, plan)
+    check_plan(spec, plan, barriers=False)          # 커널을 따로 부르므로 장벽은 쓰지 않는다
     for h in spec.halves:
         why = _unsupported(h)
         if why is not None:
@@ -431,8 +489,8 @@ def run_stages(x_T, spec, plan, rope_T=None, call=None, **slots_kw):
     check_slots(spec, {(i, n) for i in range(MAX_HALVES) for n in SLOT_NAMES if slots[i][n] is not None},
                 rope_T is not None)
     check_shapes(spec, tuple(int(n) for n in x_T.shape),
-                 {i: {n: tuple(int(m) for m in slots[i][n].shape) for n in half_slots(h)}
-                  for i, h in enumerate(spec.halves)},
+                 {i: {n: tuple(int(m) for m in slots[i][n].shape) for n in half_slots(h) + half_optional_slots(h)
+                      if slots[i][n] is not None} for i, h in enumerate(spec.halves)},
                  tuple(int(n) for n in rope_T.shape) if rope_T is not None else None)
     cur = {"x": x_T, "q": None, "k": None, "v": None, "o": None}
     for st in plan.stages:

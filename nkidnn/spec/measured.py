@@ -14,6 +14,7 @@
 # (ffn_glu_fm은 K3가 main에 오른 뒤). 출처는 RELAX_SOURCE.
 RELAX_PARAMS = {
     "cross_half_fm": {"n_hn": 1},
+    "ffn_glu_fm": {"ln_chunk": 128, "w_ring": 4, "x_bufs": 1},
 }
 RELAX_SOURCE = {
     "cross_half_fm": (
@@ -21,6 +22,10 @@ RELAX_SOURCE = {
         "(호스트 계획 210,192 B / 212,984 B). 절반 여럿을 한 프로그램에 넣으면 스케줄러가 옮긴 이웃 절반의 버퍼가 겹쳐 "
         "할당이 실패한다. n_hn 1이면 Anima a2 블록이 배치 2 bf16과 토큰 4160 배치 1 bf16에서 컴파일되고 칩 출력이 "
         "fm 블록과 상대 L2 1.4e-5~1.7e-5(scripts/remote/a2_block_compile.py, K2 워크트리)"),
+    "ffn_glu_fm": (
+        "2026-12-08 L: glu_plan의 SBUF 손잡이 가운데 토큰 블록을 건드리지 않는 것만 가장 작은 값으로(정규화 덩어리 128, "
+        "가중치 링 4, x 덩어리 버퍼 1). 토큰 블록은 은닉 나누기(토큰 512 이하)에서 토큰 수로 고정이라 넣지 않는다. "
+        "기본 계획보다 SBUF를 덜 쓰는 것만 확인했다(glu_sbuf_bytes). 이 칸이 필요했던 구성과 시간은 아직 없다"),
 }
 
 
