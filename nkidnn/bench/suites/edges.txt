@@ -143,9 +143,9 @@ attn:G=4,Tq=4173,Tk=512,kernel=fm
 attn:G=4,Tq=4173,Tk=77,kernel=a2
 attn:G=4,Tq=4173,Tk=77,kernel=fm
 attn:G=4,Tq=4173,Tk=300,path=general,kernel=a2
-# ---- 긴 시퀀스. 일반 경로 16,461은 SBUF 계획 assert가 나야 한다([INV] 2.2, K2-T6에서 다룬다)
+# ---- 긴 시퀀스. 일반 경로 16,461은 K2-T6 전에는 SBUF 계획 assert였고, 지금은 chunk_q를 SBUF에 맞게 골라 돈다
 attn:G=1,Tq=10216,kernel=a2
-attn:G=1,Tq=16461,path=general,kernel=a2  expect_assert attention2 SBUF per partition
+attn:G=1,Tq=16461,path=general,kernel=a2
 
 # ---- 검증용 fp32 출력(out_dtype=float32). 갱신항 비율은 참고값으로 기록된다
 ffn:D=256,H=1024,L=4173,B=2,out=fp32
