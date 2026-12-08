@@ -9,11 +9,17 @@
 #
 # 성능 측정은 창에서만 시작한다. 창은 30분마다 10분씩 열린다(매시 0~10분, 30~40분). 창 밖에서 부른 --perf는
 # 다음 창까지 기다린다. 창에서 --perf가 줄을 서면 새 일반 작업은 그 측정들이 끝날 때까지 시작하지 않는다.
-# 돌고 있던 일반 작업이 모두 끝나면 측정들이 차례로 돈다. 그래서 측정은 다른 코어의 부하가 없는 칩에서 돌고
-# (같은 die의 부하는 스로틀을 건다), 일반 작업이 멈추는 것은 30분에 한 번으로 묶인다.
+# 측정은 "지금 돌고 있는" 일반 작업(코어마다 많아야 하나)이 끝나면 바로 돈다. 코어 줄에 서 있기만 한 일반 작업은
+# 칩 잠금을 쥐지 않으므로 측정을 막지 않는다. 그래서 측정은 다른 코어의 부하가 없는 칩에서 돌고(같은 die의 부하는
+# 스로틀을 건다), 측정이 기다리는 시간은 일반 작업 하나의 길이로 묶인다.
 # 일반 작업 하나를 짧게(10분 안쪽으로) 나누면 측정이 기다리는 시간과 다른 작업이 멈추는 시간이 함께 준다.
 #
 #   NKIDNN_SRC=~/nkidnn/<트랙>/src bash ~/nkidnn/remote/corerun.sh 1 bash ~/nkidnn/remote/run.sh <스크립트> [인자]
+#
+# 잠금 순서(서로 기다리다 멈추지 않게):
+#   일반: 코어 잠금 -> 문 -> 칩 잠금(공유). 문이나 칩 잠금을 바로 못 잡으면 코어 잠금을 놓고 다시 줄을 선다.
+#         코어를 쥔 채로 칩을 기다리지 않으므로, 칩을 독점한 측정과 서로 기다리는 일이 없다.
+#   측정: 문 -> 칩 잠금(독점). 코어 잠금은 잡지 않는다(칩을 독점하면 도는 일반 작업이 없다).
 #
 # 환경 변수: NKIDNN_PERF_REST(마지막 일반 작업이 끝난 뒤 쉬는 초, 기본 90), NKIDNN_PERF_PERIOD(창 주기 초, 기본 1800),
 # NKIDNN_PERF_WINDOW(창 길이 초, 기본 600), NKIDNN_PERF_NOW=1(창을 기다리지 않는다), NKIDNN_LOCK_DIR(잠금 폴더).
@@ -76,37 +82,37 @@ cleanup() {
 }
 trap cleanup EXIT
 
+core_lock() {
+    # 코어 잠금은 번호 순서로 잡는다(구간끼리 서로 기다리다 멈추지 않게).
+    local fd=20 c
+    for c in $(seq "$first" "$last"); do
+        eval "exec $fd>\"$locks/core$c.lock\""
+        flock -x "$fd"
+        fd=$((fd + 1))
+    done
+}
+
+core_unlock() {
+    local fd=20 c
+    for c in $(seq "$first" "$last"); do
+        eval "exec $fd>&-"
+        fd=$((fd + 1))
+    done
+}
+
 if [ "$perf" = 1 ]; then
     if [ "${NKIDNN_PERF_NOW:-0}" != 1 ]; then
         until in_window; do sleep 5; done
     fi
     : > "$marker"
-else
-    while perf_pending; do sleep 5; done
-fi
-
-# 문(gate): 칩 잠금을 얻을 때까지만 쥔다. --perf가 기다리는 동안 새 작업이 먼저 들어가지 못한다.
-exec 7>"$locks/gate.lock"
-flock -x 7
-exec 8>"$locks/chip.lock"
-if [ "$perf" = 1 ]; then
+    # 문(gate): 칩 잠금을 얻을 때까지만 쥔다. 측정이 기다리는 동안 새 일반 작업이 칩 잠금을 먼저 잡지 못한다.
+    exec 7>"$locks/gate.lock"
+    flock -x 7
+    exec 8>"$locks/chip.lock"
     flock -x 8
-else
-    flock -s 8
-fi
-flock -u 7
-exec 7>&-
-held=1
-
-# 코어 잠금은 번호 순서로 잡는다(구간끼리 서로 기다리다 멈추지 않게).
-fd=20
-for c in $(seq "$first" "$last"); do
-    eval "exec $fd>\"$locks/core$c.lock\""
-    flock -x "$fd"
-    fd=$((fd + 1))
-done
-
-if [ "$perf" = 1 ]; then
+    flock -u 7
+    exec 7>&-
+    held=1
     # 마지막 일반 작업이 끝난 때부터 rest초가 지나야 잰다. 측정끼리는 이어서 돈다.
     t_last=0
     [ -s "$locks/last_normal" ] && t_last="$(cat "$locks/last_normal")"
@@ -114,6 +120,28 @@ if [ "$perf" = 1 ]; then
     if [ "$wait_s" -gt 0 ]; then
         sleep "$wait_s"
     fi
+else
+    while :; do
+        while perf_pending; do sleep 5; done
+        core_lock
+        # 코어를 쥔 채로 칩을 오래 기다리지 않는다. 문이나 칩 잠금이 바로 안 잡히면(측정이 줄을 섰거나 도는 중)
+        # 코어를 놓고 다시 줄을 선다.
+        exec 7>"$locks/gate.lock"
+        if flock -w 2 -x 7; then
+            exec 8>"$locks/chip.lock"
+            if flock -w 2 -s 8; then
+                flock -u 7
+                exec 7>&-
+                break
+            fi
+            exec 8>&-
+            flock -u 7
+        fi
+        exec 7>&-
+        core_unlock
+        sleep 3
+    done
+    held=1
 fi
 
 export NEURON_RT_VISIBLE_CORES="$cores"
