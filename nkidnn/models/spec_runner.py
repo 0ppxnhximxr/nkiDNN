@@ -197,7 +197,10 @@ class SpecRunner(nn.Module):
         self.force_compiler = {int(k): tuple(v) for k, v in (force_compiler or {}).items()}   # 블록 -> 절반들(시험)
         self._compiled = {}                 # 컴파일러 경로 함수 -> torch.compile 결과
         self._compiled_ran = set()          # 한 번 돌린 것(첫 호출은 잠금 안에서: 백엔드 등록이 겹치지 않게)
-        self._ran = set()                   # 한 번 돈 구간(첫 호출은 동기화해 컴파일 실패를 사다리가 잡게)
+        self._ran = set()                   # 한 번 돈 커널 (일정 키, 명세, 계획): 첫 호출은 동기화해 실패를 사다리가 잡게
+        self._seg_seen = {}                 # id(구간) -> 구간: 첫 호출 일(장벽 검사, 동기화, 인자 이름 검사)을 마친 구간.
+        #                                     값으로 구간을 쥐어 id가 다른 객체에 다시 쓰이지 않게 한다(블록마다 계획을
+        #                                     해시하지 않는 빠른 길)
         if diagnostics not in (None, False, "kernel", "full"):
             raise ValueError("diagnostics must be None, 'kernel' or 'full'")
         self.diagnostics = diagnostics or None
@@ -374,26 +377,34 @@ class SpecRunner(nn.Module):
                 x_T = run_stages(x_T, seg.spec, seg.plan, diag=recs, **kw)
                 self._diag_collect(i, seg, recs, key_mask)
                 continue
+            seen = id(seg) in self._seg_seen
             if seg.kind == "stages":
                 x_T = run_stages(x_T, seg.spec, seg.plan, **kw)
-                self._first_sync(sched_key, i, si, seg)
+                if not seen:
+                    self._first_sync(sched_key, seg)
+                continue
+            if seen:
+                # 이 구간은 이미 장벽 검사·인자 이름 검사·첫 호출 동기화를 마쳤다: 커널만 낸다(호스트 장부 최소)
+                x_T = self.block_fn(x_T, seg.spec, seg.plan, **kw)
                 continue
             if self.barrier_check and w.lnc > 1:
                 self._check_segment(sched_key, i, si, seg, x_T, kw)
             x_T = kcall(self.block_fn, x_T, seg.spec, seg.plan, **kw)
-            self._first_sync(sched_key, i, si, seg)
+            self._first_sync(sched_key, seg)
         return x_T
 
-    def _first_sync(self, sched_key, i, si, seg):
-        """구간을 처음 부르면 장치를 기다린다. TorchNeuron은 컴파일 실패를 나중의 동기화에서 낼 수 있어, 첫 호출을
-        _block의 try 안에서 끝내야 사다리가 SBUF 할당 실패를 잡는다(장벽 검사를 껐을 때: 리뷰 재현)."""
-        ck = (sched_key, i, si, seg.plan)
-        if ck in self._ran:
-            return
-        neuron = getattr(torch, "neuron", None)
-        if neuron is not None and getattr(self.wiring.device, "type", None) == "neuron":
-            neuron.synchronize()
-        self._ran.add(ck)
+    def _first_sync(self, sched_key, seg):
+        """커널(일정 키, 명세, 계획)을 처음 부르면 장치를 기다리고 그 구간을 본 것으로 적는다. TorchNeuron은 컴파일
+        실패를 나중의 동기화에서 낼 수 있어, 첫 호출을 _block의 try 안에서 끝내야 사다리가 SBUF 할당 실패를 잡는다
+        (장벽 검사를 껐을 때: 리뷰 재현). 같은 커널을 쓰는 다른 블록은 기다리지 않는다(통과 하나에서 커널 종류마다
+        한 번, 둘째 통과부터 0번)."""
+        kind = (sched_key, seg.spec, seg.plan)
+        if kind not in self._ran:
+            neuron = getattr(torch, "neuron", None)
+            if neuron is not None and getattr(self.wiring.device, "type", None) == "neuron":
+                neuron.synchronize()
+            self._ran.add(kind)
+        self._seg_seen[id(seg)] = seg
 
     def _diag_collect(self, i, seg, recs, key_mask):
         """진단 모드 기록: 어텐션 단계마다 log 분모(최소, 최대, 유효 query만), 빠른 경로면 C'와 lse 최소(= log 분모 최소 +

@@ -20,6 +20,8 @@ t=0.7 기준 입력(~/nkidnn/out/ref_128_b1.pt). 이미 만든 기준 출력: ~/
     descend  장벽 검사를 끄고 이미 아는 칸 표를 비운 채 default가 SBUF 할당 실패로 멈추는 블록(배치 1, 토큰 4160)을
              불러 사다리가 내려가는지(첫 호출 동기화가 try 안에서 실패를 잡는지)
     diag     --level kernel|full --blocks: 진단 모드의 블록별 어텐션 통계(log 분모, lse, 최대 점수)
+    hostcost (코어 없음) 가짜 배선으로 SpecRunner의 블록당 호스트 장부 비용과 통과마다의 동기화 수
+             (첫 통과에서 커널 종류마다 한 번, 둘째부터 0번이어야 한다)
 
     NKIDNN_SRC=~/nkidnn/link/src bash ~/nkidnn/remote/corerun.sh 2 bash ~/nkidnn/remote/run.sh \\
         ~/nkidnn/link/remote/spec_runner_check.py pass --residual bf16
@@ -253,10 +255,13 @@ def _pass_one(a, sd, residual):
             r = build(name, sd, residual, "neuron")
             kv = r.prepare_context(ctx.to("neuron", BF).contiguous())
             t0 = time.time()
+            s0 = _SYNCS[0]
             out = r.forward_cpu(x, t, kv)
             first = time.time() - t0
+            s1 = _SYNCS[0]
             out = r.forward_cpu(x, t, kv)
-            info = {"first_s": round(first, 1), "vs_fp32": compare(out, out_fp32)}
+            info = {"first_s": round(first, 1), "syncs_first_pass": s1 - s0, "syncs_second_pass": _SYNCS[0] - s1,
+                    "vs_fp32": compare(out, out_fp32)}
             if saved is not None:
                 info["vs_saved"] = compare(out, saved)
             if name == "spec":
@@ -282,6 +287,7 @@ def _pass_one(a, sd, residual):
                         time.sleep(a.cool)
                     before = chip_state()
                     ts = []
+                    s0 = _SYNCS[0]
                     for _ in range(a.iters):
                         t0 = time.perf_counter()
                         r.forward_cpu(x, t, kv)
@@ -290,6 +296,7 @@ def _pass_one(a, sd, residual):
                     per[name] += ts
                     rounds.append({"round": rd, "runner": name, "min_ms": round(min(ts), 2),
                                    "median_ms": round(sorted(ts)[len(ts) // 2], 2), "first_ms": round(ts[0], 2),
+                                   "syncs": _SYNCS[0] - s0, "load_avg": round(os.getloadavg()[0], 2),
                                    "before": before, "after": after})
                     print(json.dumps({residual: {k: v for k, v in rounds[-1].items()
                                                  if k not in ("before", "after")}}), flush=True)
@@ -311,6 +318,8 @@ def _pass_one(a, sd, residual):
         ok &= result["spec_vs_kernel"]["bytes_equal"]
     if "spec" in result:
         ok &= not result["spec"]["fallbacks"]
+        ok &= result["spec"]["syncs_second_pass"] == 0          # 첫 호출 동기화는 첫 통과에서만
+        ok &= all(x_["syncs"] == 0 for x_ in result.get("rounds", []) if x_["runner"] == "spec")
         if saved is not None:
             ok &= result["spec"]["vs_saved"]["bytes_equal"]
     result["pass"] = bool(ok)
@@ -319,8 +328,10 @@ def _pass_one(a, sd, residual):
 
 
 def cmd_pass(a):
-    """잔차 dtype마다(쉼표로 여럿) _pass_one. 확정 측정은 corerun.sh --perf 한 번에 모은다."""
+    """잔차 dtype마다(쉼표로 여럿) _pass_one. 확정 측정은 corerun.sh --perf 한 번에 모은다. 통과마다 장치 동기화
+    (torch.neuron.synchronize) 수를 센다: SpecRunner는 둘째 통과부터 0이어야 한다."""
     import torch_neuronx
+    count_syncs()
     sd = load_sd()
     result = {"src": SRC, "cores": os.environ.get("NEURON_RT_VISIBLE_CORES"), "chip_state_start": chip_state()}
     ok = True
@@ -506,6 +517,97 @@ def cmd_diag(a):
     return 0
 
 
+# ---------------------------------------------------------------- 호스트 장부 비용, 동기화 수
+
+_SYNCS = [0]
+
+
+def count_syncs():
+    """torch.neuron.synchronize를 세는 것으로 바꾼다(한 번만). _SYNCS[0]이 지금까지 부른 횟수."""
+    import types
+    neuron = getattr(torch, "neuron", None)
+    if neuron is None:
+        neuron = torch.neuron = types.SimpleNamespace(synchronize=lambda *a, **k: None)
+    orig = neuron.synchronize
+    if getattr(orig, "_counting", False):
+        return
+
+    def sync(*args, **kw):
+        _SYNCS[0] += 1
+        return orig(*args, **kw)
+    sync._counting = True
+    neuron.synchronize = sync
+
+
+def cmd_hostcost(a):
+    """(코어 없음) SpecRunner의 블록당 호스트 장부 비용을 가짜 배선으로 잰다: Anima 명세(블록 28개, 셀프 상수 6종),
+    블록 커널은 x_T를 그대로 돌려주는 가짜, 배선의 텐서 자리는 작은 CPU 텐서, 장치 동기화는 세기만 한다(장치 종류만
+    neuron으로 보인다). 통과마다 run_blocks 시간과 동기화 수. 기대: 첫 통과에서 커널 종류마다 한 번, 둘째부터 0번."""
+    import types
+
+    from torch import nn
+
+    from nkidnn.models.spec_runner import SpecRunner
+    from nkidnn.models.specs.anima import anima_block
+    count_syncs()
+    c_self = [5.545177444479562] * 8 + [11.09] * 10 + [22.18] * 5 + [44.36] * 2 + [None] + [33.27] * 2
+    names = (("s1p", "shift", "gate", "wq", "wk", "wv", "qn", "kn", "wo"),
+             ("s1p", "shift", "gate", "wq", "qn", "wo", "kT", "v", "cb"), ("s1p", "shift", "gate", "w1", "w2"))
+
+    class FakeWiring(nn.Module):
+        num_blocks = 28
+        lnc = 2
+        device = types.SimpleNamespace(type="neuron", index=0)
+
+        def __init__(self):
+            super().__init__()
+            self.t = {n: torch.zeros(4) for ns in names for n in ns}
+            self.spec = anima_block(a.residual)
+
+        def block_spec(self, i):
+            return self.spec
+
+        def self_score_max(self, i):
+            return c_self[i]
+
+        def cross_score_max(self, i):
+            return 16.6
+
+        def n_ctx(self, context_kv):
+            return 512
+
+        def rope(self, grid):
+            return self.t["s1p"]
+
+        def half_tensors(self, i, h, half_spec, mods, context_kv):
+            return {n: self.t[n] for n in names[h]}
+
+    r = SpecRunner(FakeWiring(), barrier_check=False)
+    r.block_fn = lambda x_T, spec, plan, **kw: x_T
+    x_T = torch.zeros(1, 4096)
+    syncs = []
+    for _ in range(3):
+        s0 = _SYNCS[0]
+        r.run_blocks(x_T, 1, None, None, None, n_ctx=512)
+        syncs.append(_SYNCS[0] - s0)
+    ts = []
+    for _ in range(a.passes):
+        t0 = time.perf_counter()
+        r.run_blocks(x_T, 1, None, None, None, n_ctx=512)
+        ts.append((time.perf_counter() - t0) * 1e6)
+    ts.sort()
+    kinds = len({(s.segments[0].spec, s.segments[0].plan) for s in r.schedules(4096, 1, 512)})
+    res = {"residual": a.residual, "kernel_kinds": kinds, "syncs_per_pass": syncs, "passes": a.passes,
+           "block_us_min": round(ts[0] / 28, 2), "block_us_median": round(ts[len(ts) // 2] / 28, 2),
+           "load_avg": [round(v, 2) for v in os.getloadavg()]}
+    res["pass"] = bool(syncs[0] == kinds and syncs[1] == 0 and syncs[2] == 0)
+    print(json.dumps(res))
+    if a.out:
+        with open(os.path.expanduser(a.out), "w") as f:
+            json.dump(res, f, indent=1)
+    return 0 if res["pass"] else 1
+
+
 # ---------------------------------------------------------------- multi
 
 def cmd_multi(a):
@@ -598,9 +700,13 @@ def main():
     g.add_argument("--level", choices=["kernel", "full"], default="full")
     g.add_argument("--blocks", default="0,23,25")
     g.add_argument("--out", default=None)
+    hc = sub.add_parser("hostcost")
+    hc.add_argument("--residual", choices=["bf16", "fp32"], default="bf16")
+    hc.add_argument("--passes", type=int, default=400)
+    hc.add_argument("--out", default=None)
     a = p.parse_args()
     return {"plans": cmd_plans, "warm": cmd_warm, "pass": cmd_pass, "multi": cmd_multi, "bcheck": cmd_bcheck,
-            "compiler": cmd_compiler, "descend": cmd_descend, "diag": cmd_diag}[a.cmd](a)
+            "compiler": cmd_compiler, "descend": cmd_descend, "diag": cmd_diag, "hostcost": cmd_hostcost}[a.cmd](a)
 
 
 if __name__ == "__main__":
