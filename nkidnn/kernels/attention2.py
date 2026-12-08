@@ -5,6 +5,7 @@
 입출력 배치(HBM, bf16)는 attention_fm과 같다: q_T [G*dh, Tq], k_T [G*dh, Tk], v [Tk, G*dh](v_layout="token") 또는
 [G*dh, Tk]("feature"), o_T [G*dh, Tq]. G = 배치 x head. dh <= 128, Tq, Tk >= 1 아무 값, LNC 1·2. 빠른 경로(score_max=C,
 C'는 ln2 배수로 올린 값), 일반 경로(score_max=None, query별 최대값), check=True(분모 내보내기)도 attention_fm과 같다.
+빠른 경로의 C는 점수 상한일 필요가 없다: 창 [-60, U] 안이면 된다(모듈 끝 "빠른 경로의 약속").
 
 계산(unit = head 하나 x query 512개, key 타일 128개씩, 슬롯 = key 타일 하나)
     MM1  S^T[k, q] = K^T Q       stationary = K 타일 [dh, 128 key], moving = Q [dh, 512 query] -> PSUM fp32 bank 하나
@@ -169,6 +170,19 @@ exp 오프셋을 실행 중 입력으로(score_bias, K2-T3. 기본은 꺼짐)
     블록 커널 수(K2-T3 완료 기준): Anima 통과(해상도·배치 크기 하나)에 컴파일 시점 상수(기본)면 셀프 상수 종류(CLAUDE.md
     기록 8종) + 일반 경로(블록 25) 1 = 9개, score_bias를 켜면 빠른 경로 1 + 일반 경로 1 = 2개다(크로스 상수는
     dit_block_fused_fm에서 이미 실행 중 입력이다). 8종은 이 태스크에서 다시 세지 않았다.
+
+빠른 경로의 약속(K2-T7. 예전 약속 "C >= 점수 상한"은 위쪽 조건의 충분조건이었다)
+    softmax는 이동에 불변이라 exp(scale*s - C')의 C'는 넘침과 밑넘침만 없으면 무엇이든 같은 계산이다. 조건은 둘이다.
+    아래: 모든 query에서 log 분모 = log sum_k exp(scale*s - C') >= -60. 칩 밑넘침은 P = e^x가 bf16에서 0이 되는 곳
+        (x 약 -87, 모든 키가 같은 점수면 log 분모로 약 -87 + ln Tk)이고, -60은 거기까지 27의 여유다.
+    위: 모든 점수에서 scale*s - C' <= U = min(ln bf16 최대, ln fp32 최대 - ln Tk - ln max(1, |v|max))
+        (a2_window_limit). P = e^U를 bf16에 싣고(88.72), 분모 sum_k P <= Tk e^U와 분자 sum_k P v <= Tk e^U |v|max를 fp32
+        PSUM에 쌓는다(88.72). Tk 20480, |v|max 301이면 U = 73.1이다.
+    감시: check=True의 den으로 아래쪽을, check_over=True의 over로 위쪽을 잰다(a2_check_window). 실측으로 C'를 정한다
+        (MOSS: scripts/remote/moss_score_range.py, 칩 확인: scripts/remote/a2_window_probe.py).
+    커널 안에 "C >= 상한"을 가정한 clamp나 assert는 없다(C'를 올림하는 것뿐). 호스트 쪽의 attention.choose_score_max
+    (창 59, C = 상한)와 attention.check_denominators(high=70)는 예전 약속을 따른다(위쪽 초과가 크면 log 분모가 70을 넘을 수
+    있다).
 """
 
 import math
@@ -200,6 +214,41 @@ def a2_score_bias(score_max):
     """커널 입력 score_bias: [-C'] (fp32, 모양 [1]). cross_half.cross_score_bias와 같은 꼴."""
     import numpy as np
     return np.array([-a2_round_score_max(score_max)], dtype=np.float32)
+
+
+# 빠른 경로의 창(모듈 끝 "빠른 경로의 약속" 참고). ln(fp32 최대) = 88.72, ln(bf16 최대) = 88.72.
+A2_LN_FP32_MAX = math.log(3.4028234663852886e38)
+A2_LN_BF16_MAX = math.log(3.3895313892515355e38)
+A2_LOGDEN_MIN = -60.0
+
+
+def a2_window_limit(tk, v_absmax=1.0):
+    """위쪽 한계 U: 점수 - C' <= U면 P = e^(s - C')(bf16), 분모 sum_k P <= Tk e^U(fp32), 분자 sum_k P v <= Tk e^U |v|max
+    (fp32)가 넘치지 않는다. U = min(ln bf16 최대, ln fp32 최대 - ln Tk - ln max(1, |v|max))."""
+    return min(A2_LN_BF16_MAX, A2_LN_FP32_MAX - math.log(max(1, int(tk))) - math.log(max(1.0, float(v_absmax))))
+
+
+def a2_check_window(den, over=None, tk=None, v_absmax=1.0, low=A2_LOGDEN_MIN):
+    """check=True(와 check_over=True)로 받은 den [G, Tq], over [G, Tq]가 창 안인지 본다. 어기면 ValueError.
+    반환 dict: logden_min, logden_max, over_max, U(tk를 주면), 여유(아래 = logden_min - low, 위 = U - over_max)."""
+    import numpy as np
+    d = np.asarray(den, dtype=np.float64)
+    with np.errstate(divide="ignore"):
+        ld = np.log(d)
+    res = {"logden_min": float(np.min(ld)) if np.all(np.isfinite(ld)) else float("-inf"),
+           "logden_max": float(np.max(ld)) if np.all(np.isfinite(ld)) else float("inf"),
+           "finite": bool(np.all(np.isfinite(d)) and np.all(d > 0))}
+    if over is not None:
+        res["over_max"] = float(np.max(np.asarray(over, dtype=np.float64)))
+    if tk is not None:
+        res["U"] = a2_window_limit(tk, v_absmax)
+    res["margin_low"] = res["logden_min"] - low
+    if "U" in res and "over_max" in res:
+        res["margin_high"] = res["U"] - res["over_max"]
+    bad = (not res["finite"]) or res["margin_low"] < 0 or res.get("margin_high", 0.0) < 0
+    if bad:
+        raise ValueError(f"attention2 fast-path window violated: {res}")
+    return res
 
 
 class A2Shape:
@@ -739,12 +788,17 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                   n_kv=None, chunk_q=2048, kv_chunk=8, n_pg=None, copy_lag=1, gp_batch=2, kv_first=2,
                   seg_barrier=False, v_dma0="act", tail_te=True, k_first=True, direct_norm=True, oaug_pack=None,
                   te_tr=None, tr_defer=8, n_oaug=None, norm_gp=0, key_mask=None, mask_tail=None, mask_lead=6,
-                  score_bias=None):
+                  score_bias=None, check_over=False):
     """attention_fm의 대체. 인자와 의미는 attention_fm과 같다(모듈 설명 참고). 반환 o_T [G*dh, Tq] bf16,
     check=True면 (o_T, den), den [G, Tq] fp32 = query별 분모 sum_k exp(scale*s - C')(빠른 경로) 또는
     sum_k exp(scale*s - m_q')(일반 경로, m_q'는 query별 최대값을 bf16으로 올린 값).
 
-    score_max: 빠른 경로의 상수 C(커널은 ln2 배수로 올린 C'를 쓴다). None이면 일반 경로(query별 정확한 최대값).
+    score_max: 빠른 경로의 exp 오프셋 C(커널은 ln2 배수로 올린 C'를 쓴다). None이면 일반 경로(query별 정확한 최대값).
+        이름과 달리 점수 상한일 필요가 없다. 약속: 모든 query에서 log 분모 = log sum_k exp(scale*s - C') >= -60이고
+        scale*s - C' <= U = a2_window_limit(Tk, |v|max)(약 88.72 - ln Tk - ln |v|max). 모듈 끝 "빠른 경로의 약속" 참고.
+    check_over: check=True(빠른 경로, 컴파일 시점 score_max)와 같이 켜면 (o_T, den, over)를 낸다. over [G, Tq] fp32 =
+        query별 scale*(최대 점수) - C'(위쪽 초과). 일반 경로의 q-major 최대값 계산을 빌려 쓰므로 그만큼 느리다(감시용).
+        채운 키(k = 0)의 점수 0도 최대값에 들어간다(C' > 0이면 초과의 최댓값에는 영향이 없다). 끄면 명령열이 예전과 같다.
     seg_tiles: 코어당 key 타일 슬롯이 이보다 많으면 head 구간으로 나눠 구간 사이에 물리 코어 장벽을 둔다. None이면 나누지 않는다.
     kblock: MM2를 i 우선으로 도는 key 블록 크기(key 타일 수). P^T 링 크기가 약 1.5*kblock 타일이다.
     gp_cols: query 512개 중 GpSimd가 exp를 맡는 열 수(0이면 끈다).
@@ -785,6 +839,11 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     general = score_max is None
     scale = 1.0 / math.sqrt(dh) if softmax_scale is None else float(softmax_scale)
     runtime_bias = score_bias is not None
+    if check_over:
+        assert check and not general and not runtime_bias, \
+            "check_over needs check=True on the fast path with a compile-time score_max"
+    # query별 최대값(q-major 점수)을 구하는가: 일반 경로(오프셋으로 쓴다) 또는 check_over(위쪽 초과를 내보낸다)
+    qmax = general or check_over
     if runtime_bias:
         assert not general, "score_bias needs the fast path (score_max not None; its value is then unused)"
         assert tuple(score_bias.shape) == (1,), "score_bias must be [1] fp32 (-C')"
@@ -812,7 +871,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     if egroup is None:
         # 3 tile 그룹(bank 3개 x 2벌)보다 2 tile 그룹(bank 2개 x 3벌)이 빨랐다(0.9356 대 1.110 ms, head 16개 4096^2):
         # 점수 버퍼가 3벌이면 Tensor Engine이 exp 그룹 둘만큼 앞서 갈 수 있어 두 엔진이 서로를 덜 기다린다.
-        egroup = 1 if (general and short) else 2
+        egroup = 1 if (qmax and short) else 2
 
     masked = key_mask is not None
     if masked:
@@ -833,7 +892,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
 
     qb = min(q_block, _cdiv(Tq, 128) * 128)
     s = A2Shape(dh, Tk, qb, egroup=egroup, n_oaug=n_oaug, kblock=kblock, gp_cols=gp_cols, exp_lag=exp_lag,
-                gp_lag=gp_lag, mm2_cap=mm2_cap, n_spare=2 if general else 0, copy_lag=copy_lag,
+                gp_lag=gp_lag, mm2_cap=mm2_cap, n_spare=2 if qmax else 0, copy_lag=copy_lag,
                 gp_batch=gp_batch, oaug_pack=oaug_pack, te_tr=te_tr)
     P, nkt = s.P, s.nkt
     MOV = s.MOV
@@ -845,6 +904,8 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
     pid = nl.program_id(0)
     if check:
         den = nl.ndarray((G, Tq), dtype=nl.float32, buffer=nl.shared_hbm)
+    if check_over:
+        over = nl.ndarray((G, Tq), dtype=nl.float32, buffer=nl.shared_hbm)
 
     def dma(dst, src):
         nisa.dma_copy(dst=dst, src=src, **dma_kw)
@@ -976,7 +1037,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         npg = _cdiv(max(npg, 2), s.gp_batch) * s.gp_batch    # GpSimd 묶음이 링 경계를 넘지 않게
         n_raw = 2 if nkt > 4 else 3
         mb = a2_mask_bytes(m_B, m_nt, m_nk, m_nq, general) if masked else 0
-        sb = a2_sbuf_bytes(s, npg, n_raw, nkv, n_qc, cmax, general, extra=mb)
+        sb = a2_sbuf_bytes(s, npg, n_raw, nkv, n_qc, cmax, qmax, extra=mb)
         budget = sbuf_budget()
         assert sb <= budget, f"attention2 SBUF per partition ~{sb} B > {budget}; lower kblock or chunk_q"
         gp_bias = None
@@ -1055,19 +1116,28 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
             last_mm1_c[ci] = l1
 
         # 일반 경로: unit마다 query별 최대값(앞 unit이 도는 동안 조각으로) -> D 행렬
+        # check_over(빠른 경로): 같은 방식으로 구한 query별 최대값에서 위쪽 초과 scale x m_q - C'를 내보낸다(exp에는 안 쓴다)
         q_offset = None
-        if general:
+        if qmax:
             nkc = _cdiv(Tk, MOV)
             n_d = 3
-            d_off = nl.ndarray((P, n_d, qb), dtype=nl.bfloat16, buffer=nl.sbuf)
-            neg = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.sbuf)
+            # 할당·초기화 순서는 일반 경로에서 예전과 같다(명령열 동일)
+            if general:
+                d_off = nl.ndarray((P, n_d, qb), dtype=nl.bfloat16, buffer=nl.sbuf)
+                neg = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.sbuf)
             mx = nl.ndarray((P, nkc), dtype=nl.float32, buffer=nl.sbuf)
             mtile = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
             mpad = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.memset(dst=neg, value=-1.0)
+            if general:
+                nisa.memset(dst=neg, value=-1.0)
             nisa.memset(dst=mx, value=0.0)
             nisa.memset(dst=mtile, value=0.0)
-            nisa.memset(dst=d_off, value=0.0)
+            if general:
+                nisa.memset(dst=d_off, value=0.0)
+            else:
+                n_ov = 4
+                ov_sb = nl.ndarray((P, n_ov), dtype=nl.float32, buffer=nl.sbuf)
+                ovctr = [0]
             xctr = [0]
 
             def max_steps(u):
@@ -1084,13 +1154,29 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                             xctr[0] += 1
                             nisa.nc_matmul(dst=xp[0:qr, 0:w], stationary=un.q[0:dh, c0q:c0q + qr],
                                            moving=un.k[0:dh, c * MOV:c * MOV + w], accumulate=False)
-                            if masked and c * MOV + w > m_ts:
+                            if masked and general and c * MOV + w > m_ts:
                                 # 키 마스크: 채운 키의 점수에 (m-1)*BIG(유효 키는 +0)를 rank-1 행렬곱으로 누산해 최대값에서 뺀다
                                 o = (un.tag[0] // m_hs) * m_nq + c * MOV - m_cq0
                                 nisa.nc_matmul(dst=xp[0:qr, 0:w], stationary=mk["ones1"][0:1, 0:qr],
                                                moving=mk["mrowq"][0:1, o:o + w], accumulate=True)
                             nisa.tensor_reduce(dst=mx[0:qr, c:c + 1], op=nl.maximum, data=xp[0:qr, 0:w], axis=1)
                         steps_.append(chunk)
+
+                    def finalize_over(qr=qr, tq=tq, un=un):
+                        # 위쪽 초과 = scale x (query별 최대 점수) - C'. 채운 키(k = 0, 점수 0)도 최대값에 들어간다:
+                        # C' > 0이면 초과의 최댓값은 바뀌지 않는다(그 query의 실제 최대가 0보다 작을 때만 -C'로 보인다).
+                        nisa.tensor_reduce(dst=mtile[0:qr, 0:1], op=nl.maximum, data=mx[0:qr, 0:nkc], axis=1)
+                        k_ = ovctr[0] % n_ov
+                        ovctr[0] += 1
+                        nisa.tensor_scalar(dst=ov_sb[0:qr, k_:k_ + 1], data=mtile[0:qr, 0:1], op0=nl.multiply,
+                                           operand0=float(scale), op1=nl.add, operand1=-float(score_max),
+                                           engine=nisa.engine.vector)
+                        h_, q0_ = un.tag
+                        dma(over.ap(pattern=[[1, qr], [1, 1]], offset=h_ * Tq + q0_ + tq * P), ov_sb[0:qr, k_:k_ + 1])
+
+                    if not general:
+                        steps_.append(finalize_over)
+                        continue
 
                     def finalize(qr=qr, tq=tq, ds=ds):
                         nisa.tensor_reduce(dst=mtile[0:qr, 0:1], op=nl.maximum, data=mx[0:qr, 0:nkc], axis=1)
@@ -1104,8 +1190,9 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                     steps_.append(finalize)
                 return steps_
 
-            q_offset = (neg, lambda u: d_off[0:P, u % n_d, 0:qb])
-            if masked:
+            if general:
+                q_offset = (neg, lambda u: d_off[0:P, u % n_d, 0:qb])
+            if general and masked:
                 # 채운 키는 K가 0이라(계약) 점수가 0이다. 여기에 query별 오프셋 -m_q를 그대로 빼면 실제 최대 점수가
                 # 아주 낮은 query(scale x m_q < -88)에서 exp(-scale x m_q)가 넘쳐 inf x 0 = NaN이 된다(adv100 경우에서
                 # 시뮬레이터 확인). 꼬리 타일은 stationary를 -m(유효 -1, 채운 키 0)으로 바꿔 채운 키는 exp(0) = 1로 둔다.
@@ -1123,7 +1210,7 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
         g_kv = {}
         h0 = head_order[0]
         g_kv[h0] = 0
-        if general:
+        if qmax:
             at(0, lambda: load_kv(h0, 0))
         else:
             # 같은 DMA 큐에서 V(행 256 B로 끊긴다)가 Q 앞에 서면 첫 MM1이 기다린다: Q -> K/V 첫 조각 -> 나머지 순서
@@ -1154,14 +1241,14 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
                     g = max(g, last_mm1_c[ci - n_qc] + 1)
             assert g <= first_c[ci], "Q buffer reuse would overwrite live data"
             g_q[ci] = g
-            if ci == 0 and not general:
+            if ci == 0 and not qmax:
                 c0, c1 = chunks[0][1], chunks[0][2]
                 hooks.setdefault(0, []).insert(0, lambda c0=c0, c1=c1: load_q(0, c0, min(c1, c0 + qb)))
                 if c1 > c0 + qb:
                     at(1, lambda c0=c0, c1=c1: load_q(0, c0 + qb, c1))
             else:
                 at(g, lambda ci=ci: load_q(ci))
-        if general:
+        if qmax:
             for u in range(len(units)):
                 h = units[u].tag[0]
                 hi_ = plan.unit_first[u]
@@ -1232,6 +1319,8 @@ def attention2_fm(q_T, k_T, v, heads, score_max=None, softmax_scale=None, v_layo
             lnc.core_barrier(o_T, (0, 1))
         run_heads(bounds[i], bounds[i + 1])
 
+    if check_over:
+        return o_T, den, over
     if check:
         return o_T, den
     return o_T
