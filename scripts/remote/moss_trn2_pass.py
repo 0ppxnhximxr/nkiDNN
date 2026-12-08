@@ -244,7 +244,7 @@ def cmd_warm_edges(a):
         for seg in ffn_seg:
             kw = r._segment_kw(0, seg, None, None, (0, 0, L, L))
             r._check_segment(key, 0, sched.segments.index(seg), seg, x, kw)
-            from nkidnn.kernels.block_gen import kcall
+            from nkidnn.spec.callcheck import kcall
             kcall(r.block_fn, x, seg.spec, seg.plan, **kw)
         torch.neuron.synchronize()
         res[f"text_ffn_L{L}_s"] = round(time.time() - t0, 1)
@@ -449,7 +449,7 @@ def cmd_neff(a):
     import json as _json
     from pathlib import Path
 
-    from nkidnn.kernels.block_gen import barrier_check
+    from nkidnn.spec.barrier import barrier_check
     out = {}
     for N in a.tokens:
         w = ZeroWiring("cpu", a.constants, key_mask=bool(a.mask_tail))
