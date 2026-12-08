@@ -9,8 +9,9 @@
 - eps는 모두 1e-6, softmax scale은 1/sqrt(128)(커널 기본값이라 None).
 - 잔차 dtype은 "fp32"가 기본이다(판정 2). 정규화 가중치와 변조는 커널 경로를 바꾸지 않으므로 명세에 없다.
 
-키 마스크(`key_mask`)는 텍스트를 버킷 길이로 채울 때만 켠다. 블록 생성기가 아직 키 마스크를 막아 두어서(L 트랙의 리뷰
-수정 전) 지금은 정확한 길이(채움 없음)로 돌고 `key_mask=False`다.
+키 마스크(`key_mask`)는 텍스트를 버킷 길이로 채울 때만 켠다(`text_bucket`, `joint_key_mask_values`). 시퀀스는
+[이미지 H·W | 텍스트 유효 L | 채움]이고 채운 토큰은 시퀀스 끝 꼬리(`mask_tail`)에만 있다. 정확한 길이(채움 없음)면
+`key_mask=False`다.
 
 블록별 셀프 어텐션 상수(`moss_self_constants`): K2-T4가 잰 1024²의 실측 점수 범위(블록: 관측 최대 점수, 최소
 log-sum-exp)에서 "C′ ≥ 관측 최대" 규칙으로 고른다. C′는 16·ln2 간격으로 올린 값이고, log 분모 최소
@@ -118,54 +119,70 @@ def moss_self_constants(table=None, step=STEP, window=WINDOW, floor=LSE_FLOOR, n
     return consts, notes
 
 
+# 상수 하나(주 세션 판정, 2026-12-08, K2-T4 완료 뒤): 블록 40·41을 뺀 결합 40블록을 C′ = 42·ln2(29.11)로 덮고 40·41만
+# 일반 경로. "C′ ≥ 관측 최대" 규칙을 버리고 창을 양쪽으로 쓴다(softmax는 이동에 불변이라 넘침·밑넘침만 없으면 같다).
+# 1024² 실측으로 아래 여유 약 29.5(최소 log 분모 약 −30.5), 위로 관측 최대가 C′를 최대 44.8 넘는다(P ≤ e^44.8, bf16·fp32
+# 범위 안). 1456²·2048²도 같은 값이다(K2-T4). 그러면 블록 커널 종류가 (해상도, 길이)마다 둘(빠른, 일반)이다.
+SHARED_C_PRIME = 42 * LN2
+SHARED_GENERAL = (40, 41)
+
+
+def moss_shared_constants(num_blocks=MOSS_NUM_BLOCKS, c_prime_ln2=42, general=SHARED_GENERAL):
+    """결합 블록별 C(커널에 넘길 값) 목록: general의 블록은 None(일반 경로), 나머지는 C′ = c_prime_ln2·ln2가 되게
+    (c_prime_ln2 − 0.5)·ln2(커널의 ln2 배수 올림이 부동소수점으로 한 칸 더 올라가지 않게)."""
+    c = (c_prime_ln2 - 0.5) * LN2
+    assert math.ceil(c / LN2) == c_prime_ln2
+    return [None if i in general else c for i in range(num_blocks)]
+
+
 def text_self_constants(table=None, step=STEP, window=WINDOW, floor=LSE_FLOOR, num_blocks=MOSS_TEXT_BLOCKS):
     table = SCORE_RANGE_1024 if table is None else table
     return [self_constant(*table[f"t{j}"], step=step, window=window, floor=floor)[0] if f"t{j}" in table else None
             for j in range(num_blocks)]
 
 
-# ---------------------------------------------------------------- 버킷과 키 마스크(켜는 것은 생성기의 마스크가 풀린 뒤)
+# ---------------------------------------------------------------- 버킷과 키 마스크
 
 @dataclasses.dataclass(frozen=True)
 class TextBucket:
-    """텍스트 길이 버킷. valid: 실제 길이 L, length: 버킷 길이(채운 뒤), tail: 마스크가 걸릴 수 있는 꼬리 key 수."""
+    """텍스트 길이 버킷. valid: 실제 길이 L, length: 버킷 길이(채운 뒤), tail: 마스크가 0일 수 있는 꼬리 key 수(계획의
+    정적 값. 버킷마다 하나라 실제 길이가 달라도 커널이 같다). 정확한 길이면 length = valid, tail = 0."""
     valid: int
     length: int
     tail: int
 
+    @property
+    def padded(self):
+        return self.length - self.valid
+
 
 def text_bucket(valid, buckets=None):
-    """실제 텍스트 길이 -> TextBucket. buckets=None이면 정확한 길이(채움 없음, 마스크 없음)."""
+    """실제 텍스트 길이 -> TextBucket.
+
+    buckets: None이면 정확한 길이(채움 없음, 마스크 없음). 정수 g면 g의 배수로 올리고 꼬리는 g(채운 토큰은 g개 미만).
+    길이 목록이면 valid 이상인 가장 작은 값이고 꼬리는 그 값과 바로 아래 값의 차(그 버킷의 valid는 아래 값보다 크다)."""
     valid = int(valid)
     if valid < 1:
         raise ValueError("text length must be >= 1")
     if not buckets:
         return TextBucket(valid=valid, length=valid, tail=0)
-    for b in sorted(buckets):
+    if isinstance(buckets, int):
+        g = int(buckets)
+        if g < 1:
+            raise ValueError("bucket granularity must be >= 1")
+        length = -(-valid // g) * g
+        return TextBucket(valid=valid, length=length, tail=min(g, length))
+    prev = 0
+    for b in sorted({int(b) for b in buckets}):
         if valid <= b:
-            return TextBucket(valid=valid, length=int(b), tail=int(b))
+            return TextBucket(valid=valid, length=b, tail=b - prev)
+        prev = b
     raise ValueError(f"text length {valid} is longer than the largest bucket {max(buckets)}")
 
 
 def joint_key_mask_values(image_tokens, bucket):
-    """결합 블록의 키 마스크 [image_tokens + bucket.length] (0/1 목록)와 mask_tail. 지킬 것(attention2_fm·attn_front_fm
-    계약): 값은 0과 1만, 꼬리 [N − tail, N) 밖은 모두 1, 유효 키 1개 이상, 꼬리는 128타일 이하."""
-    n = image_tokens + bucket.length
-    tail = bucket.tail
-    vals = [1.0] * (image_tokens + bucket.valid) + [0.0] * (bucket.length - bucket.valid)
-    check_key_mask(vals, tail)
-    return vals, tail
-
-
-def check_key_mask(vals, tail):
-    n = len(vals)
-    if any(v not in (0.0, 1.0) for v in vals):
-        raise ValueError("key mask values must be 0 or 1")
-    if not 0 <= tail <= n:
-        raise ValueError("mask_tail out of range")
-    if any(v != 1.0 for v in vals[:n - tail]):
-        raise ValueError("key mask must be 1 outside the tail")
-    if not any(v == 1.0 for v in vals):
-        raise ValueError("key mask needs at least one valid key")
-    if -(-tail // 128) > 128:
-        raise ValueError("mask_tail must cover at most 128 key tiles")
+    """결합 블록의 키 마스크 값 [image_tokens + bucket.length] (1 유효, 0 채움)와 mask_tail(샘플당 꼬리 key 수).
+    계약(값 0/1, 꼬리 밖 모두 1, 유효 키 1개 이상, 꼬리 128타일 이하)은 실행기가 장치로 올리기 전에
+    block_gen.check_key_mask로 확인한다."""
+    vals = [1.0] * (image_tokens + bucket.valid) + [0.0] * bucket.padded
+    return vals, bucket.tail

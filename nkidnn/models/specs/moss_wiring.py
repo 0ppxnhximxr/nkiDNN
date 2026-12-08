@@ -1,14 +1,23 @@
-"""MOSS-Image 모델 배선: 명세 기반 실행기(nkidnn/models/spec_runner.py)가 쓰는 가중치·변조·RoPE 표·텍스트 경로·앞뒤
-단계를 기준 구현(nkidnn/models/moss_image.py)에서 만든다. 모델에 대한 지식은 이 파일과 명세 파일
-(nkidnn/models/specs/moss_image.py)에만 있다. 커널과 실행기는 모델을 모른다.
+"""MOSS-Image 모델 배선: 명세 기반 실행기(nkidnn/models/spec_runner.py의 SpecRunner)가 쓰는 가중치·변조·RoPE 표·
+텍스트 경로·앞뒤 단계를 기준 구현(nkidnn/models/moss_image.py)에서 만든다. 모델에 대한 지식은 이 파일과 명세 파일
+(nkidnn/models/specs/moss_image.py)에만 있다. 커널과 실행기는 모델을 모른다. 실행기는 SpecRunner 그대로다.
 
-통과 하나(배치 1. MOSS는 조건·비조건 통과가 길이도 블록 수도 달라 따로 부른다):
+통과 하나(배치 1. MOSS는 조건·비조건 통과가 길이도 블록 수도 달라 따로 부른다. SpecRunner.forward_cpu):
 
-    잡음 latent [1, 128, H, W] --(CPU: 특징 우선으로 펼치기)--> [128, H·W]
-    --(moss_embed_fm: gemm_fm + bias, fp32 출력)--> 이미지 토큰 [D, H·W] fp32
-    텍스트 토큰 [D, L] fp32(프롬프트당 한 번, prepare_context가 만든다)를 뒤에 잇는다 -> x_T [D, H·W + L]
-    결합 블록 42개(skip_blocks 빼고): block_gen_fm(MOSS 결합 블록 명세, 계획기의 일정)
-    마지막 층: 이미지 토큰만 attn_front_fm(v만, RMSNorm, 특징 우선) -> [256, H·W] bf16 -> 앞 128행 -> [1, 128, H, W]
+    begin_pass: 잡음 latent [1, 128, H, W] --(CPU: 특징 우선으로 펼치기)--> [128, H·W]
+        --(moss_embed_fm: gemm_fm + bias, fp32 출력)--> 이미지 토큰 [D, H·W] fp32
+        텍스트 토큰 [D, Lb] fp32(프롬프트당 한 번, prepare_context가 만든다. Lb는 버킷 길이, 버킷이 없으면 실제 길이 L)를
+        뒤에 잇는다 -> x_T [D, H·W + Lb]. 버킷이면 키 마스크 [1, H·W + Lb](채운 텍스트 토큰만 0)와 꼬리 길이.
+    블록: 결합 블록 42개(skip_blocks 빼고): block_gen_fm(MOSS 결합 블록 명세, 계획기의 일정) - 실행기의 run_blocks
+    end_pass: 마지막 층(이미지 토큰만) attn_front_fm(v만, RMSNorm, 특징 우선) -> [256, H·W] bf16 -> 앞 128행
+        -> [1, 128, H, W]
+
+버킷(buckets): 텍스트를 버킷 길이로 0을 채워(텍스트 인코더 출력에 0행) 같은 버킷의 프롬프트가 같은 커널을 쓰게 한다.
+결합 블록과 텍스트 블록의 셀프 어텐션 명세에 key_mask가 켜진다. 결합 블록은 block_gen_fm의 키 마스크(attn_front_fm이
+채운 토큰의 k·v를 0으로, attention2_fm이 분모에서 뺀다), 텍스트 블록의 어텐션 절반(컴파일러 경로)은 SDPA의 키 마스크다.
+RoPE의 이미지 f 좌표는 실제 길이 L이고 텍스트 토큰 j의 f는 j다(채운 토큰은 L 이상). 채운 토큰(query)의 출력은 버리지만
+값이 유한해야 한다: 키 마스크는 곱으로 0을 만들어서 채운 토큰의 잔차가 inf·NaN이 되면 다음 블록에서 유효 토큰까지
+번진다(그러면 출력 검사 check_finite가 잡는다).
 
 배선이 만드는 것:
 
@@ -17,38 +26,33 @@
 - 공유 변조(스펙 6.2, 호스트): time MLP와 변조 선형층을 CPU에서 FP32로 계산하고(가중치는 BF16 값을 FP32로),
   정규화 가중치를 접는다: 절반 a의 scale1p = norm1_w · (1 + scale_a), 절반 f는 norm2_w · (1 + scale_f), 마지막 층은
   final_norm_w · (1 + head_scale). 42블록의 shift, gate는 같은 벡터다. 타임스텝 값으로 기억한다.
-- RoPE 표: moss_image.rope_table(H, W, L)(CPU fp32: 4축 (r, f, h, w) × 16밴드, 이미지 f = 실제 텍스트 길이 L,
-  r축 16쌍은 cos 1·sin 0)을 커널 배치 [2, 64, H·W + L]로. (H, W, L)마다 기억한다.
+- RoPE 표: moss_image의 좌표(4축 (r, f, h, w) × 16밴드, 이미지 f = 실제 텍스트 길이 L, r축 16쌍은 cos 1·sin 0)로
+  만든 CPU fp32 표를 커널 배치 [2, 64, H·W + Lb]로. 격자 (H, W, L, Lb)마다 기억한다.
   기준 구현은 표를 활성값 dtype(BF16)으로 바꿔 BF16 원소 연산으로 회전한다. 커널은 fp32 표로 fp32에서 회전하고 bf16으로
   한 번 반올림한다(FP32 기준에 더 가깝다. 차이는 scripts/remote/moss_trn2_host.py rope가 잰다).
 - 텍스트 경로(프롬프트당 한 번, 타임스텝 무관): moss_embed_fm(4096 -> 3072, bias)과 텍스트 블록 2개. 텍스트 블록은
-  계획기로 돈다: 어텐션 절반은 q·k·v와 출력 projection에 bias가 있는데 attn_front_fm/attn_back_fm에 bias 입력이 없어서
-  계획기가 컴파일러 경로로 보낸다(compiler_half: 장치에서 torch.compile). gate형 FFN 절반은 ffn_glu_fm(bias 있음,
-  변조·gate 없음)이다.
-- 블록별 셀프 어텐션 상수: specs/moss_image.moss_self_constants(1024² 실측 점수 범위 규칙).
-
-실행기의 면과 다른 곳(L 트랙에 요청함, 2026-12-08): SpecRunner.forward_cpu는 embed·rope·final에 context를 넘기지 않아
-[이미지 | 텍스트] 시퀀스를 만들 수 없다. 그래서 MossRunner가 forward_cpu만 덮어쓴다. 블록은 부모의 schedules와 _block을
-그대로 쓴다(계획 사다리, 장벽 검사, 폴백 기록이 같다).
+  실행기의 run_blocks로 돈다(계획 사다리, 장벽 검사, 폴백 기록이 결합 블록과 같다): 어텐션 절반은 q·k·v와 출력
+  projection에 bias가 있는데 attn_front_fm/attn_back_fm에 bias 입력이 없어서 계획기가 컴파일러 경로로 보낸다
+  (half_function: 실행기가 장치에서 torch.compile). gate형 FFN 절반은 ffn_glu_fm(bias 있음, 변조·gate 없음)이다.
+- 결합 블록의 셀프 어텐션 상수: specs/moss_image.moss_shared_constants(기본) 또는 moss_self_constants.
 
 호스트 기준 수식(contract_*): 배선이 만든 커널 입력(타일 배치 가중치, 접은 변조, 커널 배치 RoPE 표)을 커널 계약대로
 FP32로 계산한다. moss_image.py와 대조하면 배선(가중치 대응, 변조, RoPE 표, 텍스트 경로)을 칩 없이 검증할 수 있다.
 """
 
 import os
-import threading
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from nkidnn.models import moss_image as mi
-from nkidnn.models.spec_runner import SpecRunner
-from nkidnn.models.specs.moss_image import (MOSS_UNCOND_SKIP, block_spec_from_config, moss_self_constants,
-                                            text_bucket, text_self_constants)
+from nkidnn.models.spec_runner import Pass, SpecRunner
+from nkidnn.models.specs.moss_image import (MOSS_UNCOND_SKIP, block_spec_from_config, joint_key_mask_values,
+                                            moss_self_constants, moss_shared_constants, text_bucket,
+                                            text_self_constants)
 
 P = 128
-_COMPILE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------- 가중치 배치(torch, CPU)
@@ -107,10 +111,28 @@ def untile_glu(w_t):
     return untile(w_t[1::2]), untile(w_t[0::2])
 
 
-def rope_kernel_table(height, width, text_length, head_dim, base):
-    """커널 배치 RoPE 표 [2, head_dim/2, H·W + L] fp32(CPU). 0행 cos, 1행 sin."""
-    cos, sin = mi.rope_table(height, width, text_length, head_dim, base)
+def rope_kernel_table(height, width, text_length, head_dim, base, length=None):
+    """커널 배치 RoPE 표 [2, head_dim/2, H·W + length] fp32(CPU). 0행 cos, 1행 sin.
+
+    text_length: 실제 텍스트 길이 L(이미지 토큰의 f 좌표). length: 텍스트 토큰 수(버킷 길이, None이면 L). 텍스트 토큰 j의
+    f는 j다(채운 토큰 j >= L의 각도는 마스크로 버려지는 값이다). length = L이면 moss_image.rope_table과 같은 값이다."""
+    if length is None or int(length) == int(text_length):
+        cos, sin = mi.rope_table(height, width, text_length, head_dim, base)
+    else:
+        if int(length) < int(text_length):
+            raise ValueError("bucket length is shorter than the text")
+        coords = mi.rope_coordinates(height, width, int(length))
+        coords[: height * width, 1] = float(text_length)
+        angles = (coords[:, :, None] * mi.rope_bands(head_dim, base)).flatten(1)
+        cos, sin = angles.cos(), angles.sin()
     return torch.stack((cos, sin)).transpose(1, 2).contiguous()
+
+
+def key_valid(n_tokens, n_valid_tail_start, device):
+    """[n_tokens] bool: 앞 n_valid_tail_start개만 True(채운 텍스트 토큰은 시퀀스 끝). SDPA attn_mask용."""
+    m = torch.zeros(n_tokens, dtype=torch.bool)
+    m[:n_valid_tail_start] = True
+    return m.to(device)
 
 
 # ---------------------------------------------------------------- 커널 호출(인자 이름을 서명과 대조)
@@ -175,12 +197,13 @@ def _rope_fm(t, rope_T):
 
 
 def attn_half_math(x_T, s1p, shift, gate, wq, wk, wv, qn, kn, wo, rope_T, heads, eps, qk_eps,
-                   bq=None, bk=None, bv=None, bo=None, cdt=torch.float32):
+                   bq=None, bk=None, bv=None, bo=None, cdt=torch.float32, key_valid=None):
     """어텐션 절반 하나(커널 계약 그대로): x [D, T](샘플 하나) -> x + gate·(W_o SDPA(...) + b_o).
 
     h = RMSNorm(x)·s1p + shift, q = RoPE(RMSNorm_q(W_q h + b_q)), k = 같은 식, v = W_v h + b_v. 가중치는 원래 행 순서의
     [d_out, d_in]. cdt: 행렬곱·SDPA 입력 dtype(호스트 대조 fp32, 컴파일러 경로 bf16. 행렬곱 결과는 fp32로 받아
-    bias·정규화·RoPE를 fp32에서 하고 cdt로 한 번 반올림한다: 커널과 같은 자리).
+    bias·정규화·RoPE를 fp32에서 하고 cdt로 한 번 반올림한다: 커널과 같은 자리). key_valid: [T] bool(False인 key는
+    softmax에서 뺀다. 채운 텍스트 토큰) 또는 None.
     """
     D, T = x_T.shape
     x32 = x_T.float()
@@ -197,7 +220,9 @@ def attn_half_math(x_T, s1p, shift, gate, wq, wk, wv, qn, kn, wo, rope_T, heads,
     q = _rope_fm(_head_rms(proj(wq, bq).reshape(heads, dh, T), qn.float(), qk_eps), rope_T.float()).to(cdt)
     k = _rope_fm(_head_rms(proj(wk, bk).reshape(heads, dh, T), kn.float(), qk_eps), rope_T.float()).to(cdt)
     v = proj(wv, bv).to(cdt).reshape(heads, dh, T)
-    o = F.scaled_dot_product_attention(q.transpose(1, 2)[None], k.transpose(1, 2)[None], v.transpose(1, 2)[None])
+    am = None if key_valid is None else key_valid.reshape(1, 1, 1, T)
+    o = F.scaled_dot_product_attention(q.transpose(1, 2)[None], k.transpose(1, 2)[None], v.transpose(1, 2)[None],
+                                       attn_mask=am)
     o = o[0].transpose(1, 2).reshape(Fq, T)                                         # [F, T]
     y = (wo.to(cdt) @ o.to(cdt)).float()
     if bo is not None:
@@ -234,7 +259,7 @@ def glu_half_math(x_T, s1p, shift, gate, w_up, w_gate, w_down, b_up=None, b_gate
 # ---------------------------------------------------------------- 텍스트 블록 배선(계획기가 도는 블록 둘)
 
 class TextContext:
-    """프롬프트 하나의 텍스트 토큰(장치, [D, 버킷 길이] fp32)과 길이."""
+    """프롬프트 하나의 텍스트 토큰(장치, [D, 버킷 길이] 잔차 dtype)과 버킷(실제 길이, 버킷 길이, 꼬리)."""
 
     def __init__(self, text_T, bucket):
         self.text_T = text_T
@@ -246,7 +271,7 @@ class TextContext:
 
 
 class _TextWiring:
-    """텍스트 블록 2개용 배선 면(SpecRunner가 부른다). 텐서는 MossWiring의 버퍼를 같이 쓴다."""
+    """텍스트 블록 2개용 배선 면(SpecRunner가 부른다). 텐서는 MossWiring의 버퍼를 같이 쓴다. 격자는 (0, 0, L, Lb)."""
 
     def __init__(self, parent):
         self.p = parent
@@ -262,6 +287,9 @@ class _TextWiring:
     @property
     def device(self):
         return self.p.device
+
+    def residual_dtype(self):
+        return self.p.residual_dtype()
 
     def block_spec(self, j):
         return self.p.text_spec
@@ -284,10 +312,22 @@ class _TextWiring:
         if h == 1:
             return {"s1p": g(f"t{j}_n2s1p"), "w1": g(f"t{j}_w1"), "w2": g(f"t{j}_w2"), "bu": g(f"t{j}_bu"),
                     "bg": g(f"t{j}_bg"), "bd": g(f"t{j}_bd")}
-        raise NotImplementedError("text attention half has projection bias; the planner sends it to compiler_half")
+        raise NotImplementedError("text attention half has projection bias; the planner sends it to the compiler path")
 
-    def compiler_half(self, j, h, x_T, mods, context_kv, grid):
-        return self.p.text_compiler_half(j, h, x_T, grid)
+    def half_function(self, j, h, half_spec, mods, context_kv, grid):
+        """컴파일러 경로(실행기가 torch.compile): 어텐션 절반(bias 때문에 늘 여기), FFN 절반(계획기가 커널로 못 보낼 때)."""
+        p = self.p
+
+        def g(name):
+            return getattr(p, f"t{j}_{name}")
+        if h == 0:
+            kv = p.key_valid(grid) if half_spec.key_mask else None
+            return attn_half_math, (g("n1"), None, None, g("wq"), g("wk"), g("wv"), g("qn"), g("kn"), g("wo"),
+                                    p.rope(grid), p.heads, float(half_spec.norm_eps), float(half_spec.qk_norm_eps)), \
+                dict(bq=g("bq"), bk=g("bk"), bv=g("bv"), bo=g("bo"), cdt=torch.bfloat16, key_valid=kv)
+        wu, wg = untile_glu(g("w1"))
+        return glu_half_math, (g("n2s1p"), None, None, wu, wg, untile(g("w2")), g("bu"), g("bg"), g("bd"), p.betas,
+                               float(half_spec.norm_eps)), dict(cdt=torch.bfloat16)
 
 
 # ---------------------------------------------------------------- 배선
@@ -295,20 +335,20 @@ class _TextWiring:
 class MossWiring(nn.Module):
     """ref(CPU의 기준 모델 MossImageDiT, BF16 가중치)에서 커널 입력을 만든다. 만든 뒤 .to("neuron")으로 옮긴다.
 
-    residual: 잔차 스트림 dtype("fp32" 기본). constants: 결합 블록별 셀프 어텐션 상수 목록(None이면
-    moss_self_constants의 1024² 실측 규칙). buckets: 텍스트 버킷 길이들(None이면 정확한 길이. 키 마스크가 필요해
-    지금은 None만 받는다).
+    residual: 잔차 스트림 dtype("fp32" 기본). constants: 결합 블록별 셀프 어텐션 상수. "shared"(기본: 블록 40·41만 일반
+    경로, 나머지는 C′ = 42·ln2 하나. moss_shared_constants), "per_block"(1024² 실측에서 C′ ≥ 관측 최대를 16·ln2 간격으로,
+    moss_self_constants. M-T1의 구성), 또는 블록마다 C(None은 일반 경로)의 목록. buckets: 텍스트 버킷(specs.text_bucket:
+    None이면 정확한 길이, 정수 g면 g의 배수, 목록이면 그 길이들). 버킷이면 셀프 어텐션 명세에 key_mask가 켜진다.
     ref의 블록 가중치는 커널 배치 버퍼로 옮겨지고 ref.blocks와 ref.text는 비워진다(장치 메모리를 두 번 쓰지 않게).
     """
 
-    def __init__(self, ref, residual="fp32", constants=None, buckets=None, lnc=None):
+    def __init__(self, ref, residual="fp32", constants="shared", buckets=None, lnc=None):
         super().__init__()
         cfg = ref.cfg
         if residual not in ("bf16", "fp32"):
             raise ValueError("residual must be 'bf16' or 'fp32'")
-        if buckets:
-            raise NotImplementedError("text buckets need the key mask in block_gen_fm (blocked until the L fix); "
-                                      "use exact-length passes (buckets=None)")
+        if buckets is not None and not isinstance(buckets, int):
+            buckets = tuple(sorted({int(b) for b in buckets})) or None
         self.cfg = cfg
         self.residual = residual
         self.buckets = buckets
@@ -318,9 +358,14 @@ class MossWiring(nn.Module):
         self.eps = float(cfg.norm_eps)
         self.betas = (float(cfg.situ_gate_beta), float(cfg.situ_hidden_beta))
         self.lnc = int(lnc or os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
-        self.joint_spec, self.text_spec = block_spec_from_config(cfg, residual=residual)
-        if constants is None:
+        self.joint_spec, self.text_spec = block_spec_from_config(cfg, residual=residual, key_mask=bool(buckets))
+        self.constant_rule = constants if isinstance(constants, str) else "list"
+        if constants == "per_block":
             constants, self.constant_notes = moss_self_constants(num_blocks=self.num_blocks)
+        elif constants == "shared":
+            constants, self.constant_notes = moss_shared_constants(num_blocks=self.num_blocks), {}
+        elif isinstance(constants, str):
+            raise ValueError("constants must be 'shared', 'per_block' or a list")
         else:
             self.constant_notes = {}
         if len(constants) != self.num_blocks:
@@ -390,9 +435,10 @@ class MossWiring(nn.Module):
                       "n2": torch.stack([getattr(self, f"b{i}_n2") for i in range(self.num_blocks)]).clone(),
                       "fn": self.f_n.clone()}
         self._order = order
+        self._inv_order = torch.argsort(order)
         self._tmod_cache = {}
         self._rope_cache = {}
-        self._compiled = {}
+        self._mask_cache = {}
         self.tmod_misses = 0
         self.text_runner = SpecRunner(_TextWiring(self))      # 텍스트 블록 2개(계획기, 장벽 검사, 폴백 기록이 같다)
         ref.blocks = nn.ModuleList()
@@ -450,7 +496,11 @@ class MossWiring(nn.Module):
         self.tmod_misses += 1
         m = self.fold_modulation(*self.host_modulation(timesteps))
         dev = self.device
-        out = {k: v.to(dev, torch.float32).contiguous() for k, v in m.items()}
+        # 블록별 scale1p는 블록마다 따로 올린 텐서의 목록으로 둔다. 한 텐서를 블록 번호로 자르면 뷰가 생기는데, MultiCoreDiT가
+        # inference_mode 안에서 만든 텐서의 뷰를 그 밖에서 만들면 RuntimeError(Inference tensors do not track version
+        # counter)다(칩에서 겪었다).
+        out = {k: ([v[i].to(dev, torch.float32).contiguous() for i in range(v.shape[0])] if k in ("s1p_a", "s1p_f")
+                   else v.to(dev, torch.float32).contiguous()) for k, v in m.items()}
         self._tmod_cache[key] = out
         return out
 
@@ -459,12 +509,30 @@ class MossWiring(nn.Module):
             self.timestep_modulation(torch.tensor([float(t)]))
 
     def rope(self, grid):
-        """grid = (H, W, L) -> 커널 배치 RoPE 표 [2, 64, H·W + L] fp32(장치). L은 실제 텍스트 길이."""
+        """grid = (H, W, L, Lb) -> 커널 배치 RoPE 표 [2, 64, H·W + Lb] fp32(장치). L은 실제 텍스트 길이(이미지 f 좌표),
+        Lb는 텍스트 토큰 수(버킷 길이)."""
         key = (tuple(int(g) for g in grid), str(self.device))
         if key not in self._rope_cache:
-            H, W, L = key[0]
-            self._rope_cache[key] = rope_kernel_table(H, W, L, self.head_dim, self.rope_base).to(self.device)
+            H, W, L, Lb = key[0]
+            self._rope_cache[key] = rope_kernel_table(H, W, L, self.head_dim, self.rope_base,
+                                                      length=Lb).to(self.device)
         return self._rope_cache[key]
+
+    def key_valid(self, grid):
+        """grid = (H, W, L, Lb) -> 장치 [H·W + Lb] bool(채운 텍스트 토큰만 False). 컴파일러 경로 SDPA의 키 마스크."""
+        key = ("valid", tuple(int(g) for g in grid), str(self.device))
+        if key not in self._mask_cache:
+            H, W, L, Lb = key[1]
+            self._mask_cache[key] = key_valid(H * W + Lb, H * W + L, self.device)
+        return self._mask_cache[key]
+
+    def key_mask_cpu(self, image_tokens, bucket):
+        """결합 블록의 키 마스크 CPU [1, H·W + Lb] fp32(1 유효, 0 채움). 실행기가 계약을 확인하고 올린다(device_mask)."""
+        key = ("mask", int(image_tokens), bucket)
+        if key not in self._mask_cache:
+            vals, _ = joint_key_mask_values(int(image_tokens), bucket)
+            self._mask_cache[key] = torch.tensor(vals, dtype=torch.float32).reshape(1, -1)
+        return self._mask_cache[key]
 
     def half_tensors(self, i, h, half_spec, mods, context_kv):
         def g(name):
@@ -477,8 +545,14 @@ class MossWiring(nn.Module):
 
     # ---------------------------------------------------------------- 텍스트 경로(프롬프트당 한 번)
 
+    def text_bucket(self, valid):
+        return text_bucket(valid, self.buckets)
+
     def prepare_context(self, context, mask=None):
-        """텍스트 인코더 출력 context [1, S, 4096](mask [1, S]가 있으면 유효 토큰만) -> TextContext(장치)."""
+        """텍스트 인코더 출력 context [1, S, 4096](mask [1, S]가 있으면 유효 토큰만) -> TextContext(장치).
+
+        버킷이면 유효 토큰 뒤에 0행을 채워 버킷 길이로 만든 뒤 텍스트 임베딩과 텍스트 블록 2개(실행기의 run_blocks,
+        격자 (0, 0, L, Lb), 어텐션은 채운 key를 뺀다)를 돈다."""
         if isinstance(context, (tuple, list)):
             context, mask = context
         if context.shape[0] != 1:
@@ -487,56 +561,57 @@ class MossWiring(nn.Module):
         if mask is not None:
             ctx = ctx[mask[0].to(device=ctx.device, dtype=torch.bool)]
         L = int(ctx.shape[0])
-        bucket = text_bucket(L, self.buckets)
+        bucket = self.text_bucket(L)
         dev = self.device
-        ctx_T = ctx.to(dev, torch.bfloat16).t().contiguous()                     # [4096, L]
-        text_T = checked(_embed_kernel(), ctx_T, self.t_proj_w, self.t_proj_b)   # [D, L] fp32
+        ctx_T = ctx.to(dev, torch.bfloat16).t()                                     # [4096, L]
+        if bucket.padded:
+            ctx_T = torch.cat((ctx_T, torch.zeros(ctx_T.shape[0], bucket.padded, dtype=ctx_T.dtype, device=dev)), 1)
+        text_T = checked(_embed_kernel(), ctx_T.contiguous(), self.t_proj_w, self.t_proj_b)   # [D, Lb] fp32
         if self.residual == "bf16":
             text_T = text_T.to(torch.bfloat16)
-        tr = self.text_runner
-        key = (L, 1, 0)
-        scheds = tr.schedules(*key)
-        tr.last_schedule_key = key
-        for j in range(self.num_text_blocks):
-            text_T = tr._block(j, text_T, scheds[j], None, None, (0, 0, L), key)
+        tctx = TextContext(None, bucket)
+        text_T = self.text_runner.run_blocks(text_T, 1, None, tctx, (0, 0, bucket.valid, bucket.length), n_ctx=0)
         return TextContext(text_T, bucket)
 
-    def _compile(self, name, fn):
-        with _COMPILE_LOCK:
-            if name not in self._compiled:
-                self._compiled[name] = torch.compile(fn, backend="neuron", fullgraph=True, dynamic=False)
-        return self._compiled[name]
-
-    def text_compiler_half(self, j, h, x_T, grid):
-        """텍스트 블록 j의 절반 h를 컴파일러 경로(장치, torch.compile)로. 어텐션 절반은 bias 때문에 늘 여기다."""
-        def g(name):
-            return getattr(self, f"t{j}_{name}")
-        rope_T = self.rope(grid)
-        if h == 0:
-            fn = self._compile("text_attn", attn_half_math)
-            return fn(x_T, g("n1"), None, None, g("wq"), g("wk"), g("wv"), g("qn"), g("kn"), g("wo"), rope_T,
-                      self.heads, self.eps, self.eps, bq=g("bq"), bk=g("bk"), bv=g("bv"), bo=g("bo"),
-                      cdt=torch.bfloat16)
-        fn = self._compile("text_glu", glu_half_math)
-        wu, wg = untile_glu(g("w1"))
-        return fn(x_T, g("n2s1p"), None, None, wu, wg, untile(g("w2")), g("bu"), g("bg"), g("bd"), self.betas,
-                  self.eps, cdt=torch.bfloat16)
-
-    def compiler_half(self, i, h, x_T, mods, context_kv, grid):
-        """결합 블록의 절반을 컴파일러 경로로(폴백. 1024²에서 쓰이면 실패다). 타일 배치 가중치를 그래프 안에서 되돌린다."""
+    def half_function(self, i, h, half_spec, mods, context_kv, grid):
+        """결합 블록 절반의 컴파일러 경로(폴백: 계획기가 커널로 못 보낸 절반. 1024²에서 쓰이면 실패다). 타일 배치
+        가중치를 원래 배치로 되돌려 넘긴다(되돌리기는 장치 eager 연산이다)."""
         def g(name):
             return getattr(self, f"b{i}_{name}")
-        rope_T = self.rope(grid)
         if h == 0:
-            inv = torch.argsort(self._order)
-            fn = self._compile("joint_attn", attn_half_math)
-            return fn(x_T, mods["s1p_a"][i], mods["shift_a"], mods["gate_a"], untile(g("wq"))[inv],
-                      untile(g("wk"))[inv], untile(g("wv")), g("qn"), g("kn"), untile(g("wo")), rope_T, self.heads,
-                      self.eps, self.eps, cdt=torch.bfloat16)
+            inv = self._inv_order
+            kv = self.key_valid(grid) if half_spec.key_mask else None
+            return attn_half_math, (mods["s1p_a"][i], mods["shift_a"], mods["gate_a"], untile(g("wq"))[inv],
+                                    untile(g("wk"))[inv], untile(g("wv")), g("qn"), g("kn"), untile(g("wo")),
+                                    self.rope(grid), self.heads, float(half_spec.norm_eps),
+                                    float(half_spec.qk_norm_eps)), dict(cdt=torch.bfloat16, key_valid=kv)
         wu, wg = untile_glu(g("w1"))
-        fn = self._compile("joint_glu", glu_half_math)
-        return fn(x_T, mods["s1p_f"][i], mods["shift_f"], mods["gate_f"], wu, wg, untile(g("w2")), betas=self.betas,
-                  eps=self.eps, cdt=torch.bfloat16)
+        return glu_half_math, (mods["s1p_f"][i], mods["shift_f"], mods["gate_f"], wu, wg, untile(g("w2"))), \
+            dict(betas=self.betas, eps=float(half_spec.norm_eps), cdt=torch.bfloat16)
+
+    # ---------------------------------------------------------------- 통과의 시작과 끝(실행기의 forward_cpu가 부른다)
+
+    def begin_pass(self, x, timesteps, context_kv):
+        """x [1, 128, H, W], timesteps [1] (CPU), context_kv = prepare_context(...) -> Pass.
+
+        잔차 [D, H·W + Lb] = [이미지 토큰 | 텍스트 토큰(채움 포함)], 격자 (H, W, L, Lb), 버킷이면 키 마스크 CPU
+        [1, H·W + Lb]와 꼬리 길이(버킷의 정적 값)."""
+        patches_T, (H, W) = self.patchify_cpu(x)
+        b = context_kv.bucket
+        if int(context_kv.text_T.shape[1]) != b.length:
+            raise ValueError("text tokens do not match the bucket")
+        mods = self.timestep_modulation(timesteps)
+        x_T = torch.cat((self.embed(patches_T), context_kv.text_T), dim=1).contiguous()
+        km, tail = None, 0
+        if self.joint_spec.halves[0].key_mask:
+            km, tail = self.key_mask_cpu(H * W, b), b.tail
+        return Pass(x_T=x_T, batch=1, mods=mods, grid=(H, W, b.valid, b.length), n_ctx=0, key_mask=km,
+                    mask_tail=tail, state=(H, W))
+
+    def end_pass(self, x_T, p):
+        """마지막 층(이미지 토큰만) -> [1, 128, H, W] (CPU float32)."""
+        H, W = p.state
+        return self.unpatchify_cpu(self.final(x_T[:, : H * W], p.mods), (H, W))
 
     # ---------------------------------------------------------------- 앞뒤 단계
 
@@ -564,61 +639,28 @@ class MossWiring(nn.Module):
         return y.reshape(1, self.latent_channels, H, W)
 
     def summary(self):
-        return {"residual": self.residual, "self_constants": [None if c is None else round(c, 4) for c in self.c_self],
+        tr = self.text_runner
+        text = {"fallbacks": [list(map(str, f)) for f in tr.fallbacks()], "rungs": [], "schedule_key": None}
+        if tr.last_schedule_key is not None:
+            text["rungs"] = sorted({x.rung for x in tr._schedules[tr.last_schedule_key]})
+            text["schedule_key"] = list(tr.last_schedule_key)
+        return {"residual": self.residual, "constant_rule": self.constant_rule,
+                "self_constants": [None if c is None else round(c, 4) for c in self.c_self],
                 "general_path_blocks": [i for i, c in enumerate(self.c_self) if c is None],
                 "distinct_constants": sorted({round(c, 4) for c in self.c_self if c is not None}),
-                "text_runner": {"fallbacks": [list(map(str, f)) for f in self.text_runner.fallbacks()]},
-                "tmod_misses": self.tmod_misses}
+                "buckets": self.buckets, "key_mask": bool(self.joint_spec.halves[0].key_mask),
+                "text": text, "tmod_misses": self.tmod_misses}
 
 
-class MossRunner(SpecRunner):
-    """MOSS 통과. SpecRunner와 같고 forward_cpu만 [이미지 | 텍스트] 시퀀스를 다룬다(모듈 설명 참고)."""
-
-    def forward_cpu(self, x, timesteps, context_kv, skip_blocks=()):
-        """x [1, 128, H, W], timesteps [1] (CPU), context_kv = prepare_context(...) -> [1, 128, H, W] (CPU float32).
-
-        skip_blocks: 부르지 않을 블록(비조건 통과는 MOSS_UNCOND_SKIP = (22,))."""
-        w = self.wiring
-        dev = w.device
-        neuron = getattr(torch, "neuron", None)
-        if neuron is None or dev.type != "neuron":
-            raise RuntimeError("forward_cpu needs the wiring on a neuron device")
-        skip = set(int(i) for i in skip_blocks)
-        patches_T, (H, W) = w.patchify_cpu(x)
-        L = context_kv.L
-        grid = (H, W, context_kv.bucket.valid)        # RoPE의 이미지 f 좌표는 실제 텍스트 길이다
-        with neuron.device(dev.index or 0):
-            mods = w.timestep_modulation(timesteps)
-            x_T = torch.cat((w.embed(patches_T), context_kv.text_T), dim=1).contiguous()
-            key = (H * W + L, 1, 0)
-            self.schedules(*key)
-            self.last_schedule_key = key
-            for i in range(w.num_blocks):
-                if i in skip:
-                    continue
-                x_T = self._block(i, x_T, self._schedules[key][i], mods, context_kv, grid, key)
-            want = w.residual_dtype()
-            if x_T.dtype != want:
-                raise RuntimeError(f"residual stream is {x_T.dtype}, expected {want}")
-            self.last_residual_dtype = x_T.dtype
-            y = w.final(x_T[:, : H * W], mods)
-        out = w.unpatchify_cpu(y, (H, W))
-        if self.check_finite and not bool(torch.isfinite(out).all()):
-            raise RuntimeError(f"non-finite DiT output (timesteps {timesteps.tolist()})")
-        return out
-
-    def summary(self):
-        s = super().summary()
-        s["text"] = {"rungs": sorted({x.rung for x in self.wiring.text_runner._schedules.get(
-            self.wiring.text_runner.last_schedule_key, [])}) if self.wiring.text_runner.last_schedule_key else [],
-            "fallbacks": [list(map(str, f)) for f in self.wiring.text_runner.fallbacks()]}
-        return s
+def moss_runner(wiring, **kw):
+    """MOSS 통과의 실행기(SpecRunner 그대로. 배선의 begin_pass/end_pass/half_function을 쓴다)."""
+    return SpecRunner(wiring, **kw)
 
 
 def cfg_velocity(multi, x, timesteps, kv_cond, kv_uncond, guidance=3.0, uncond_skip=MOSS_UNCOND_SKIP):
     """CFG 한 스텝의 속도: 조건(42블록)과 비조건(블록 22 건너뜀)을 MultiCoreDiT.run_each로 서로 다른 장치에서 동시에
     부르고 FP32로 u + g·(c − u)(공식 파이프라인과 같은 순서). kv_cond, kv_uncond는 prepare_context_each로 그 장치에 준비한
-    것(조건이 첫 장치). 아직 칩에서 두 코어로 돌려 보지 않았다(M-T1은 코어 하나로 통과를 따로 대조했다)."""
+    것(조건이 첫 장치). M-T2a에서 die가 다른 두 코어로 돌려 한 코어에서 차례로 낸 것과 바이트 단위로 같았다."""
     c, u = multi.run_each([(x, timesteps, kv_cond, {}), (x, timesteps, kv_uncond, {"skip_blocks": tuple(uncond_skip)})])
     c, u = c.float(), u.float()
     return u + guidance * (c - u)
@@ -626,35 +668,45 @@ def cfg_velocity(multi, x, timesteps, kv_cond, kv_uncond, guidance=3.0, uncond_s
 
 # ---------------------------------------------------------------- 호스트 기준 수식(배선 검증, CPU FP32)
 
-def contract_text_fp32(wiring, context):
-    """텍스트 경로를 배선의 텐서로 커널 계약대로 FP32 계산(CPU). context [L, 4096] -> [D, L]."""
+def contract_text_fp32(wiring, context, length=None):
+    """텍스트 경로를 배선의 텐서로 커널 계약대로 FP32 계산(CPU). context [L, 4096](유효 토큰만) -> [D, Lb].
+
+    length: 버킷 길이 Lb(None이면 L). Lb > L이면 0행을 채우고 어텐션에서 채운 key를 뺀다(배선의 버킷 경로와 같은 식)."""
     L = int(context.shape[0])
-    rope_T = rope_kernel_table(0, 0, L, wiring.head_dim, wiring.rope_base)
+    Lb = L if length is None else int(length)
+    if Lb > L:
+        context = torch.cat((context.float(), torch.zeros(Lb - L, context.shape[1])), 0)
+    kv = key_valid(Lb, L, "cpu") if Lb > L else None
+    rope_T = rope_kernel_table(0, 0, L, wiring.head_dim, wiring.rope_base, length=Lb)
     x = wiring.t_proj_w.float().t() @ context.float().t() + wiring.t_proj_b.float().reshape(-1, 1)
     for j in range(wiring.num_text_blocks):
         def g(name):
             return getattr(wiring, f"t{j}_{name}")
         x = attn_half_math(x, g("n1"), None, None, g("wq"), g("wk"), g("wv"), g("qn"), g("kn"), g("wo"), rope_T,
-                           wiring.heads, wiring.eps, wiring.eps, bq=g("bq"), bk=g("bk"), bv=g("bv"), bo=g("bo"))
+                           wiring.heads, wiring.eps, wiring.eps, bq=g("bq"), bk=g("bk"), bv=g("bv"), bo=g("bo"),
+                           key_valid=kv)
         wu, wg = untile_glu(g("w1"))
         x = glu_half_math(x, g("n2s1p"), None, None, wu, wg, untile(g("w2")), g("bu"), g("bg"), g("bd"),
                           wiring.betas, wiring.eps)
     return x
 
 
-def contract_forward_fp32(wiring, latents, timestep, context, skip_blocks=(), blocks_out=None):
+def contract_forward_fp32(wiring, latents, timestep, context, skip_blocks=(), blocks_out=None, length=None):
     """통과 하나를 배선의 텐서(타일 배치 가중치, 접은 변조, 커널 배치 RoPE 표)로 커널 계약대로 FP32 계산(CPU).
 
     latents [1, 128, H, W], context [L, 4096](유효 토큰만). blocks_out: dict를 주면 블록 i의 출력 x_T를 담는다.
+    length: 텍스트 버킷 길이(None이면 정확한 길이). 버킷이면 채운 텍스트 key를 모든 셀프 어텐션에서 뺀다.
     """
     _, C, H, W = latents.shape
     HW = H * W
-    text = contract_text_fp32(wiring, context)
-    L = text.shape[1]
+    L = int(context.shape[0])
+    text = contract_text_fp32(wiring, context, length)
+    Lb = text.shape[1]
+    kv = key_valid(HW + Lb, HW + L, "cpu") if Lb > L else None
     img = wiring.e_w.float().t() @ latents[0].reshape(C, HW).float() + wiring.e_b.float().reshape(-1, 1)
     x = torch.cat((img, text), 1)
     m = wiring.fold_modulation(*wiring.host_modulation(torch.tensor([float(timestep)])))
-    rope_T = rope_kernel_table(H, W, L, wiring.head_dim, wiring.rope_base)
+    rope_T = rope_kernel_table(H, W, L, wiring.head_dim, wiring.rope_base, length=Lb)
     inv = torch.argsort(wiring._order)
     skip = set(skip_blocks)
     for i in range(wiring.num_blocks):
@@ -665,7 +717,7 @@ def contract_forward_fp32(wiring, latents, timestep, context, skip_blocks=(), bl
             return getattr(wiring, f"b{i}_{name}")
         x = attn_half_math(x, m["s1p_a"][i, 0], m["shift_a"][0], m["gate_a"][0], untile(g("wq").float())[inv],
                            untile(g("wk").float())[inv], untile(g("wv").float()), g("qn"), g("kn"),
-                           untile(g("wo").float()), rope_T, wiring.heads, wiring.eps, wiring.eps)
+                           untile(g("wo").float()), rope_T, wiring.heads, wiring.eps, wiring.eps, key_valid=kv)
         wu, wg = untile_glu(g("w1").float())
         x = glu_half_math(x, m["s1p_f"][i, 0], m["shift_f"][0], m["gate_f"][0], wu, wg, untile(g("w2").float()),
                           betas=wiring.betas, eps=wiring.eps)

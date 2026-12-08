@@ -172,6 +172,59 @@ def cmd_equiv(a):
 
 
 @torch.no_grad()
+def cmd_bucket(a):
+    """버킷 경로의 식(0행 채움, 채운 key를 뺀 어텐션, 이미지 f = 실제 길이인 RoPE 표)을 칩 없이 본다: 배선 텐서로 계약대로
+    FP32 계산한 통과를 버킷 길이와 정확한 길이로 내서 대조한다(판정: 상대 L2 ≤ 1e-5). 틀린 변형(채운 key를 빼지 않음,
+    이미지 f를 버킷 길이로)이 걸러지는지도 본다."""
+    cap = mc.load_capture()
+    si = cap["steps"].index(25)
+    x = cap["x"][si]
+    if a.hw:
+        x = x[..., : a.hw, : a.hw].contiguous()
+    t = float(cap["timesteps"][si])
+    w = mc.make_wiring("fp32")
+    res = {"tolerance": TOL, "timestep": t, "hw": int(x.shape[-1]), "cases": [], "wrong": {}}
+    cases = [("p062", (), 128), ("neg_empty", (22,), 128), ("p062", (), 256)]
+    exact = {}
+    for p, skip, Lb in cases:
+        ctx = mc.load_cond("c32", p)[0]
+        k = (p, skip)
+        if k not in exact:
+            exact[k] = mw.contract_forward_fp32(w, x, t, ctx, skip)
+        t0 = time.time()
+        got = mw.contract_forward_fp32(w, x, t, ctx, skip, length=Lb)
+        row = {"cond": p, "L": int(ctx.shape[0]), "Lb": Lb, "skip": list(skip), **cmp(got, exact[k]),
+               "seconds": round(time.time() - t0, 1)}
+        row["pass"] = row["rel_l2"] <= TOL and bool(torch.isfinite(got).all())
+        res["cases"].append(row)
+        mc.log(row)
+    ctx = mc.load_cond("c32", "p062")[0]
+    orig_kv, orig_rope = mw.key_valid, mw.rope_kernel_table
+
+    def no_mask(n, n_valid, device):
+        return orig_kv(n, n, device)
+
+    def image_f_bucket(h, wd, L, hd, base, length=None):
+        return orig_rope(h, wd, L if length is None else length, hd, base, length=length)
+    for name, patch in (("pad_not_masked", ("key_valid", no_mask)), ("image_f_bucket", ("rope_kernel_table", image_f_bucket))):
+        setattr(mw, *patch)
+        try:
+            got = mw.contract_forward_fp32(w, x, t, ctx, (), length=128)
+        finally:
+            mw.key_valid, mw.rope_kernel_table = orig_kv, orig_rope
+        row = cmp(got, exact[("p062", ())])
+        row["caught"] = not (row["rel_l2"] <= TOL)
+        res["wrong"][name] = row
+        mc.log(name, row)
+    res["all_pass"] = all(r_["pass"] for r_ in res["cases"])
+    res["all_caught"] = all(v["caught"] for v in res["wrong"].values())
+    mc.write_json(mc.OUT / a.outdir / f"host_bucket{a.tag}.json", res)
+    mc.log({"all_pass": res["all_pass"], "all_caught": res["all_caught"]})
+    if not (res["all_pass"] and res["all_caught"]):
+        raise SystemExit(1)
+
+
+@torch.no_grad()
 def cmd_rope(a):
     """RoPE 적용 정밀도: 커널 방식 대 기준 구현 BF16 방식."""
     cap = mc.load_capture()
@@ -213,7 +266,8 @@ def cmd_rope(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["equiv", "rope"])
+    p.add_argument("cmd", choices=["equiv", "rope", "bucket"])
+    p.add_argument("--outdir", default="m_t2")
     p.add_argument("--wrong", nargs="*", default=None)
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--block", type=int, default=13)
@@ -221,7 +275,7 @@ def main():
     p.add_argument("--tag", default="")
     a = p.parse_args()
     torch.set_num_threads(a.threads)
-    {"equiv": cmd_equiv, "rope": cmd_rope}[a.cmd](a)
+    {"equiv": cmd_equiv, "rope": cmd_rope, "bucket": cmd_bucket}[a.cmd](a)
 
 
 if __name__ == "__main__":

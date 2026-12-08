@@ -1,25 +1,30 @@
-"""M-T1: MOSS 결합 블록과 한 번 통과를 Trn2에서 돌린다(완료 기준 2~5).
+"""M-T1·M-T2: MOSS 결합 블록과 한 번 통과를 Trn2에서 돌린다.
 
 명령(Trn2 인스턴스. 코어를 쓰는 것은 corerun.sh로, 컴파일만 하는 것은 코어 없이):
 
-  bcheck  [--tokens 4158 4106] [--text 62 10]     코어 없이: 결합 블록 커널 종류마다(셀프 상수 4가지 + 일반 경로)와 텍스트
-          블록의 커널 구간을 코어 장벽 검사기로 컴파일한다(SpecRunner.check_barriers, 0 텐서. 기록이 디스크에 남는다).
-          커널 종류별 컴파일 시간과 계획기가 고른 칸·이유를 남긴다.
-  warm    --tokens N --blocks i ...                 코어 안: 0 텐서로 블록 i의 커널을 한 번 불러 컴파일해 둔다(추적·NEFF 캐시).
-          블록 하나의 첫 호출 시간이 곧 그 커널의 첫 컴파일 시간이다. corerun 호출 하나를 10분 안쪽으로 나눈다.
-  warm-edges --text 62 10                           코어 안: 앞뒤 단계(패치 임베딩, 텍스트 임베딩, 마지막 층), 텍스트 블록의
-          FFN 커널과 어텐션 컴파일러 경로를 0 텐서로 컴파일해 둔다.
+  bcheck  [--tokens 4158 4106] [--text 62 10] [--mask-tail 0]   코어 없이: 결합 블록 커널 종류마다(대표 블록 KIND_BLOCKS)와
+          텍스트 블록의 커널 구간을 코어 장벽 검사기로 컴파일한다(SpecRunner.check_barriers, 0 텐서. 기록이 디스크에
+          남는다). 커널 종류별 컴파일 시간과 계획기가 고른 칸·이유를 남긴다. --mask-tail T(> 0)면 키 마스크 명세(버킷)와
+          꼬리 T로 한다(--tokens는 4096 + 버킷 길이).
+  warm    --tokens N --blocks i ... [--mask-tail T] 코어 안: 0 텐서로 블록 i의 커널을 한 번 불러 컴파일해 둔다(추적·NEFF
+          캐시). 블록 하나의 첫 호출 시간이 곧 그 커널의 첫 컴파일 시간이다. corerun 호출 하나를 10분 안쪽으로 나눈다.
+  warm-edges --text 62 10 [--mask-tail T]           코어 안: 앞뒤 단계(패치 임베딩, 텍스트 임베딩, 마지막 층), 텍스트 블록의
+          FFN 커널과 어텐션 컴파일러 경로를 0 텐서로 컴파일해 둔다(--mask-tail > 0이면 어텐션에 키 마스크).
   block   --blocks 13 40                            코어 안: 완료 기준 2. 실제 가중치의 결합 블록 하나를 생성기로 돌려
           FP32 기준 대비 오차를 BF16(기준 구현을 BF16으로)과 비교한다. 입력은 block-prep이 만든 파일.
   block-prep --blocks 13 40                         코어 없이(CPU): GPU 캡처 스텝 25(p062, C32)에서 FP32 기준 구현으로 블록
           입력을 만들고 FP32·BF16 블록 출력을 저장한다.
-  pass    [--steps 0 25 49]                          코어 안: 완료 기준 3. 1024²·텍스트 62토큰(정확한 길이) 통과. 조건(C32
-          p062, 42블록)·비조건(C32 빈 프롬프트, 블록 22 건너뜀)을 GPU 캡처의 FP32 출력과 비교하고 GPU BF16 값을 나란히 적는다.
+  pass    [--steps 0 25 49] [--buckets 0] [--check-pad]   코어 안: 완료 기준 3. 1024² 통과(이미지마다 조건 텍스트는 이미지
+          id 앞부분). 조건(C32, 42블록)·비조건(C32 빈 프롬프트, 블록 22 건너뜀)을 GPU 캡처의 FP32 출력과 비교하고 GPU BF16
+          값을 나란히 적는다. --buckets g(> 0)면 텍스트를 g의 배수로 채우고 키 마스크를 켠다. --check-pad: 블록마다 채운
+          토큰 열의 최대 절댓값과 유한성(키 마스크는 곱으로 0을 만들어 채운 토큰이 유한해야 한다).
+  compare --files a.pt b.pt                          두 pass 출력의 차이와 판정(버킷 대 정확한 길이: GPU BF16 대 FP32 차이의
+          0.1배 이하).
   wrong   [--variants ug_swap rope_unrotated mod_swap]   코어 안: 완료 기준 5. 일부러 틀린 배선이 pass 판정에서 걸리는지.
   diag    --blocks ...                               코어 안: 블록 입력에서 앞단과 attention2_fm(check=True)을 따로 불러
           log 분모(최소, 최대)를 적는다(실행 중 상수 감시. 생성기 안에서는 check를 쓸 수 없다).
 
-결과는 ~/nkidnn/out/moss/m_t1/<명령>*.json.
+결과는 ~/nkidnn/out/moss/<--outdir, 기본 m_t1>/<명령>*.json.
 """
 
 import argparse
@@ -35,23 +40,32 @@ import torch  # noqa: E402
 R = mc.OUT / "m_t1"
 D, H_, HD, HIDDEN, LAT = 3072, 24, 128, 8192, 128
 TOKENS_COND, TOKENS_UNCOND = 64 * 64 + 62, 64 * 64 + 10
-# 커널 종류마다 대표 블록(1024² 규칙의 상수: 0 -> 22.18, 1 -> 33.27, 9 -> 44.36, 31 -> 55.45, 36 -> 일반 경로)
-KIND_BLOCKS = (0, 1, 9, 31, 36)
+# 커널 종류마다 대표 블록. per_block(M-T1): 0 -> C' 22.18, 1 -> 33.27, 9 -> 44.36, 31 -> 55.45, 36 -> 일반 경로.
+# shared(M-T2a): 0 -> C' 29.11(40블록), 40 -> 일반 경로.
+KIND_BLOCKS = {"per_block": (0, 1, 9, 31, 36), "shared": (0, 40)}
 
 
 # ---------------------------------------------------------------- 0 텐서 배선(컴파일만 할 때)
 
 class ZeroWiring:
-    """실제 가중치 없이 모양과 dtype만 맞춘 배선(커널 캐시 키는 텐서 모양·dtype과 명세·계획이다)."""
+    """실제 가중치 없이 모양과 dtype만 맞춘 배선(커널 캐시 키는 텐서 모양·dtype과 명세·계획이다). key_mask: 버킷 명세."""
 
-    def __init__(self, device, constants=None, text=False):
-        from nkidnn.models.specs.moss_image import moss_joint_block, moss_self_constants, moss_text_block
+    def __init__(self, device, constants="shared", text=False, key_mask=False):
+        from nkidnn.models.specs.moss_image import (moss_joint_block, moss_self_constants, moss_shared_constants,
+                                                    moss_text_block)
         self.device = torch.device(device)
         self.lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
         self.text = text
-        self.spec = moss_text_block() if text else moss_joint_block()
+        self.spec = moss_text_block(key_mask=key_mask) if text else moss_joint_block(key_mask=key_mask)
         self.num_blocks = 2 if text else 42
-        self.c = constants or (([None, None]) if text else moss_self_constants()[0])
+        if text:
+            self.c = [None, None]
+        elif constants == "shared":
+            self.c = moss_shared_constants()
+        elif constants == "per_block":
+            self.c = moss_self_constants()[0]
+        else:
+            self.c = list(constants)
         self._z = {}
 
     def z(self, shape, dtype):
@@ -73,9 +87,12 @@ class ZeroWiring:
     def n_ctx(kv):
         return 0
 
+    def residual_dtype(self):
+        return torch.float32
+
     def rope(self, grid):
-        H, W, L = grid
-        return self.z((2, HD // 2, H * W + L), torch.float32)
+        H, W, L, Lb = grid
+        return self.z((2, HD // 2, H * W + Lb), torch.float32)
 
     def mods(self):
         f32 = torch.float32
@@ -98,8 +115,8 @@ class ZeroWiring:
             out.update(shift=self.z((1, D), f32), gate=self.z((1, D), f32))
         return out
 
-    def compiler_half(self, i, h, x_T, mods, kv, grid):
-        raise NotImplementedError("compiler halves are not warmed with zero tensors here")
+    def half_function(self, i, h, half_spec, mods, kv, grid):
+        raise NotImplementedError("compiler halves are not warmed with zero tensors here (warm-edges does the text one)")
 
 
 def _runner(wiring):
@@ -115,28 +132,40 @@ def describe(sched):
 
 # ---------------------------------------------------------------- bcheck(코어 없이)
 
+def _mask_args(N, tail, device=None, runner=None):
+    """키 마스크 자리: tail > 0이면 모두 1인 [1, N] fp32(모양만 커널 키에 들어간다. 장치면 실행기의 device_mask로 올린다)."""
+    if not tail:
+        return None
+    m = torch.ones(1, N, dtype=torch.float32)
+    return runner.device_mask(m, tail) if runner is not None and device is not None else m
+
+
 def cmd_bcheck(a):
-    res = {"joint": {}, "text": {}, "kernel_files": mc.kernel_files_hash()}
+    res = {"joint": {}, "text": {}, "kernel_files": mc.kernel_files_hash(), "mask_tail": a.mask_tail}
+    res["constants"] = a.constants
+    km = bool(a.mask_tail)
     for N in a.tokens:
-        w = ZeroWiring("cpu")
+        w = ZeroWiring("cpu", a.constants, key_mask=km)
         r = _runner(w)
         L = N - 4096
         x = torch.zeros(D, N, dtype=torch.float32)
         rows = {}
-        for i in a.blocks or KIND_BLOCKS:
+        for i in a.blocks or KIND_BLOCKS[a.constants]:
             t0 = time.time()
-            checks = r.check_barriers(x, 1, w.mods(), None, (64, 64, L), blocks=[i])
-            sched = r.schedules(N, 1, 0)[i]
+            checks = r.check_barriers(x, 1, w.mods(), None, (64, 64, L, L), blocks=[i],
+                                      key_mask=_mask_args(N, a.mask_tail), mask_tail=a.mask_tail)
+            sched = r.schedules(N, 1, 0, a.mask_tail)[i]
             rows[i] = {"seconds": round(time.time() - t0, 1), "checks": checks, "schedule": describe(sched),
                        "constant": w.c[i]}
-            mc.log(f"joint N={N} block {i}: {rows[i]['seconds']}s rung {sched.rung} fallbacks {sched.fallbacks}")
+            mc.log(f"joint N={N} tail {a.mask_tail} block {i}: {rows[i]['seconds']}s rung {sched.rung} "
+                   f"fallbacks {sched.fallbacks}")
         res["joint"][N] = {"blocks": rows, "rung_events": r.rung_events}
     for L in a.text:
-        w = ZeroWiring("cpu", text=True)
+        w = ZeroWiring("cpu", text=True, key_mask=km)
         r = _runner(w)
         x = torch.zeros(D, L, dtype=torch.float32)
         t0 = time.time()
-        checks = r.check_barriers(x, 1, None, None, (0, 0, L), blocks=[0])
+        checks = r.check_barriers(x, 1, None, None, (0, 0, L, L), blocks=[0])
         sched = r.schedules(L, 1, 0)[0]
         res["text"][L] = {"seconds": round(time.time() - t0, 1), "checks": checks, "schedule": describe(sched)}
         mc.log(f"text L={L}: {res['text'][L]['seconds']}s {describe(sched)}")
@@ -152,21 +181,23 @@ def _neuron():
 
 def cmd_warm(a):
     dev = _neuron()
-    res = {"tokens": a.tokens[0], "blocks": {}}
+    res = {"tokens": a.tokens[0], "blocks": {}, "constants": a.constants, "mask_tail": a.mask_tail}
     N = a.tokens[0]
-    w = ZeroWiring(dev)
+    w = ZeroWiring(dev, a.constants, key_mask=bool(a.mask_tail))
     r = _runner(w)
-    key = (N, 1, 0)
+    key = (N, 1, 0, a.mask_tail)
     x = torch.zeros(D, N, dtype=torch.float32).to(dev)
     mods = w.mods()
+    km = _mask_args(N, a.mask_tail, dev, r)
+    grid = (64, 64, N - 4096, N - 4096)
     for i in a.blocks:
         sched = r.schedules(*key)[i]
         t0 = time.time()
-        y = r._block(i, x, sched, mods, None, (64, 64, N - 4096), key)
+        y = r._block(i, x, sched, mods, None, grid, key, km)
         torch.neuron.synchronize()
         first = time.time() - t0
         t0 = time.time()
-        y = r._block(i, x, r.schedules(*key)[i], mods, None, (64, 64, N - 4096), key)
+        y = r._block(i, x, r.schedules(*key)[i], mods, None, grid, key, km)
         torch.neuron.synchronize()
         res["blocks"][i] = {"first_call_s": round(first, 1), "second_call_s": round(time.time() - t0, 3),
                             "constant": w.c[i], "schedule": describe(r.schedules(*key)[i]),
@@ -174,7 +205,8 @@ def cmd_warm(a):
         del y
         mc.log(f"warm N={N} block {i}: first {first:.1f}s")
     res["rung_events"] = r.rung_events
-    mc.write_json(R / f"warm_{N}_{'_'.join(map(str, a.blocks))}.json", res)
+    mt = f"_m{a.mask_tail}" if a.mask_tail else ""
+    mc.write_json(R / f"warm_{a.constants}_{N}{mt}_{'_'.join(map(str, a.blocks))}.json", res)
 
 
 def cmd_warm_edges(a):
@@ -202,7 +234,7 @@ def cmd_warm_edges(a):
         mw.checked(mw._embed_kernel(), z(4096, L), z(4096, D), z(D, dtype=f32))
         torch.neuron.synchronize()
         res[f"text_embed_L{L}_s"] = round(time.time() - t0, 1)
-        w = ZeroWiring(dev, text=True)
+        w = ZeroWiring(dev, text=True, key_mask=bool(a.mask_tail))
         r = _runner(w)
         key = (L, 1, 0)
         sched = r.schedules(*key)[0]
@@ -210,19 +242,20 @@ def cmd_warm_edges(a):
         t0 = time.time()
         x = z(D, L, dtype=f32)
         for seg in ffn_seg:
-            kw = r._segment_kw(0, seg, None, None, (0, 0, L))
+            kw = r._segment_kw(0, seg, None, None, (0, 0, L, L))
             r._check_segment(key, 0, sched.segments.index(seg), seg, x, kw)
-            from nkidnn.kernels.block_gen import block_gen_fm
-            block_gen_fm(x, seg.spec, seg.plan, **kw)
+            from nkidnn.kernels.block_gen import kcall
+            kcall(r.block_fn, x, seg.spec, seg.plan, **kw)
         torch.neuron.synchronize()
         res[f"text_ffn_L{L}_s"] = round(time.time() - t0, 1)
         res[f"text_schedule_L{L}"] = describe(sched)
         t0 = time.time()
         fn = torch.compile(mw.attn_half_math, backend="neuron", fullgraph=True, dynamic=False)
         F_ = H_ * HD
+        kv = mw.key_valid(L, max(1, L - 1), dev) if a.mask_tail else None
         fn(x, z(D, dtype=f32), None, None, z(F_, D), z(F_, D), z(F_, D), z(HD, dtype=f32), z(HD, dtype=f32), z(D, F_),
            z(2, HD // 2, L, dtype=f32), H_, 1e-6, 1e-6, bq=z(F_, dtype=f32), bk=z(F_, dtype=f32), bv=z(F_, dtype=f32),
-           bo=z(D, dtype=f32), cdt=bf)
+           bo=z(D, dtype=f32), cdt=bf, key_valid=kv)
         torch.neuron.synchronize()
         res[f"text_attn_compiler_L{L}_s"] = round(time.time() - t0, 1)
         mc.log(res)
@@ -231,26 +264,63 @@ def cmd_warm_edges(a):
 
 # ---------------------------------------------------------------- 실제 가중치로 칩
 
-def chip_runner():
-    from nkidnn.models.specs.moss_wiring import MossRunner
+def chip_runner(constants="shared", buckets=None):
+    from nkidnn.models.specs.moss_wiring import moss_runner
     dev = _neuron()
-    w = mc.make_wiring("fp32")
+    w = mc.make_wiring("fp32", constants=constants, buckets=buckets or None)
     t0 = time.time()
     w = w.to(dev)
     torch.neuron.synchronize()
     mc.log(f"wiring on {dev} in {time.time() - t0:.1f}s")
-    return MossRunner(w), dev
+    return moss_runner(w), dev
 
 
 def _timed_blocks(runner, log_rows):
     """runner._block을 감싸 블록마다 걸린 시간을 적는다(첫 호출이면 컴파일 포함)."""
     orig = runner._block
 
-    def wrapped(i, x_T, sched, mods, kv, grid, key=None):
+    def wrapped(i, x_T, *args, **kw):
         t0 = time.time()
-        y = orig(i, x_T, sched, mods, kv, grid, key)
+        y = orig(i, x_T, *args, **kw)
         torch.neuron.synchronize()
         log_rows.append((i, round(time.time() - t0, 3)))
+        return y
+    runner._block = wrapped
+    return orig
+
+
+def _pad_watch(runner, rows):
+    """runner._block을 감싸 블록마다 채운 텍스트 토큰 열(시퀀스 끝, 격자 (H, W, L, Lb)의 Lb − L개)의 최대 절댓값과
+    유한성을 적는다. 키 마스크는 곱으로 0을 만들어서 채운 토큰이 inf·NaN이면 다음 블록에서 유효 토큰까지 번진다."""
+    orig = runner._block
+
+    def wrapped(i, x_T, sched, mods, context_kv, grid, *args, **kw):
+        y = orig(i, x_T, sched, mods, context_kv, grid, *args, **kw)
+        H, W, L, Lb = grid
+        if Lb > L:
+            pad = y[:, H * W + L:].float().cpu()
+            valid = y[:, :H * W + L].float().cpu()
+            rows.append({"block": i, "pad_max_abs": float(pad.abs().max()), "pad_finite": bool(torch.isfinite(pad).all()),
+                         "valid_max_abs": float(valid.abs().max())})
+        return y
+    runner._block = wrapped
+    return orig
+
+
+_CUR = {}            # run_pass가 부르는 중인 통과(image, step, kind): 블록 덤프가 쓴다
+
+
+def _block_dump(runner, blocks, store):
+    """runner._block을 감싸 지정한 블록의 출력에서 유효 토큰 열([이미지 | 텍스트 유효 L], fp32 CPU)을 담는다.
+    키: "<image>|<step>|<kind>|<block>". 버킷과 정확한 길이의 차이가 블록을 지나며 어떻게 자라는지 보는 용도."""
+    orig = runner._block
+    want = set(blocks)
+
+    def wrapped(i, x_T, sched, mods, context_kv, grid, *args, **kw):
+        y = orig(i, x_T, sched, mods, context_kv, grid, *args, **kw)
+        if i in want:
+            H, W, L, Lb = grid
+            store[f"{_CUR['image']}|{_CUR['step']}|{_CUR['kind']}|{i}"] = y[:, : H * W + L].float().cpu().clone()
         return y
     runner._block = wrapped
     return orig
@@ -266,25 +336,28 @@ def _judge(got, cap, si, kind, cond):
             "trn2_vs_gpu_bf16": mc.rel_l2(got, b16)}
 
 
-def run_pass(runner, cap, ctxs, steps, timing=None):
+def run_pass(runner, cap, ctxs, steps, outs=None, image=None):
     rows = []
     for s in steps:
         si = cap["steps"].index(s)
         x, t = cap["x"][si], cap["timesteps"][si].reshape(1)
         for kind, skip in (("cond", ()), ("uncond", (22,))):
+            _CUR.update(image=image, step=s, kind=kind)
             t0 = time.time()
             y = runner.forward_cpu(x, t, ctxs[kind], skip_blocks=skip)
             sec = round(time.time() - t0, 3)
             row = _judge(y, cap, si, kind, "C32")
-            row["seconds"] = sec
+            row.update(seconds=sec, image=image, L=ctxs[kind].bucket.valid, Lb=ctxs[kind].bucket.length)
             rows.append(row)
+            if outs is not None:
+                outs[f"{image}|{s}|{kind}"] = y.clone()
             mc.log(row)
     return rows
 
 
-def _contexts(w):
+def _contexts(w, cond_pid="p062"):
     c = {}
-    for kind, pid in (("cond", "p062"), ("uncond", "neg_empty")):
+    for kind, pid in (("cond", cond_pid), ("uncond", "neg_empty")):
         emb, _ = mc.load_cond("c32", pid)
         t0 = time.time()
         c[kind] = w.prepare_context(emb[None])
@@ -294,26 +367,246 @@ def _contexts(w):
 
 
 def cmd_pass(a):
-    runner, dev = chip_runner()
+    """통과 품질 표: 이미지(캡처)마다 스텝 x 조건·비조건. 조건 텍스트는 이미지 id의 앞(p062 등), C32. --buckets g면 버킷."""
+    runner, dev = chip_runner(a.constants, a.buckets)
+    w = runner.wiring
+    timing, pads = [], []
+    if a.block_timing:
+        _timed_blocks(runner, timing)
+    if a.check_pad:
+        _pad_watch(runner, pads)
+    dumps = {}
+    if a.dump_blocks:
+        _block_dump(runner, a.dump_blocks, dumps)
+    rows, outs, text_s = [], {}, {}
+    for image in a.images:
+        cap = mc.load_capture(image)
+        pid = image.split("_")[0]
+        t0 = time.time()
+        ctxs = _contexts(w, pid)
+        text_s[image] = round(time.time() - t0, 1)
+        if a.dump_blocks:
+            for kind, c in ctxs.items():
+                dumps[f"{image}|text|{kind}"] = c.text_T[:, : c.bucket.valid].float().cpu().clone()
+        rows += run_pass(runner, cap, ctxs, a.steps, outs, image)
+    if a.dump_blocks:
+        from pathlib import Path
+        Path(a.dump_dir).mkdir(parents=True, exist_ok=True)
+        torch.save(dumps, Path(a.dump_dir) / f"dump{a.tag}.pt")
+    keys = sorted(runner._schedules)
+    res = {"constants": a.constants, "buckets": a.buckets, "rows": rows, "all_pass": all(r["pass"] for r in rows),
+           "text_path_s": text_s, "block_seconds": timing, "summary": runner.summary(),
+           "kernel_files": mc.kernel_files_hash(),
+           "schedules": {str(k): {i: describe(s) for i, s in enumerate(runner._schedules[k])} for k in keys}}
+    if a.check_pad:
+        res["pad_watch"] = {"rows": pads, "all_finite": all(p["pad_finite"] for p in pads),
+                            "max_pad_abs": max((p["pad_max_abs"] for p in pads), default=None),
+                            "max_valid_abs": max((p["valid_max_abs"] for p in pads), default=None)}
+        mc.log({k: v for k, v in res["pad_watch"].items() if k != "rows"})
+    mc.write_json(R / f"pass{a.tag}.json", res)
+    torch.save(outs, R / f"pass_out{a.tag}.pt")
+    mc.log({"all_pass": res["all_pass"], "ratios": [round(r["ratio"], 3) for r in rows],
+            "max_ratio": max(r["ratio"] for r in rows)})
+
+
+def cmd_compare(a):
+    """두 pass 출력 파일 사이의 차이(--files 경로 둘, 또는 --tags로 R/pass_out<태그>.pt). 키마다 rel L2, 바이트 동일,
+    그리고 같은 캡처의 GPU BF16 대 FP32 차이에 대한 비율(버킷 판정: 0.1 이하)."""
+    from pathlib import Path
+    fa, fb = (Path(f) for f in a.files) if a.files else (R / f"pass_out{t}.pt" for t in a.tags)
+    x = torch.load(fa, weights_only=True)
+    y = torch.load(fb, weights_only=True)
+    caps, res = {}, {"a": str(fa), "b": str(fb), "rows": {}}
+    for k in sorted(x):
+        if k not in y:
+            continue
+        image, s, kind = k.split("|")
+        if image not in caps:
+            caps[image] = mc.load_capture(image)
+        cap = caps[image]
+        si = cap["steps"].index(int(s))
+        gpu = mc.rel_l2(cap["out"]["bf16_c32"][kind][si], cap["out"]["fp32_c32"][kind][si])
+        d = mc.rel_l2(x[k], y[k])
+        res["rows"][k] = {"rel_l2": d, "identical": bool(torch.equal(x[k], y[k])), "gpu_bf16_vs_fp32": gpu,
+                          "ratio_to_gpu": d / gpu, "pass_0.1": d <= 0.1 * gpu}
+        mc.log(k, res["rows"][k])
+    rs = res["rows"].values()
+    res.update(n=len(res["rows"]), all_identical=all(r["identical"] for r in rs),
+               all_pass_0p1=all(r["pass_0.1"] for r in rs), max_ratio=max((r["ratio_to_gpu"] for r in rs), default=None))
+    name = a.name or f"compare_{fa.stem}_vs_{fb.stem}"
+    mc.write_json(R / f"{name}.json", res)
+    mc.log({k: v for k, v in res.items() if k != "rows"})
+
+
+def block_gflop(N, D=D, hidden=HIDDEN):
+    """결합 블록 하나의 행렬곱 GFLOP(토큰 N, 배치 1): 토큰당 2(4D² + 3DH) + 어텐션 4D·N²."""
+    return (N * 2 * (4 * D * D + 3 * D * hidden) + 4 * D * N * N) / 1e9
+
+
+def cmd_neff(a):
+    """(코어 없음) 결합 블록 커널(대표 블록 a.blocks의 구간 하나, 토큰 a.tokens)을 검사기 없이 컴파일해
+    <dump-dir>/neff/<N>_m<꼬리>_b<블록>/kernel.neff로 남긴다. 장치 시간은 kbench.py(nrtpy device)로 잰다."""
+    import json as _json
+    from pathlib import Path
+
+    from nkidnn.kernels.block_gen import barrier_check
+    out = {}
+    for N in a.tokens:
+        w = ZeroWiring("cpu", a.constants, key_mask=bool(a.mask_tail))
+        r = _runner(w)
+        x = torch.zeros(D, N, dtype=torch.float32)
+        grid = (64, 64, N - 4096, N - 4096)
+        for i in a.blocks or KIND_BLOCKS[a.constants]:
+            sched = r.schedules(N, 1, 0, a.mask_tail)[i]
+            if len(sched.segments) != 1 or sched.segments[0].kind != "kernel":
+                raise RuntimeError(f"block {i}: not a single kernel ({describe(sched)})")
+            seg = sched.segments[0]
+            kw = r._segment_kw(i, seg, w.mods(), None, grid, _mask_args(N, a.mask_tail))
+            d = Path(a.dump_dir) / "neff" / f"{N}_m{a.mask_tail}_b{i}"
+            t0 = time.time()
+            barrier_check(r.block_fn, dict(x_T=x, spec=seg.spec, plan=seg.plan, **kw), artifacts_dir=str(d),
+                          checker=False)
+            out[f"{N}_b{i}"] = {"neff": str(d / "kernel.neff"), "seconds": round(time.time() - t0, 1),
+                                "constant": w.c[i], "gflop": block_gflop(N)}
+            mc.log(out[f"{N}_b{i}"])
+    mc.write_json(R / f"neff{a.tag}.json", out)
+    print(_json.dumps(out))
+
+
+def _exact_ratio(image, step, kind, path=None):
+    """정확한 길이 통과(pass_exact.json 등)에서 같은 경우의 (FP32 대비 오차 ÷ GPU BF16 오차)."""
+    import json
+    rows = json.load(open(path or (R / "pass_exact.json")))["rows"]
+    for r in rows:
+        if r["image"] == image and r["step"] == step and r["kind"] == kind:
+            return r["ratio"]
+    raise KeyError((image, step, kind))
+
+
+def cmd_wrong_bucket(a):
+    """버킷 경로 판정 기준(b: 버킷 통과의 비율 ÷ 정확한 길이 통과의 비율 ≤ 1.15)이 틀린 배선을 거르는지 칩에서 본다.
+    버킷 128, p062, 스텝 25 조건 하나. 변형: mask_off(채운 key를 빼지 않음: 결합 블록 키 마스크와 텍스트 블록 SDPA 마스크를
+    모두 1로), image_f_bucket(RoPE의 이미지 f 좌표를 실제 길이 대신 버킷 길이로). 둘 다 실행 중 입력만 바뀌어 새 컴파일이 없다."""
+    from nkidnn.models.specs import moss_wiring as mw
+    runner, dev = chip_runner(a.constants, a.buckets or 128)
+    w = runner.wiring
+    image = mc.CAPTURE_ID
+    cap = mc.load_capture(image)
+    si = cap["steps"].index(25)
+    x, t = cap["x"][si], cap["timesteps"][si].reshape(1)
+    emb = mc.load_cond("c32", "p062")[0][None]
+    ex = _exact_ratio(image, 25, "cond")
+    ctx = w.prepare_context(emb)
+    base = runner.forward_cpu(x, t, ctx)
+    res = {"exact_ratio": ex, "baseline": _judge(base, cap, si, "cond", "C32"), "variants": {}}
+    res["baseline"]["ratio_vs_exact"] = res["baseline"]["ratio"] / ex
+    orig_rope = mw.rope_kernel_table
+    for name in a.variants:
+        if name == "mask_off":
+            def km(hw, b):
+                return torch.ones(1, hw + b.length, dtype=torch.float32)
+
+            def kv(grid):
+                H, W, L, Lb = (int(g) for g in grid)
+                return torch.ones(H * W + Lb, dtype=torch.bool).to(w.device)
+            w.key_mask_cpu, w.key_valid = km, kv
+        elif name == "image_f_bucket":
+            def rk(h, wd, L, hd, base_, length=None):
+                return orig_rope(h, wd, L if length is None else length, hd, base_, length=length)
+            mw.rope_kernel_table = rk
+        else:
+            raise ValueError(name)
+        w._rope_cache.clear()
+        try:
+            c = w.prepare_context(emb)
+            y = runner.forward_cpu(x, t, c)
+            row = _judge(y, cap, si, "cond", "C32")
+            row["ratio_vs_exact"] = row["ratio"] / ex
+            row["vs_baseline"] = mc.rel_l2(y, base)
+        except Exception as e:  # noqa: BLE001 (NaN 검사 등으로 실패하면 그것도 걸린 것이다)
+            row = {"error": f"{type(e).__name__}: {str(e)[:300]}", "ratio_vs_exact": float("inf")}
+        finally:
+            for attr in ("key_mask_cpu", "key_valid"):
+                if attr in w.__dict__:
+                    delattr(w, attr)
+            mw.rope_kernel_table = orig_rope
+            w._rope_cache.clear()
+        row["caught"] = row["ratio_vs_exact"] > 1.15
+        res["variants"][name] = row
+        mc.log(name, row)
+    after = runner.forward_cpu(x, t, w.prepare_context(emb))
+    res["after_restore_identical"] = bool(torch.equal(after, base))
+    res["all_caught"] = all(v["caught"] for v in res["variants"].values())
+    mc.write_json(R / f"wrong_bucket{a.tag}.json", res)
+    mc.log({"all_caught": res["all_caught"], "after_restore_identical": res["after_restore_identical"],
+            "baseline_ratio_vs_exact": res["baseline"]["ratio_vs_exact"]})
+
+
+def cmd_amplify(a):
+    """끝자리 차이가 블록 하나를 지나며 얼마나 커지는지(대조 실험): 정확한 길이 통과(p062, 스텝 25 조건)에서 블록 1의
+    입력 x0(블록 0의 출력)을 잡아, 상대 크기 eps의 fp32 잡음을 얹은 x0'로 블록 1을 다시 부르고 출력 차이를 잰다. 같은
+    x0으로 다시 부른 것은 바이트 동일해야 한다(결정성)."""
+    runner, dev = chip_runner(a.constants, a.buckets or None)
     w = runner.wiring
     cap = mc.load_capture()
-    timing = []
-    _timed_blocks(runner, timing)
-    t0 = time.time()
+    si = cap["steps"].index(25)
+    x, t = cap["x"][si], cap["timesteps"][si].reshape(1)
     ctxs = _contexts(w)
-    text_s = round(time.time() - t0, 1)
-    rows = run_pass(runner, cap, ctxs, a.steps)
-    res = {"rows": rows, "all_pass": all(r["pass"] for r in rows), "text_path_s": text_s,
-           "block_seconds": timing, "summary": runner.summary(), "kernel_files": mc.kernel_files_hash(),
-           "schedules_cond": {i: describe(s) for i, s in enumerate(runner._schedules.get((TOKENS_COND, 1, 0), []))},
-           "schedules_uncond": {i: describe(s) for i, s in enumerate(runner._schedules.get((TOKENS_UNCOND, 1, 0), []))}}
-    mc.write_json(R / f"pass{a.tag}.json", res)
-    mc.log({"all_pass": res["all_pass"], "ratios": [round(r["ratio"], 3) for r in rows]})
+    orig = runner._block
+    got = {}
+
+    def grab(i, x_T, *args, **kw):
+        y = orig(i, x_T, *args, **kw)
+        if i == 1:
+            got["x0"], got["args"], got["kw"], got["y1"] = x_T.clone(), args, kw, y.clone()
+        return y
+    runner._block = grab
+    runner.forward_cpu(x, t, ctxs["cond"])
+    runner._block = orig
+    x0, y1 = got["x0"], got["y1"].cpu()
+    res = {"rows": []}
+    again = orig(1, x0, *got["args"], **got["kw"]).cpu()
+    res["repeat_identical"] = bool(torch.equal(again, y1))
+    for eps in a.eps:
+        g = torch.Generator().manual_seed(0)
+        noise = torch.randn(tuple(x0.shape), generator=g, dtype=torch.float32)
+        xp = (x0.cpu() * (1 + eps * noise)).to(dev)
+        yp = orig(1, xp, *got["args"], **got["kw"]).cpu()
+        row = {"eps": eps, "input_rel_l2": mc.rel_l2(xp, x0), "block1_out_rel_l2": mc.rel_l2(yp, y1)}
+        row["gain"] = row["block1_out_rel_l2"] / row["input_rel_l2"]
+        res["rows"].append(row)
+        mc.log(row)
+    mc.write_json(R / f"amplify{a.tag}.json", res)
+    mc.log({"repeat_identical": res["repeat_identical"]})
+
+
+def cmd_growth(a):
+    """두 블록 덤프(pass --dump-blocks) 사이의 차이를 블록마다: 텍스트 경로 출력과 블록 출력(유효 토큰)의 상대 L2,
+    이미지 토큰만, 텍스트 토큰만, 최대 절대 차이. 버킷 대 정확한 길이의 차이가 어디서 생겨 어떻게 자라는지."""
+    x = torch.load(a.files[0], weights_only=True)
+    y = torch.load(a.files[1], weights_only=True)
+    rows = []
+
+    def sortkey(k):
+        p = k.split("|")
+        return (p[0], p[1], p[2], -1 if p[1] == "text" else int(p[3]))
+    for k in sorted((k for k in x if k in y), key=sortkey):
+        u, v = x[k], y[k]
+        p = k.split("|")
+        row = {"key": k, "rel_l2": mc.rel_l2(u, v), "max_abs": float((u - v).abs().max()),
+               "identical": bool(torch.equal(u, v))}
+        if p[1] != "text":
+            wd, ht = (int(n) for n in p[0].split("_")[1].split("x"))
+            hw = (wd // 16) * (ht // 16)                    # 이미지 토큰 수(latent는 픽셀의 1/16)
+            row.update(image_rel_l2=mc.rel_l2(u[:, :hw], v[:, :hw]), text_rel_l2=mc.rel_l2(u[:, hw:], v[:, hw:]))
+        rows.append(row)
+        mc.log(row)
+    mc.write_json(R / f"{a.name or 'growth'}.json", {"a": a.files[0], "b": a.files[1], "rows": rows})
 
 
 def cmd_wrong(a):
     from nkidnn.models import moss_image as mi
-    runner, dev = chip_runner()
+    runner, dev = chip_runner(a.constants)
     w = runner.wiring
     cap = mc.load_capture()
     ctxs = _contexts(w)
@@ -379,7 +672,7 @@ def cmd_diag(a):
     from nkidnn.kernels.attention2 import attention2_fm
     from nkidnn.kernels.attn_proj import attn_front_fm
     from nkidnn.models.specs.moss_wiring import checked_all
-    runner, dev = chip_runner()
+    runner, dev = chip_runner(a.constants)
     w = runner.wiring
     cap = mc.load_capture()
     ctxs = _contexts(w)
@@ -389,14 +682,14 @@ def cmd_diag(a):
     orig = runner._block
     want = set(a.blocks) if a.blocks else set(range(w.num_blocks))
 
-    def grab(i, x_T, sched, mods, kv, grid, key=None):
+    def grab(i, x_T, sched, mods, kv, grid, *args, **kw):
         if i in want:
             inputs[i] = (x_T.clone(), mods, grid)
-        return orig(i, x_T, sched, mods, kv, grid, key)
+        return orig(i, x_T, sched, mods, kv, grid, *args, **kw)
     runner._block = grab
     runner.forward_cpu(x, t, ctxs["cond"])
     runner._block = orig
-    res = {"step": a.step, "blocks": {}}
+    res = {"step": a.step, "constants": a.constants, "blocks": {}}
     for i in sorted(inputs):
         x_T, mods, grid = inputs[i]
         ht = w.half_tensors(i, 0, None, mods, None)
@@ -447,23 +740,23 @@ def cmd_block_prep(a):
                                 "y16": y16[0].float().t().contiguous()}
             mc.log(f"block {i}: |x| {float(xin.pow(2).mean().sqrt()):.1f}, update rel "
                    f"{mc.rel_l2(y16 - xin.to(torch.bfloat16).float(), y32 - xin):.4e}")
-    torch.save(out, R / "block_inputs.pt")
+    torch.save(out, R / f"block_inputs_{'_'.join(map(str, a.blocks))}.pt")
 
 
 def cmd_block(a):
-    rec = torch.load(R / "block_inputs.pt", map_location="cpu", weights_only=True)
-    runner, dev = chip_runner()
+    rec = torch.load(R / f"block_inputs_{'_'.join(map(str, a.blocks))}.pt", map_location="cpu", weights_only=True)
+    runner, dev = chip_runner(a.constants)
     w = runner.wiring
     t, L = rec["timestep"], rec["L"]
     mods = w.timestep_modulation(torch.tensor([t]))
     N = 4096 + L
     key = (N, 1, 0)
-    res = {"timestep": t, "L": L, "blocks": {}}
+    res = {"timestep": t, "L": L, "constants": a.constants, "blocks": {}}
     for i in a.blocks:
         b = rec["blocks"][i]
         sched = runner.schedules(*key)[i]
         t0 = time.time()
-        y = runner._block(i, b["x_in"].to(dev), sched, mods, None, (64, 64, L), key)
+        y = runner._block(i, b["x_in"].to(dev), sched, mods, None, (64, 64, L, L), key)
         torch.neuron.synchronize()
         first = time.time() - t0
         y = y.cpu()
@@ -483,9 +776,114 @@ def cmd_block(a):
     mc.write_json(R / f"block{a.tag}.json", res)
 
 
+# ---------------------------------------------------------------- CFG 두 코어(완료 기준: run_each)
+
+def cmd_cfg(a):
+    """CFG 한 스텝: 조건(42블록)과 비조건(41블록)을 die가 다른 두 장치에서 run_each로 동시에 내고, 장치 0에서 차례로 낸
+    결과와 바이트 대조. corerun.sh 1-2(NEURON_RT_VISIBLE_CORES=1-2 -> neuron:0 = 논리 코어 1, neuron:1 = 논리 코어 2)."""
+    import torch_neuronx  # noqa: F401
+
+    from nkidnn.models.multicore import MultiCoreDiT
+    from nkidnn.models.specs.moss_wiring import cfg_velocity, moss_runner
+
+    def make_runner():
+        return moss_runner(mc.make_wiring("fp32", constants=a.constants, buckets=a.buckets or None))
+    devs = [torch.device("neuron:0"), torch.device("neuron:1")]
+    t0 = time.time()
+    multi = MultiCoreDiT(make_runner, devs, dtype=torch.float32)
+    mc.log(f"two runners in {time.time() - t0:.1f}s")
+    image = a.images[0]
+    cap = mc.load_capture(image)
+    si = cap["steps"].index(a.step)
+    x, t = cap["x"][si], cap["timesteps"][si].reshape(1)
+    c_emb = mc.load_cond("c32", image.split("_")[0])[0][None]
+    u_emb = mc.load_cond("c32", "neg_empty")[0][None]
+    kv_c, kv_u = multi.prepare_context_each([c_emb, u_emb])
+    res = {"image": image, "step": a.step, "devices": [str(d) for d in devs], "runs": []}
+    for rep in range(a.repeat):
+        t0 = time.time()
+        v_par = cfg_velocity(multi, x, t, kv_c, kv_u)
+        res["runs"].append(round(time.time() - t0, 3))
+    c_par, u_par = multi.run_each([(x, t, kv_c, {}), (x, t, kv_u, {"skip_blocks": (22,)})])
+    # 장치 0 하나에서 차례로
+    r0 = multi.runners[0]
+    with torch.inference_mode():          # MultiCoreDiT의 작업 스레드와 같은 모드
+        with torch.neuron.device(0):
+            kv_u0 = r0.prepare_context(u_emb.to(devs[0]))
+        c_seq = r0.forward_cpu(x, t, kv_c)
+        u_seq = r0.forward_cpu(x, t, kv_u0, skip_blocks=(22,))
+    v_seq = u_seq.float() + 3.0 * (c_seq.float() - u_seq.float())
+    res.update(cond_identical=bool(torch.equal(c_par, c_seq)), uncond_identical=bool(torch.equal(u_par, u_seq)),
+               velocity_identical=bool(torch.equal(v_par, v_seq)),
+               cond_vs_gpu=_judge(c_par, cap, si, "cond", "C32"), uncond_vs_gpu=_judge(u_par, cap, si, "uncond", "C32"))
+    # GPU 쪽 같은 스텝의 CFG 속도(FP32)와 비교
+    f = cap["out"]["fp32_c32"]
+    b = cap["out"]["bf16_c32"]
+    v32 = f["uncond"][si].float() + 3.0 * (f["cond"][si].float() - f["uncond"][si].float())
+    v16 = b["uncond"][si].float() + 3.0 * (b["cond"][si].float() - b["uncond"][si].float())
+    res.update(velocity_trn2_vs_fp32=mc.rel_l2(v_par, v32), velocity_gpu_bf16_vs_fp32=mc.rel_l2(v16, v32))
+    mc.write_json(R / f"cfg{a.tag}.json", res)
+    mc.log(res)
+    if not (res["cond_identical"] and res["uncond_identical"] and res["velocity_identical"]):
+        raise SystemExit(1)
+
+
+# ---------------------------------------------------------------- 통과 시간(첫 측정, corerun --perf 안에서)
+
+def pass_flops(hw, L, blocks=42, D=D, hidden=HIDDEN, lat=LAT):
+    """통과 하나의 행렬곱 FLOP(구조에서 계산, 실제 텍스트 길이 L): 블록마다 토큰당 2(4D² + 3DH) + 어텐션 4D·N², 앞뒤 단계
+    2·128·D·HW 둘. 텍스트 경로(프롬프트당 한 번)는 넣지 않는다."""
+    N = hw + L
+    per_tok = 2 * (4 * D * D + 3 * D * hidden)
+    return blocks * (N * per_tok + 4 * D * N * N) + 2 * 2 * lat * D * hw
+
+
+def cmd_time(a):
+    from nkidnn.models.multicore import _chip_temps
+    runner, dev = chip_runner(a.constants)
+    w = runner.wiring
+    image = a.images[0]
+    cap = mc.load_capture(image)
+    si = cap["steps"].index(a.step)
+    x, t = cap["x"][si], cap["timesteps"][si].reshape(1)
+    ctxs = _contexts(w, image.split("_")[0])
+    res = {"image": image, "constants": a.constants}
+    for kind, skip, n in (("cond", (), 42), ("uncond", (22,), 41)):
+        runner.forward_cpu(x, t, ctxs[kind], skip_blocks=skip)          # 데우기(커널 적재)
+        temps0 = _chip_temps()
+        ts = []
+        for _ in range(a.repeat):
+            t0 = time.perf_counter()
+            runner.forward_cpu(x, t, ctxs[kind], skip_blocks=skip)
+            ts.append((time.perf_counter() - t0) * 1000)
+        L = ctxs[kind].bucket.valid
+        fl = pass_flops(4096, L, blocks=n)
+        med = sorted(ts)[len(ts) // 2]
+        res[kind] = {"ms": [round(v, 2) for v in ts], "median_ms": round(med, 2), "min_ms": round(min(ts), 2), "L": L,
+                     "blocks": n, "tflop": fl / 1e12, "util_median": fl / (med / 1e3) / 157.2e12,
+                     "util_min": fl / (min(ts) / 1e3) / 157.2e12, "ideal_ms": fl / 157.2e12 * 1e3,
+                     "temps_before": temps0, "temps_after": _chip_temps()}
+        mc.log(kind, res[kind])
+    mc.write_json(R / f"time{a.tag}.json", res)
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["bcheck", "warm", "warm-edges", "block-prep", "block", "pass", "wrong", "diag"])
+    p.add_argument("cmd", choices=["bcheck", "warm", "warm-edges", "block-prep", "block", "pass", "wrong", "diag",
+                                    "compare", "cfg", "time", "growth", "wrong-bucket", "amplify", "neff"])
+    p.add_argument("--constants", default="shared", choices=["shared", "per_block"])
+    p.add_argument("--images", nargs="*", default=[mc.CAPTURE_ID])
+    p.add_argument("--tags", nargs=2, default=None)
+    p.add_argument("--files", nargs=2, default=None, help="compare: pass 출력 파일 경로 둘")
+    p.add_argument("--name", default=None, help="compare: 결과 파일 이름(확장자 없이)")
+    p.add_argument("--outdir", default="m_t1", help="결과 폴더(~/nkidnn/out/moss/<outdir>)")
+    p.add_argument("--buckets", type=int, default=0, help="텍스트 버킷 단위(0이면 정확한 길이)")
+    p.add_argument("--mask-tail", type=int, default=0, help="bcheck/warm/warm-edges: 키 마스크 꼬리(0이면 마스크 없음)")
+    p.add_argument("--check-pad", action="store_true", help="pass: 채운 토큰 열의 유한성 감시")
+    p.add_argument("--dump-blocks", nargs="*", type=int, default=None, help="pass: 이 블록들의 출력(유효 토큰)을 저장")
+    p.add_argument("--dump-dir", default=os.path.expanduser("/mnt/scratch/moss"), help="pass: 블록 덤프 폴더(큰 파일)")
+    p.add_argument("--repeat", type=int, default=6)
+    p.add_argument("--block-timing", action="store_true", help="pass: 블록마다 동기화해 시간을 적는다(컴파일 시간 기록용)")
     p.add_argument("--tokens", nargs="*", type=int, default=[TOKENS_COND, TOKENS_UNCOND])
     p.add_argument("--text", nargs="*", type=int, default=[62, 10])
     p.add_argument("--blocks", nargs="*", type=int, default=None)
@@ -493,8 +891,11 @@ def main():
     p.add_argument("--step", type=int, default=25)
     p.add_argument("--variants", nargs="*", default=["ug_swap", "rope_unrotated", "mod_swap"])
     p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--eps", nargs="*", type=float, default=[5e-7, 5e-6], help="amplify: x0에 얹는 상대 잡음 크기")
     p.add_argument("--tag", default="")
     a = p.parse_args()
+    global R
+    R = mc.OUT / a.outdir
     if a.cmd in ("block", "block-prep") and not a.blocks:
         a.blocks = [13, 40]
     globals()["cmd_" + a.cmd.replace("-", "_")](a)

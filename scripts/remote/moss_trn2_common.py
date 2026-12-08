@@ -75,12 +75,12 @@ def load_ref(dtype=torch.bfloat16):
     return ref
 
 
-def make_wiring(residual="fp32", constants=None):
-    """CPU에 기준 모델을 읽어 배선을 만든다(장치로는 호출자가 옮긴다)."""
+def make_wiring(residual="fp32", constants="shared", buckets=None):
+    """CPU에 기준 모델을 읽어 배선을 만든다(장치로는 호출자가 옮긴다). buckets: 텍스트 버킷(None이면 정확한 길이)."""
     from nkidnn.models.specs.moss_wiring import MossWiring
     ref = load_ref(torch.bfloat16)
     t0 = time.time()
-    w = MossWiring(ref, residual=residual, constants=constants)
+    w = MossWiring(ref, residual=residual, constants=constants, buckets=buckets)
     log(f"wiring built in {time.time() - t0:.1f}s")
     return w
 
