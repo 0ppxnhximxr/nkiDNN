@@ -1,0 +1,74 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {"unet_name": "anima-base-v1.0.safetensors", "weight_dtype": "default"},
+    "_meta": {"title": "Load Anima DiT"}
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {"clip_name": "qwen_3_06b_base.safetensors", "type": "stable_diffusion"},
+    "_meta": {"title": "Load text encoder"}
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {"vae_name": "qwen_image_vae.safetensors"},
+    "_meta": {"title": "Load VAE"}
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": ["2", 0],
+      "text": "masterpiece, best quality, score_7, safe, 1girl, solo, long silver hair, blue eyes, white dress, standing in a flower field, wind, blue sky, clouds, looking at viewer, smile"
+    },
+    "_meta": {"title": "Positive prompt"}
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": ["2", 0],
+      "text": "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
+    },
+    "_meta": {"title": "Negative prompt"}
+  },
+  "6": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {"width": 1024, "height": 1024, "batch_size": 1},
+    "_meta": {"title": "Empty latent"}
+  },
+  "7": {
+    "class_type": "NkidnnTrn2Accelerate",
+    "inputs": {"model": ["1", 0], "devices": "auto", "residual": "bf16"},
+    "_meta": {"title": "Trn2 Accelerate (nkiDNN)"}
+  },
+  "8": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["7", 0],
+      "seed": 42,
+      "steps": 30,
+      "cfg": 4.5,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "positive": ["4", 0],
+      "negative": ["5", 0],
+      "latent_image": ["6", 0],
+      "denoise": 1.0
+    },
+    "_meta": {"title": "KSampler"}
+  },
+  "9": {
+    "class_type": "SaveLatent",
+    "inputs": {"samples": ["8", 0], "filename_prefix": "latents/anima_trn2"},
+    "_meta": {"title": "Save latent"}
+  },
+  "10": {
+    "class_type": "VAEDecode",
+    "inputs": {"samples": ["8", 0], "vae": ["3", 0]},
+    "_meta": {"title": "VAE decode (CPU)"}
+  },
+  "11": {
+    "class_type": "SaveImage",
+    "inputs": {"images": ["10", 0], "filename_prefix": "anima_trn2"},
+    "_meta": {"title": "Save image"}
+  }
+}
