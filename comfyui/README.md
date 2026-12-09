@@ -44,6 +44,10 @@ ssh -N -L 127.0.0.1:8188:127.0.0.1:8188 ubuntu@<instance>     # or, from a check
 bash scripts/trn2.sh tunnel 8188
 ```
 
+If the instance is on a private overlay network of yours (NetBird, Tailscale, WireGuard), you can add that address
+instead of tunnelling: `run_comfyui_trn2.sh --port 8188 --listen 127.0.0.1,<overlay address>`. ComfyUI has no login,
+so do not listen on a public address.
+
 Both workflows were run this way from the UI's Run button (the first Anima image of a fresh server took 93 s, 80 s of
 it the one-time core timing run; the first MOSS-Image image 73 s).
 
