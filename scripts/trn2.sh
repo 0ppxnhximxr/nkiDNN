@@ -7,6 +7,7 @@
 #   bash scripts/trn2.sh get <원격> <로컬> 파일 내려받기
 #   bash scripts/trn2.sh start             중지된 인스턴스 켜기
 #   bash scripts/trn2.sh stop              인스턴스 중지 (종료가 아니다)
+#   bash scripts/trn2.sh tunnel [포트]     인스턴스의 127.0.0.1:<포트>를 이 PC의 같은 포트로 잇는다(ComfyUI 등)
 #   bash scripts/trn2.sh allow-my-ip       지금 PC의 공인 IP를 SSH 허용 목록에 추가
 #   bash scripts/trn2.sh clone             기준 인스턴스와 같은 설정으로 스팟 인스턴스를 하나 더 띄운다
 #
@@ -81,6 +82,14 @@ case "$cmd" in
         done
         ssh "${SSH_OPTS[@]}" "$host" "echo \"exit code: \$(cat ~/nkidnn/logs/$name.done 2>/dev/null || echo still-running)\"; tail -n ${3:-80} ~/nkidnn/logs/$name.log"
         ;;
+    tunnel)
+        # tunnel [로컬 포트] [원격 포트]: 인스턴스 안에서만 열린 서버(127.0.0.1)를 이 PC의 127.0.0.1로 잇는다.
+        # 보안 그룹에 포트를 더 열지 않는다. 떠 있는 동안만 이어지고 Ctrl+C로 끊는다.
+        lport="${1:-8188}"
+        rport="${2:-$lport}"
+        echo "http://127.0.0.1:$lport  (Ctrl+C to close)"
+        ssh "${SSH_OPTS[@]}" -N -o ExitOnForwardFailure=yes -L "127.0.0.1:$lport:127.0.0.1:$rport" "ubuntu@$(ip)"
+        ;;
     start)
         id="$(iid)"
         $AWS ec2 start-instances --instance-ids "$id" --query "StartingInstances[].CurrentState.Name" --output text
@@ -121,7 +130,7 @@ case "$cmd" in
             --cidr "$myip/32" --query "Return" --output text
         ;;
     *)
-        sed -n '2,12p' "$0"
+        sed -n '2,13p' "$0"
         exit 1
         ;;
 esac

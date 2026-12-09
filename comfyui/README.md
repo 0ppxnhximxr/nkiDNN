@@ -36,6 +36,17 @@ ComfyUI's model code, the same order as the reference scripts. Set `NKIDNN_PREST
 `workflows/anima_trn2.json` is an API-format graph (Anima, 1024x1024, 30 steps, CFG 4.5): `POST /prompt` it, or load
 it in the UI.
 
+ComfyUI listens on `127.0.0.1` of the instance. To use the UI from your own machine, forward the port over SSH
+instead of opening it to the network, then browse to `http://127.0.0.1:8188`:
+
+```bash
+ssh -N -L 127.0.0.1:8188:127.0.0.1:8188 ubuntu@<instance>     # or, from a checkout set up for scripts/trn2.sh:
+bash scripts/trn2.sh tunnel 8188
+```
+
+Both workflows were run this way from the UI's Run button (the first Anima image of a fresh server took 93 s, 80 s of
+it the one-time core timing run; the first MOSS-Image image 73 s).
+
 ## Options
 
 | input | default | meaning |
@@ -61,6 +72,10 @@ EmptyFlux2LatentImage, RandomNoise, KSamplerSelect (euler), MOSS-Image Official 
   <models>/diffusion_models/moss_image_base_bf16.safetensors`. Only the MOSS-Image-Base weights run: the attention
   kernels use a window constant that was measured on them, so a LoRA or a fine-tune is refused with an error
   (nothing is silently wrong, nothing falls back to the CPU).
+- **VAE.** `VAELoader` reads the official repository's `vae/diffusion_pytorch_model.safetensors` (AutoencoderKLFlux2,
+  250 MB) as it is; the workflow looks for it as `vae/flux2-vae.safetensors` (a link is enough). A reference latent
+  decoded this way matches the PNG the official pipeline made from it (93 dB, at most one level per pixel). The VAE
+  runs on the CPU.
 - **Trn2 Accelerate** replaces ComfyUI's MOSS-Image forward: same inputs, same function (checked against it on the
   CPU in FP32). The two passes of a CFG step have different text lengths, so ComfyUI calls the model twice per step;
   the node runs the second call on the other NeuronCore while the first one runs (after the first step, when it has
