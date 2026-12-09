@@ -24,7 +24,10 @@ neuron:0, neuron:1 을 쓴다.
 장치마다 몇 초씩 돌려 지속 속도를 재고, select()로 die가 다른 가장 빠른 조합만 남길 수 있다.
 """
 
+import collections
+import dataclasses
 import glob
+import hashlib
 import re
 import statistics
 import threading
@@ -59,7 +62,11 @@ def _chip_temps():
 
 
 def _kv_key(kv):
-    """처음 보는 호출인지 가리는 데 쓰는 context_kv의 모양(블록별 (k_T, v) 목록이면 k_T의 shape)."""
+    """처음 보는 호출인지 가리는 데 쓰는 context_kv의 모양(블록별 (k_T, v) 목록이면 k_T의 shape, 텍스트 버킷을 가진
+    것(MOSS의 TextContext)이면 버킷 길이와 꼬리: 버킷이 다르면 커널이 다르다)."""
+    b = getattr(kv, "bucket", None)
+    if b is not None:
+        return ("bucket", int(b.length), int(b.tail))
     try:
         return tuple(kv[0][0].shape)
     except (TypeError, IndexError, AttributeError):
@@ -94,6 +101,37 @@ class ContextCache:
         while len(self._kv) > self.max_entries:
             self._kv.pop(next(iter(self._kv)))
         return kv
+
+    def entries(self):
+        """기억해 둔 K/V를 (이름, 장치 번호, kv)로 낸다(MultiCoreDiT.state_hashes의 contexts 인자)."""
+        for n, (key, kvs) in enumerate(self._kv.items()):
+            for (i, _, _), kv in zip(self.multi._bounds(key[0][0]), kvs):
+                yield (f"{n}:{key[0]}", i, kv)
+
+
+def _digest(obj, h):
+    """텐서가 든 중첩 구조(목록, dict, dataclass, 속성 가진 객체)의 내용을 해시에 넣는다."""
+    if isinstance(obj, torch.Tensor):
+        t = obj.detach().cpu().contiguous()
+        h.update(f"T{tuple(t.shape)}{t.dtype}".encode())
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+    elif isinstance(obj, dict):
+        h.update(f"D{len(obj)}".encode())
+        for k in sorted(obj, key=repr):
+            h.update(repr(k).encode())
+            _digest(obj[k], h)
+    elif isinstance(obj, (list, tuple)):
+        h.update(f"L{len(obj)}".encode())
+        for v in obj:
+            _digest(v, h)
+    elif obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+        h.update(repr(obj).encode())
+    elif dataclasses.is_dataclass(obj):
+        _digest({f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}, h)
+    elif hasattr(obj, "__dict__"):
+        _digest(dict(vars(obj)), h)
+    else:
+        h.update(type(obj).__name__.encode())
 
 
 class MultiCoreDiT:
@@ -231,6 +269,49 @@ class MultiCoreDiT:
                     raise RuntimeError(f"non-finite DiT output in call {n}")
         return outs
 
+    # ---- 장치를 지정한 호출(상주 서버: 호출마다 어느 장치에서 돌지 호출자가 정한다)
+
+    def prepare_context_on(self, i, context):
+        """context를 장치 번호 i에 준비한다 -> kv. 처음 보는 (장치, 모양)이면 다른 처음 호출과 겹치지 않게 차례로 돈다."""
+        def one(i, ctx):
+            dev = self.devices[i]
+            kv = self.runners[i].prepare_context(ctx.to(dev, self.dtype).contiguous())
+            torch.neuron.synchronize(dev)
+            return kv
+        return self._dispatch(("context_on", i, tuple(context.shape)), [(i, one, (i, context))])[0]
+
+    def run_on(self, calls):
+        """calls: [(장치 번호, x, timesteps, context_kv, 옵션 dict)]를 실행한다 -> 출력 목록(CPU float32, 준 순서).
+
+        서로 다른 장치의 호출은 동시에, 같은 장치의 호출은 준 순서대로 돈다(context_kv는 prepare_context_on으로 그 장치에
+        준비한 것). 처음 보는 (장치, x 모양, kv 모양, 옵션)이 하나라도 있으면 전부 차례대로 돈다(커널의 첫 추적은
+        스레드가 겹치면 안 된다). 옵션은 실행기의 forward_cpu에 그대로 넘긴다(예: skip_blocks).
+        """
+        def one(i, x, t, kv, opts):
+            r = self.runners[i]
+            if not getattr(r, "kernel_edges", False):
+                raise NotImplementedError("run_on needs runners with forward_cpu (kernel_edges)")
+            return r.forward_cpu(x, t, kv, **opts) if opts else r.forward_cpu(x, t, kv)
+        jobs, keys = [], []
+        for i, x, t, kv, opts in calls:
+            if not 0 <= i < len(self.devices):
+                raise ValueError(f"device index {i} for {len(self.devices)} devices")
+            opts = dict(opts or {})
+            jobs.append((i, one, (i, x, t, kv, opts)))
+            keys.append(("on", i, tuple(x.shape), _kv_key(kv), tuple(sorted((k, repr(v)) for k, v in opts.items()))))
+        if all(k in self._warm for k in keys):
+            futures = [self._on(i, fn, *a) for i, fn, a in jobs]
+            outs = [f.result() for f in futures]
+        else:
+            with self._cold_lock:
+                outs = [self._on(i, fn, *a).result() for i, fn, a in jobs]
+                self._warm.update(keys)
+        if self.check_finite:
+            for n, out in enumerate(outs):
+                if not bool(torch.isfinite(out).all()):
+                    raise RuntimeError(f"non-finite DiT output in call {n} (device {self.devices[calls[n][0]]})")
+        return outs
+
     # ---- 코어 고르기
 
     def calibrate(self, x, timesteps, context, seconds=10.0, rest=4.0):
@@ -329,6 +410,38 @@ class MultiCoreDiT:
                 if getattr(self.runners[i], "kernel_edges", False)]
         if jobs:
             self._dispatch(("timesteps", batch), jobs)
+
+    # ---- 프로세스별 상태의 지문
+
+    STATE_CACHES = (("tmod", "_tmod_cache"), ("rope", "_rope_cache"), ("mask", "_mask_cache"))
+
+    def state_hashes(self, contexts=()):
+        """통과가 입력 말고 읽는, 프로세스에서 만들어 기억해 두는 상태의 sha256을 장치별로 돌려준다.
+
+        타임스텝 변조 캐시, RoPE 표, 키 마스크(실행기나 그 배선의 _tmod_cache, _rope_cache, _mask_cache)와 contexts로
+        준 준비된 context들((이름, 장치 번호, kv)의 열). 같은 입력의 두 실행이 다른 출력을 냈을 때 달랐던 것이 이
+        상태인지 커널 실행인지 가르는 데 쓴다. 장치 텐서를 내려받는다(장치마다 그 장치의 스레드에서). 통과 사이에 부른다.
+        """
+        per_dev = collections.defaultdict(list)
+        for name, i, kv in contexts:
+            per_dev[i].append((name, kv))
+
+        def one(i):
+            r = self.runners[i]
+            out = {"device": str(self.devices[i])}
+            for label, attr in self.STATE_CACHES:
+                for owner in (r, getattr(r, "wiring", None)):
+                    cache = getattr(owner, attr, None)
+                    if isinstance(cache, dict):
+                        h = hashlib.sha256()
+                        _digest(cache, h)
+                        out[label] = {"n": len(cache), "sha256": h.hexdigest()}
+                        break
+            h = hashlib.sha256()
+            _digest(sorted(per_dev[i], key=lambda e: e[0]), h)
+            out["contexts"] = {"n": len(per_dev[i]), "sha256": h.hexdigest()}
+            return out
+        return [self._on(i, one, i).result() for i in range(len(self.devices))]
 
     def close(self):
         for pool in self.pools:

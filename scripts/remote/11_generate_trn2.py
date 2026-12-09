@@ -205,6 +205,10 @@ def main():
         kernels["context_shapes"] = contexts.shapes
         kernels["context_builds"] = contexts.misses
         kernels["cross_paths"] = sorted(str(p) for p in cross_paths)
+        # 이 프로세스가 만들어 둔 상태(타임스텝 변조, RoPE 표, 프롬프트 K/V)의 sha256. 같은 입력의 두 실행이 다른
+        # latent를 냈을 때 달랐던 것이 이 상태인지 커널 실행인지 가른다.
+        kernels["state_sha256"] = [{k: (f"{v['n']}:{v['sha256'][:16]}" if isinstance(v, dict) else v)
+                                    for k, v in d.items()} for d in multi.state_hashes(contexts.entries())]
     result = {"tag": tag, "images": int(images.shape[0]), "settings": settings, "kernels": kernels, "times": times, "png": png,
               "dit_calls": len(call_ms), "dit_call_ms_first3": call_ms[:3],
               "dit_call_ms_steady_median": sorted(call_ms[3:])[len(call_ms[3:]) // 2] if len(call_ms) > 3 else None,
