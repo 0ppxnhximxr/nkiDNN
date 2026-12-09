@@ -1,0 +1,12 @@
+--- a/comfyui/nkidnn_trn2/moss.py
++++ b/comfyui/nkidnn_trn2/moss.py
+@@ -438,7 +438,8 @@
+ 
+ def _job_options(flag, skip):
+     """forward_cpu options of one pass: the unconditional pass (flag 1) skips the blocks in skip."""
+-    return {"skip_blocks": tuple(skip)} if (skip and flag == 1) else {}
++    # MUTATION: uncond_skip_blocks is accepted but never applied.
++    return {}
+ 
+ 
+ def make_engine(entry, opts, key, base, state_dict, checked=None):

@@ -1,0 +1,12 @@
+--- a/comfyui/nkidnn_trn2/moss.py
++++ b/comfyui/nkidnn_trn2/moss.py
+@@ -381,7 +381,8 @@
+         return outs[0], ("lead+pair" if follower is not None else "lead")
+ 
+     def _context(self, dev, fp, ctx):
+-        key = (fp, dev)
++        # MUTATION: the prepared text is looked up by device only, so a new prompt gets the old text.
++        key = dev
+         kv = self._kv.get(key)
+         if kv is not None:
+             self._kv.move_to_end(key)

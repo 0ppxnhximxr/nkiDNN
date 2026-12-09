@@ -61,12 +61,20 @@ def server_alive(server):
         return False
 
 
-def nk_status(server, since=0):
+def nk_status(server, since=0, hashes=False):
+    """hashes: 실행기가 이 프로세스에서 만든 상태의 sha256도 받는다(장치 텐서를 내려받는다. 샘플링 사이에만 부른다)."""
     try:
-        code, st = _http(server, f"/nkidnn/status?since={since}", timeout=30)
+        code, st = _http(server, f"/nkidnn/status?since={since}" + ("&hashes=1" if hashes else ""), timeout=180)
         return st if code == 200 else None
     except (urllib.error.URLError, OSError, ValueError):
         return None
+
+
+def compact_hashes(h):
+    """state_sha256(장치별 dict 목록) -> 장치별 {캐시 이름: '개수:sha 앞 16자'}."""
+    if not isinstance(h, list):
+        return h
+    return [{k: (f"{v['n']}:{v['sha256'][:16]}" if isinstance(v, dict) else v) for k, v in d.items()} for d in h]
 
 
 # ---------------------------------------------------------------- tensors
@@ -227,7 +235,8 @@ def cmd_run(args):
         return finish(args, out)
     out["status"] = (hist.get("status") or {}).get("status_str")
     out["error"] = _messages_error(hist)
-    st1 = nk_status(args.server, calls0) or {}
+    st1 = nk_status(args.server, calls0, hashes=True) or {}
+    out["state_sha256"] = compact_hashes(st1.get("state_sha256"))
     calls = [c for c in st1.get("calls", []) if c["i"] >= calls0]
     ms = [c["ms"] for c in calls]
     out["dit"] = {"calls": len(ms), "first3_ms": ms[:3],
@@ -459,10 +468,20 @@ def cmd_summarize(args):
         keep = {k: r.get(k) for k in ("case", "pass", "status", "error", "byte_identical", "rel_l2", "elapsed_s",
                                       "dit", "builds_new", "first_calls_new", "neff_new_files", "checks",
                                       "metrics", "criteria", "caught_by", "latent_sha256", "reference_sha256",
-                                      "shape", "server_alive_after", "error_missing", "note") if k in r}
+                                      "shape", "server_alive_after", "error_missing", "note", "state_sha256",
+                                      "gpu", "rows", "failed", "stats", "ratio_skip", "ratio_noskip",
+                                      "native_vs_official_max", "vs_official", "text_encoder") if k in r}
         s["cases"].append(keep)
     for name in args.expect_stage or []:
         stages.setdefault(name, {"pass": False, "cases": [], "note": "no result line (stage did not run)"})
+    # 기대한 경우(단계:이름)가 줄을 남기지 않았으면 그 단계는 실패다(걸음이 불리지 않았거나 줄을 쓰기 전에 죽었다).
+    seen = {r.get("case") for r in rows}
+    for spec in getattr(args, "expect_case", None) or []:
+        stage, _, case = spec.partition(":")
+        if case not in seen:
+            s = stages.setdefault(stage, {"pass": False, "cases": []})
+            s["pass"] = False
+            s["cases"].append({"case": case, "pass": False, "note": "no result line (the case did not run)"})
     # "aux"로 시작하는 단계는 다른 단계의 판정에 쓰는 보조 실행이다(기록만 하고 all_pass에 넣지 않는다).
     judged = {k: v for k, v in stages.items() if not str(k).startswith("aux")}
     summary = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "stages": stages,
@@ -563,11 +582,21 @@ def main():
     sp.add_argument("--out", required=True)
     sp.add_argument("--logs", default=None)
     sp.add_argument("--expect-stage", action="append")
+    sp.add_argument("--expect-case", action="append", help="'단계:경우 이름'. 그 경우의 줄이 없으면 단계 실패")
     sp.add_argument("--extra", action="append")
     sp.set_defaults(fn=cmd_summarize)
 
     args = p.parse_args()
-    sys.exit(args.fn(args))
+    try:
+        rc = args.fn(args)
+    except Exception as e:  # noqa: BLE001 - 판정 걸음이 죽으면 줄이 없는 것이 아니라 실패 줄이 남아야 한다
+        if not (getattr(args, "jsonl", None) and getattr(args, "case", None)):
+            raise
+        import traceback
+        traceback.print_exc()
+        rc = finish(args, {"case": args.case, "stage": getattr(args, "stage", None) or args.case, "pass_": False,
+                           "error": f"driver crashed: {type(e).__name__}: {e}"})
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
