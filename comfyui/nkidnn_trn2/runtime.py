@@ -4,13 +4,14 @@ How a sampling call reaches Trn2 (ComfyUI commit 237920dc):
 
     samplers._calc_cond_batch -> BaseModel.apply_model    [APPLY_MODEL wrappers]   <- ours: remember (model, patcher)
       -> BaseModel._apply_model -> diffusion_model(xc, t, context=..., control=..., transformer_options=...)
-      -> MiniTrainDIT.forward                              [DIFFUSION_MODEL wrappers] <- ours: run on Trn2, do not call
+      -> <the model's forward>                             [DIFFUSION_MODEL wrappers] <- ours: run on Trn2, do not call
                                                                                           the CPU _forward
 
-The DIFFUSION_MODEL wrapper gets exactly the arguments scripts/remote/11_generate_trn2.py gets when it replaces
-diffusion_model.forward, and calls the runner the same way (ContextCache, then MultiCoreDiT). The APPLY_MODEL wrapper
-only makes the ModelPatcher in use (BaseModel.current_patcher) visible to it, because the runner must be built from
-that patcher's weights.
+The DIFFUSION_MODEL wrapper gets the arguments of the model's _forward. Their layout differs per model, so the
+model's registry entry reads them (ModelEntry.bind_call) and its engine runs them: for Anima, Engine below, which
+calls the runner exactly as scripts/remote/11_generate_trn2.py does (ContextCache, then MultiCoreDiT); for
+MOSS-Image, moss.MossEngine. The APPLY_MODEL wrapper only makes the ModelPatcher in use (BaseModel.current_patcher)
+visible to it, because the runner must be built from that patcher's weights.
 
 Weights: ComfyUI applies LoRA and other weight patches to the CPU weights when it loads the model for sampling
 (ModelPatcher.load; on --cpu the load is always a full load, so the patches are added in place, not applied lazily per
@@ -65,7 +66,8 @@ class NkidnnTrn2Error(RuntimeError):
 @dataclass(frozen=True)
 class Options:
     devices: str = "auto"      # "auto" or "neuron:0,neuron:2"
-    residual: str = "bf16"     # "bf16" or "fp32"
+    residual: str = "auto"     # "bf16", "fp32", or "auto" (the model's verified default; ModelEntry.resolve_options)
+    uncond_skip: tuple = ()    # MOSS-Image: joint blocks the unconditional pass skips (official pipeline: (22,))
 
 
 def _fail(msg):
@@ -131,17 +133,19 @@ def attach(model, entry, opts):
         finally:
             _CALL.reset(token)
 
-    def diffusion_model_wrapper(executor, x, timesteps, context, fps=None, padding_mask=None, **kwargs):
-        call = _CALL.get()
-        if call is None:
+    def diffusion_model_wrapper(executor, *args, **kwargs):
+        outer = _CALL.get()
+        if outer is None:
             _fail("nkiDNN Trn2: the diffusion model was called outside BaseModel.apply_model; the nkiDNN node only "
                   "handles calls made by a ComfyUI sampler.")
-        entry_, opts_, base, patcher = call
+        entry_, opts_, base, patcher = outer
         if executor.class_obj is not getattr(base, "diffusion_model", None):
             _fail("nkiDNN Trn2: the diffusion model being called is not the one of the model being sampled.")
-        _check_call(patcher, fps, padding_mask, kwargs)
+        call = entry_.bind_call(args, kwargs)       # the model's own forward signature (it differs per model)
+        call.options = opts_
+        _check_call(patcher, call)
         engine = _get_engine(entry_, base, patcher, opts_)
-        return engine.run(x, timesteps, context)
+        return engine.run(call)
 
     apply_model_wrapper._nkidnn = True
     diffusion_model_wrapper._nkidnn = True
@@ -150,10 +154,10 @@ def attach(model, entry, opts):
     return m
 
 
-def _check_call(patcher, fps, padding_mask, kwargs):
+def _check_call(patcher, call):
     from comfy.patcher_extension import WrappersMP
 
-    to = kwargs.get("transformer_options") or {}
+    to = call.transformer_options or {}
     bad = []
     patches = sorted(k for k, v in (to.get("patches") or {}).items() if v)
     if patches:
@@ -169,13 +173,9 @@ def _check_call(patcher, fps, padding_mask, kwargs):
         bad.append(f"other diffusion-model wrappers {other_dm} would be skipped by the Trn2 runner")
     if "torch.compile" in (wrappers.get(WrappersMP.APPLY_MODEL) or {}):
         bad.append("TorchCompileModel is applied to the same model (it replaces the diffusion model)")
-    if kwargs.get("control") is not None:
+    if call.control is not None:
         bad.append("a ControlNet / control input is set")
-    if fps is not None or padding_mask is not None:
-        bad.append("fps / padding_mask inputs are set (the Trn2 runner takes an image latent only)")
-    extra = sorted(k for k, v in kwargs.items() if k not in ("control", "transformer_options") and v is not None)
-    if extra:
-        bad.append(f"extra model inputs {extra} that the Trn2 runner does not take")
+    bad.extend(call.rejected)
     if patcher is None:
         bad.append("the model has no current ModelPatcher (not called from a ComfyUI sampler)")
     if bad:
@@ -241,11 +241,18 @@ class Engine:
                 "seen_shapes": sorted([list(a), list(b) if b else None] for a, b in self.seen),
                 "context_builds": self.contexts.misses, "context_shapes": self.contexts.shapes}
 
+    def device_names(self):
+        return [str(d) for d in self.multi.devices]
+
+    def state_hashes(self):
+        return self.multi.state_hashes(self.contexts.entries())
+
     def _call(self, x, timesteps, context):
         kv = self.contexts.get(context)          # cross-attention K/V per prompt (as the script)
         return self.multi(x, timesteps, kv)
 
-    def run(self, x, timesteps, context):
+    def run(self, call):
+        x, timesteps, context = call.x, call.timesteps, call.context
         if context is None:
             _fail("nkiDNN Trn2: the model was called without a text context.")
         shape_key = (tuple(x.shape), tuple(context.shape))
@@ -255,26 +262,13 @@ class Engine:
             est = self.entry.compile_estimate_s(tuple(x.shape), per_dev)
             what = (f"loading kernels for latent {list(x.shape)} with context {list(context.shape)} "
                     f"on {len(self.multi.devices)} device(s)")
-            logger.info("nkiDNN Trn2: first call: %s. If this size was never compiled on this machine, compiling "
-                        "takes roughly %d min (about %d s; one time, cached on disk afterwards); a cached size takes "
-                        "seconds.", what, max(1, round(est / 60)), est)
-            with _heartbeat(what):
+            with first_call(what, est, x, context):
                 out = self._call(x, timesteps, context)
-            dt = time.time() - t0
             with _LOCK:
                 self.seen.add(shape_key)
-                _STATE["first_calls"].append({"time": time.time(), "x": list(x.shape), "context": list(context.shape),
-                                              "seconds": round(dt, 2), "estimate_s": round(est)})
-            logger.info("nkiDNN Trn2: first call for latent %s done in %.1f s", list(x.shape), dt)
         else:
             out = self._call(x, timesteps, context)
-        ms = (time.time() - t0) * 1000.0
-        with _LOCK:
-            i = _STATE["calls_total"]
-            _STATE["calls_total"] = i + 1
-            _STATE["calls"].append({"i": i, "time": time.time(), "ms": round(ms, 2), "x": list(x.shape),
-                                    "context": list(context.shape),
-                                    "t": [round(float(v), 6) for v in timesteps.flatten()[:8].tolist()]})
+        note_call(t0, x, context, timesteps)
         return out
 
     def close(self):
@@ -299,6 +293,33 @@ def _heartbeat(what, every=30.0):
     finally:
         stop.set()
         th.join(timeout=2)
+
+
+@contextlib.contextmanager
+def first_call(what, estimate_s, x, context):
+    """Log, heartbeat and record the first call of a new size (it loads, and perhaps compiles, kernels)."""
+    t0 = time.time()
+    logger.info("nkiDNN Trn2: first call: %s. If this size was never compiled on this machine, compiling takes "
+                "roughly %d min (about %d s; one time, cached on disk afterwards); a cached size takes seconds.",
+                what, max(1, round(estimate_s / 60)), estimate_s)
+    with _heartbeat(what):
+        yield
+    dt = time.time() - t0
+    with _LOCK:
+        _STATE["first_calls"].append({"time": time.time(), "x": list(x.shape), "context": list(context.shape),
+                                      "seconds": round(dt, 2), "estimate_s": round(estimate_s)})
+    logger.info("nkiDNN Trn2: first call for latent %s done in %.1f s", list(x.shape), dt)
+
+
+def note_call(t0, x, context, timesteps, **extra):
+    """Record one model call (time since t0) for /nkidnn/status."""
+    ms = (time.time() - t0) * 1000.0
+    with _LOCK:
+        i = _STATE["calls_total"]
+        _STATE["calls_total"] = i + 1
+        _STATE["calls"].append({"i": i, "time": time.time(), "ms": round(ms, 2), "x": list(x.shape),
+                                "context": list(context.shape),
+                                "t": [round(float(v), 6) for v in timesteps.flatten()[:8].tolist()], **extra})
 
 
 def _make_multi(entry, make_runner, opts):
@@ -346,7 +367,9 @@ def _current(key, base):
 
 
 def _get_engine(entry, base, patcher, opts):
-    key = (entry.name, id(base), str(patcher.patches_uuid), opts)
+    # A runner is rebuilt when the model, its weight patches, or the options it is built from change.
+    built_from = entry.engine_options(opts) if entry.engine_options is not None else opts
+    key = (entry.name, id(base), str(patcher.patches_uuid), built_from)
     with _LOCK:
         eng = _current(key, base)
     if eng is not None:
@@ -359,7 +382,6 @@ def _get_engine(entry, base, patcher, opts):
             if eng is not None:
                 return eng
             old = _STATE["engine"]
-            _STATE["engine"] = None
         if old is None:
             reason = "first use"
         elif old.base_ref() is not base:
@@ -368,26 +390,36 @@ def _get_engine(entry, base, patcher, opts):
             reason = "weight patches changed (patches_uuid)"
         else:
             reason = "node options changed"
-        if old is not None:
-            logger.info("nkiDNN Trn2: releasing the previous runner (%s)", reason)
-            old.close()
-            del old
-            gc.collect()
         t0 = time.time()
         logger.info("nkiDNN Trn2: building the %s runner (%s; options %s)", entry.name, reason, asdict(opts))
         with _heartbeat(f"building the {entry.name} runner"):
+            # Read and check the weights first: a graph that is refused here leaves the loaded runner in place.
             sd = patched_state_dict(base, patcher)
-            make_runner = entry.runner_factory(sd, opts)
-            multi, devices_info = _make_multi(entry, make_runner, opts)
-            del sd, make_runner
+            checked = entry.check_weights(sd, opts) if entry.check_weights is not None else None
+            if old is not None:
+                logger.info("nkiDNN Trn2: releasing the previous runner (%s)", reason)
+                with _LOCK:
+                    _STATE["engine"] = None
+                old.close()
+                del old
+                gc.collect()
+            if entry.make_engine is not None:
+                eng = entry.make_engine(entry, opts, key, base, sd, checked)
+            else:
+                make_runner = entry.runner_factory(sd, opts)
+                multi, devices_info = _make_multi(entry, make_runner, opts)
+                del make_runner
+                eng = Engine(entry, opts, key, base, multi, devices_info, 0.0)
+            del sd
         build_s = round(time.time() - t0, 2)
-        eng = Engine(entry, opts, key, base, multi, devices_info, build_s)
+        eng.build_s = build_s
+        devices = eng.device_names()
         with _LOCK:
             _STATE["engine"] = eng
             _STATE["builds"].append({"time": time.time(), "reason": reason, "model": entry.name,
                                      "patches_uuid": key[2], "options": asdict(opts),
-                                     "devices": list(multi.devices), "seconds": build_s})
-        logger.info("nkiDNN Trn2: runner ready on %s in %.1f s", list(multi.devices), build_s)
+                                     "devices": devices, "seconds": build_s})
+        logger.info("nkiDNN Trn2: runner ready on %s in %.1f s", devices, build_s)
         return eng
 
 
@@ -403,10 +435,36 @@ def release():
             gc.collect()
 
 
-def status(since=0):
+def state_hashes():
+    """sha256 of the state the runner built in this process and reads on every pass (timestep modulation, RoPE
+    tables, prepared text), per device. Two runs of the same graph that differ in output but not here differ in
+    kernel execution; if they differ here, in how this process built that state. Downloads device tensors; call it
+    between samplings, not during one."""
+    with _LOCK:
+        eng = _STATE["engine"]
+    if eng is None:
+        return None
+    try:
+        return eng.state_hashes()
+    except Exception as e:  # noqa: BLE001 - a diagnostic must not take the server down
+        logger.exception("nkiDNN Trn2: state hashes failed")
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def status(since=0, hashes=False):
+    from . import moss_te
+
+    out = _status(since, moss_te.status())
+    if hashes:
+        out["state_sha256"] = state_hashes()
+    return out
+
+
+def _status(since, text_encoder):
     with _LOCK:
         eng = _STATE["engine"]
         return {
+            "text_encoder": text_encoder,
             "env_problems": env.problems(),
             "env_warnings": env.warnings(),
             "supported_models": registry.supported(),

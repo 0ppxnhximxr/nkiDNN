@@ -1,0 +1,76 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {"unet_name": "moss_image_base_bf16.safetensors", "weight_dtype": "default"},
+    "_meta": {"title": "Load MOSS-Image DiT"}
+  },
+  "2": {
+    "class_type": "NkidnnTrn2Accelerate",
+    "inputs": {"model": ["1", 0], "devices": "auto", "residual": "auto", "uncond_skip_blocks": "22"},
+    "_meta": {"title": "Trn2 Accelerate (nkiDNN)"}
+  },
+  "3": {
+    "class_type": "NkidnnTrn2MossTextEncode",
+    "inputs": {
+      "text": "A cozy bakery counter at seven in the morning, warm light through the window, trays of croissants and sourdough loaves, a handwritten chalkboard menu, steam rising from a cup of coffee",
+      "model_dir": "",
+      "device": "auto"
+    },
+    "_meta": {"title": "Prompt (MOSS-Image text encoder on Trn2)"}
+  },
+  "4": {
+    "class_type": "NkidnnTrn2MossTextEncode",
+    "inputs": {"text": "", "model_dir": "", "device": "auto"},
+    "_meta": {"title": "Negative prompt (empty is the official default)"}
+  },
+  "5": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {"width": 1024, "height": 1024, "batch_size": 1},
+    "_meta": {"title": "Empty latent (128 channels, 1/16)"}
+  },
+  "6": {
+    "class_type": "RandomNoise",
+    "inputs": {"noise_seed": 1003},
+    "_meta": {"title": "Noise"}
+  },
+  "7": {
+    "class_type": "KSamplerSelect",
+    "inputs": {"sampler_name": "euler"},
+    "_meta": {"title": "Euler"}
+  },
+  "8": {
+    "class_type": "NkidnnMossSigmas",
+    "inputs": {"steps": 50, "shift": 5.0},
+    "_meta": {"title": "MOSS-Image Official Sigmas (nkiDNN)"}
+  },
+  "9": {
+    "class_type": "CFGGuider",
+    "inputs": {"model": ["2", 0], "positive": ["3", 0], "negative": ["4", 0], "cfg": 3.0},
+    "_meta": {"title": "CFG 3"}
+  },
+  "10": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {"noise": ["6", 0], "guider": ["9", 0], "sampler": ["7", 0], "sigmas": ["8", 0], "latent_image": ["5", 0]},
+    "_meta": {"title": "Sample"}
+  },
+  "11": {
+    "class_type": "SaveLatent",
+    "inputs": {"samples": ["10", 0], "filename_prefix": "latents/moss_trn2"},
+    "_meta": {"title": "Save latent"}
+  },
+  "12": {
+    "class_type": "VAELoader",
+    "inputs": {"vae_name": "flux2-vae.safetensors"},
+    "_meta": {"title": "Load VAE (FLUX.2)"}
+  },
+  "13": {
+    "class_type": "VAEDecode",
+    "inputs": {"samples": ["10", 0], "vae": ["12", 0]},
+    "_meta": {"title": "VAE decode (CPU)"}
+  },
+  "14": {
+    "class_type": "SaveImage",
+    "inputs": {"images": ["13", 0], "filename_prefix": "moss_trn2"},
+    "_meta": {"title": "Save image"}
+  }
+}

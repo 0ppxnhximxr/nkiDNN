@@ -18,6 +18,7 @@ else:
         "nkiDNN Trn2: the nkidnn package is not in %s; set NKIDNN_SRC to the nkiDNN repository root", _src)
 
 from . import anima  # noqa: E402,F401  (registers Anima)
+from . import moss  # noqa: E402,F401  (registers MOSS-Image)
 from . import routes  # noqa: E402
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS  # noqa: E402
 
